@@ -69,17 +69,28 @@ awk -F '\t' 'NR==1 && $1=="auto4.example.test" && $2=="104.17.1.10" && $3=="104.
 
 head -n 1 "$QUALIFIED" >"$TEST_TMP/one-qualified.tsv"
 build_competition_targets "$CURRENT" "$TEST_TMP/one-qualified.tsv" "$TARGETS"
-awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.1.10"{a=1} $1=="auto4.example.test" && $2=="104.17.137.93" && $5=="stable_mirror"{b=1} END{exit(a&&b)?0:1}' "$TARGETS"
+awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.1.10" && $5=="challenger"{a=1} $1=="auto4.example.test" && $2=="104.17.153.15" && $5=="retained"{b=1} END{exit(a&&b)?0:1}' "$TARGETS"
 
 : >"$TEST_TMP/no-qualified.tsv"
 build_competition_targets "$CURRENT" "$TEST_TMP/no-qualified.tsv" "$TARGETS"
-awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.137.93" && $5=="stable_mirror"{a=1} $1=="auto4.example.test" && $2=="104.17.153.15" && $5=="stable_mirror"{b=1} END{exit(a&&b)?0:1}' "$TARGETS"
+awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.137.93" && $5=="retained"{a=1} $1=="auto4.example.test" && $2=="104.17.153.15" && $5=="retained"{b=1} END{exit(a&&b)?0:1}' "$TARGETS"
+
+PRODUCTION_CURRENT="$TEST_TMP/production-current.tsv"
+printf 'auto.example.test\t162.159.237.251\nauto1.example.test\t104.26.1.38\nauto2.example.test\t104.17.129.81\nauto3.example.test\t104.26.7.141\nauto4.example.test\t104.17.131.246\n' >"$PRODUCTION_CURRENT"
+PRODUCTION_QUALIFIED="$TEST_TMP/production-qualified.tsv"
+printf '162.159.237.251\t7\t4.20\t4.38\n104.26.7.141\t7\t4.10\t4.24\n' >"$PRODUCTION_QUALIFIED"
+build_competition_targets "$PRODUCTION_CURRENT" "$PRODUCTION_QUALIFIED" "$TARGETS"
+awk -F '\t' '$1=="auto3.example.test" && $2=="104.26.7.141" && $5=="retained"{a=1} $1=="auto4.example.test" && $2=="104.17.131.246" && $5=="retained"{b=1} END{exit(a&&b)?0:1}' "$TARGETS" \
+  || { echo "occupied competition candidates generated a mirror update" >&2; exit 1; }
+choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+[ ! -s "$PENDING" ] && [ "$COMPETITION_TRANSITION_STATE" = none ] \
+  || { echo "retained competition targets produced a duplicate update plan" >&2; exit 1; }
 
 MIRROR_DUP_CURRENT="$TEST_TMP/mirror-duplicate-current.tsv"
 printf 'auto.example.test\t104.17.153.15\nauto1.example.test\t104.17.153.15\nauto2.example.test\t104.17.134.190\nauto3.example.test\t104.17.153.15\nauto4.example.test\t104.17.153.15\n' >"$MIRROR_DUP_CURRENT"
 build_competition_targets "$MIRROR_DUP_CURRENT" "$TEST_TMP/no-qualified.tsv" "$TARGETS"
-awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.153.15" && $5=="stable_mirror"{a=1} $1=="auto4.example.test" && $2=="104.17.134.190" && $5=="stable_mirror"{b=1} END{exit(a&&b)?0:1}' "$TARGETS" \
-  || { echo "stable mirror selection did not avoid duplicate primary IPs" >&2; exit 1; }
+awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.153.15" && $5=="retained"{a=1} $1=="auto4.example.test" && $2=="104.17.153.15" && $5=="retained"{b=1} END{exit(a&&b)?0:1}' "$TARGETS" \
+  || { echo "competition slots changed without a qualified replacement" >&2; exit 1; }
 
 if primary_records_have_duplicates "$MIRROR_DUP_CURRENT"; then :; else
   echo "duplicate primary detector missed duplicate records" >&2; exit 1
@@ -90,8 +101,8 @@ printf 'auto.example.test\t104.26.1.38\nauto1.example.test\t104.26.1.38\nauto2.e
 if (assert_competition_update_safe "$GLOBAL_DUP_CURRENT" auto4.example.test 104.26.1.38 challenger) >/dev/null 2>&1; then
   echo "cross-pool duplicate candidate was accepted" >&2; exit 1
 fi
-if ! (assert_competition_update_safe "$GLOBAL_DUP_CURRENT" auto4.example.test 104.26.1.38 stable_mirror); then
-  echo "stable mirror exception was rejected" >&2; exit 1
+if (assert_competition_update_safe "$GLOBAL_DUP_CURRENT" auto4.example.test 104.26.1.38 stable_mirror) >/dev/null 2>&1; then
+  echo "stable mirror duplicate was accepted" >&2; exit 1
 fi
 
 GLOBAL_DEDUPE_QUALIFIED="$TEST_TMP/global-dedupe-qualified.tsv"

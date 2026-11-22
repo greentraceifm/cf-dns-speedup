@@ -616,21 +616,14 @@ choose_pending_global_dedupe_target() {
 
 build_competition_targets() {
   local current_records="$1" qualified="$2" output="$3"
-  local -a competition_names=() primary_names=() challengers=() mins=() avgs=() mirrors=()
-  local name ip days minimum average desired source index mirror mirror_used=""
+  local -a competition_names=() primary_names=() challengers=() mins=() avgs=()
+  local name ip days minimum average desired source index
   local current_name current_ip occupied="" qualified_seen=0 blocked_by_occupied=0
   COMPETITION_TARGETS_BLOCKED_BY_DEDUPE=0
   read -r -a competition_names <<<"$CFIP_AUTO_SYNC_RECORDS"
   read -r -a primary_names <<<"$CFIP_AUTO_SYNC_PRIMARY_RECORDS"
   [ "${#competition_names[@]}" -eq 2 ] || die "exactly two competition records are required"
   [ "${#primary_names[@]}" -eq 3 ] || die "exactly three primary records are required"
-  local primary1 primary2 primary3
-  primary1="$(record_content "$current_records" "${primary_names[0]}")"
-  primary2="$(record_content "$current_records" "${primary_names[1]}")"
-  primary3="$(record_content "$current_records" "${primary_names[2]}")"
-  [ -n "$primary1" ] && [ -n "$primary2" ] && [ -n "$primary3" ] \
-    || die "cannot resolve all primary record contents"
-
   for current_name in "${primary_names[@]}" "${competition_names[@]}"; do
     current_ip="$(record_content "$current_records" "$current_name")"
     [ -n "$current_ip" ] || die "cannot resolve all five configured slot contents"
@@ -656,21 +649,8 @@ build_competition_targets() {
     if [ "$index" -lt "${#challengers[@]}" ]; then
       desired="${challengers[$index]}"; minimum="${mins[$index]}"; average="${avgs[$index]}"; source=challenger
     else
-      desired=""
-      for mirror in "$primary1" "$primary2" "$primary3"; do
-        case " $mirror_used " in
-          *" $mirror "*) continue ;;
-        esac
-        desired="$mirror"
-        mirror_used="$mirror_used $mirror"
-        break
-      done
-      if [ -n "$desired" ]; then
-        minimum=""; average=""; source=stable_mirror
-      else
-        desired="$(record_content "$current_records" "$name")"
-        minimum=""; average=""; source=stable_mirror_unavailable
-      fi
+      desired="$(record_content "$current_records" "$name")"
+      minimum="-"; average="-"; source=retained
     fi
     printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$desired" "$minimum" "$average" "$source" >>"$output"
   done
@@ -1035,23 +1015,21 @@ choose_pending_target() {
 }
 
 assert_competition_update_safe() {
-  local current_records="$1" target="$2" candidate="$3" source="${4:-challenger}"
+  local current_records="$1" target="$2" candidate="$3"
   local name current configured="${CF_RECORD_NAMES:-${CF_RECORD_NAME:-}}"
   local -a record_names=()
   DUPLICATE_GUARD_REASON=""
-  [ "$source" = stable_mirror ] || [ "$source" = stable_mirror_unavailable ] || {
-    read -r -a record_names <<<"$(printf '%s' "$configured" | tr ', ' '\n\n' | sed '/^$/d' | tr '\n' ' ')"
-    [ "${#record_names[@]}" -eq 5 ] || die "global duplicate check requires exactly five configured slots"
-    for name in "${record_names[@]}"; do
-      [ "$name" = "$target" ] && continue
-      current="$(record_content "$current_records" "$name")"
-      [ -n "$current" ] || die "cannot determine current slot content for global duplicate check"
-      if [ "$current" = "$candidate" ]; then
-        DUPLICATE_GUARD_REASON="duplicate_with=$name"
-        return 1
-      fi
-    done
-  }
+  read -r -a record_names <<<"$(printf '%s' "$configured" | tr ', ' '\n\n' | sed '/^$/d' | tr '\n' ' ')"
+  [ "${#record_names[@]}" -eq 5 ] || die "global duplicate check requires exactly five configured slots"
+  for name in "${record_names[@]}"; do
+    [ "$name" = "$target" ] && continue
+    current="$(record_content "$current_records" "$name")"
+    [ -n "$current" ] || die "cannot determine current slot content for global duplicate check"
+    if [ "$current" = "$candidate" ]; then
+      DUPLICATE_GUARD_REASON="duplicate_with=$name"
+      return 1
+    fi
+  done
 }
 
 assert_record_snapshot_unchanged() {
@@ -1070,7 +1048,7 @@ assert_record_snapshot_unchanged() {
 }
 
 verify_record_transition() {
-  local before="$1" after="$2" target="$3" candidate="$4" source="$5"
+  local before="$1" after="$2" target="$3" candidate="$4"
   local name before_ip after_ip configured="${CF_RECORD_NAMES:-${CF_RECORD_NAME:-}}"
   local -a record_names=()
   read -r -a record_names <<<"$(printf '%s' "$configured" | tr ', ' '\n\n' | sed '/^$/d' | tr '\n' ' ')"
@@ -1085,10 +1063,8 @@ verify_record_transition() {
     else
       [ "$after_ip" = "$before_ip" ] \
         || die "unexpected Cloudflare slot changed during update: $name"
-      if [ "$source" != stable_mirror ] && [ "$source" != stable_mirror_unavailable ]; then
-        [ "$after_ip" != "$candidate" ] \
-          || die "post-update five-slot verification found a duplicate with $name"
-      fi
+      [ "$after_ip" != "$candidate" ] \
+        || die "post-update five-slot verification found a duplicate with $name"
     fi
   done
 }
