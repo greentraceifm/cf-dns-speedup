@@ -1,0 +1,54 @@
+name: Linux lock tests
+
+on:
+  push:
+    paths:
+      - 'cf-dns-speedup.sh'
+      - 'router-candidate-gate.sh'
+      - 'sidecar-auto-sync.sh'
+      - 'passwall-node-observe.sh'
+      - 'lib/**'
+      - 'sidecar/**'
+      - 'tests/**'
+      - '.github/workflows/lock-tests-linux.yml'
+  pull_request:
+    paths:
+      - 'cf-dns-speedup.sh'
+      - 'router-candidate-gate.sh'
+      - 'sidecar-auto-sync.sh'
+      - 'passwall-node-observe.sh'
+      - 'lib/**'
+      - 'sidecar/**'
+      - 'tests/**'
+      - '.github/workflows/lock-tests-linux.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lock-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Verify native flock
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          command -v flock
+          flock --version
+
+      - name: Run dedicated real flock tests
+        shell: bash
+        run: bash tests/run-lock-tests.sh
+
+      - name: Run full regression with strict lock enforcement
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export CFIP_REQUIRE_REAL_FLOCK=1
+          bash tests/run-all-regression-tests.sh

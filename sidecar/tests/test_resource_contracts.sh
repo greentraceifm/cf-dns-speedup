@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$ROOT/.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1 || ! "$PYTHON_BIN" -c 'import sys; sys.exit(0)' >/dev/null 2>&1; then
   PYTHON_BIN=python
@@ -60,6 +61,11 @@ fi
 maintenance_lock="$TMP_DIR/maintenance.lock"
 printf '\n' >"$maintenance_lock"
 SIDECAR_HOST_MAINTENANCE_LOCKS="$maintenance_lock"
+if [ "${CFIP_REQUIRE_REAL_FLOCK:-0}" = 1 ]; then
+  # shellcheck disable=SC1091
+  . "$REPO_ROOT/tests/assert-real-flock.sh"
+  assert_real_flock
+fi
 if command -v flock >/dev/null 2>&1; then
   exec 8>"$maintenance_lock"
   flock -n 8
@@ -73,6 +79,10 @@ if command -v flock >/dev/null 2>&1; then
   SIDECAR_HOST_MAINTENANCE_LOCKS="$TMP_DIR/absent.lock"
   assert_host_maintenance_idle || { echo "absent host maintenance lock was rejected" >&2; exit 1; }
 else
+  if [ "${CFIP_REQUIRE_REAL_FLOCK:-0}" = 1 ]; then
+    echo "host maintenance lock runtime test requires a real flock implementation" >&2
+    exit 2
+  fi
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
       echo "host maintenance lock runtime test skipped: flock is unavailable in Windows Git Bash"

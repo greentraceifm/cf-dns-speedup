@@ -227,6 +227,14 @@ CFST_ALLOW_PROXY_STOP=0
 sidecar/tests/run-tests.sh
 ```
 
+锁竞争测试分为便携性和严格真实锁两种模式。Windows Git Bash 缺少原生 `flock` 时，普通回归中的相关测试可能显示 `skipped`；需要确认真实 Linux 锁语义时，在 Linux、Linux VM 或 Ubuntu CI 中运行：
+
+```sh
+bash tests/run-lock-tests.sh
+```
+
+维护说明见 `docs/cfip-lock-tests-maintenance.zh-CN.md`。严格入口找不到真实 `flock` 会失败，不使用 mock 或伪造实现。
+
 生产部署先用单个已知 IP 执行 `canary`，确认独立出口和两轮代理下载都正常后，才启用夜间 timer。`canary` 不运行 50/100 地址直连扫描。
 
 三夜观察完成后，可在维护窗口手工运行单候选路径诊断：

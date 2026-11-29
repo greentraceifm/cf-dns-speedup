@@ -5,7 +5,17 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 TEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 HAVE_REAL_FLOCK=1
+REQUIRE_REAL_FLOCK="${CFIP_REQUIRE_REAL_FLOCK:-0}"
+if [ "$REQUIRE_REAL_FLOCK" = 1 ]; then
+  # shellcheck disable=SC1091
+  . "$ROOT/tests/assert-real-flock.sh"
+  assert_real_flock
+fi
 if ! command -v flock >/dev/null 2>&1; then
+  if [ "$REQUIRE_REAL_FLOCK" = 1 ]; then
+    echo "main project lock semantics test requires a real flock implementation" >&2
+    exit 2
+  fi
   HAVE_REAL_FLOCK=0
   mkdir -p "$TEST_TMP/bin"
   cat >"$TEST_TMP/bin/flock" <<'EOF'
@@ -81,4 +91,8 @@ verify_lock_semantics() {
 verify_lock_semantics "$ROOT/sidecar-auto-sync.sh"
 verify_lock_semantics "$ROOT/router-candidate-gate.sh"
 
-echo "main project lock semantics tests passed"
+if [ "$HAVE_REAL_FLOCK" -eq 1 ]; then
+  echo "main project lock semantics tests passed (real flock)"
+else
+  echo "main project lock semantics tests passed (mock fallback; real flock not tested)"
+fi
