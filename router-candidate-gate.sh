@@ -338,44 +338,82 @@ refresh_qualified_report() {
       -v min_bytes="$CANARY_MIN_BYTES" -v now="$(date +%s)" \
       -v max_age="$CANARY_QUALIFICATION_MAX_AGE_SECONDS" -v qualified_status="$qualified_status" \
       -v path_mode="$path_mode" '
-    function reset_streak(ip) {
-      streak[ip]=0; streak_exports[ip]=0; streak_min[ip]=""; streak_avg_sum[ip]=0; streak_rows[ip]=0
+    function leap_year(year) {
+      return (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))
     }
-    function finalize_day(ip) {
-      if (day_date[ip] == "") return
-      if (day_ok[ip] && day_rows[ip] > 0 && day_exports[ip] > 0 && day_min[ip] >= minimum) {
-        streak[ip]++
-        streak_exports[ip] += day_exports[ip]
-        if (streak_min[ip] == "" || day_min[ip] < streak_min[ip]) streak_min[ip]=day_min[ip]
-        streak_avg_sum[ip] += day_avg_sum[ip]
-        streak_rows[ip] += day_rows[ip]
-        latest[ip]=day_latest[ip]
-      } else reset_streak(ip)
-      day_date[ip]=""; day_ok[ip]=1; day_rows[ip]=0; day_min[ip]=""; day_avg_sum[ip]=0; day_exports[ip]=0
+    function day_ordinal(date, year, month, day, days, i) {
+      if (date !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return -1
+      year = substr(date, 1, 4) + 0
+      month = substr(date, 6, 2) + 0
+      day = substr(date, 9, 2) + 0
+      if (year < 1) return -1
+      if (month < 1 || month > 12 || day < 1 || day > 31) return -1
+      if (month == 2 && day > (leap_year(year) ? 29 : 28)) return -1
+      if ((month == 4 || month == 6 || month == 9 || month == 11) && day > 30) return -1
+      days = 365 * (year - 1) + int((year - 1) / 4) - int((year - 1) / 100) + int((year - 1) / 400)
+      for (i = 1; i < month; i++) {
+        if (i == 2) days += leap_year(year) ? 29 : 28
+        else if (i == 4 || i == 6 || i == 9 || i == 11) days += 30
+        else days += 31
+      }
+      return days + day
     }
     NR == 1 {next}
     ($3 + 0) <= now + 300 && now - ($3 + 0) <= max_age {
-      ip=$2; date=substr($1, 1, 10); ips[ip]=1
-      if (day_date[ip] != "" && day_date[ip] != date) finalize_day(ip)
-      if (day_date[ip] == "") {day_date[ip]=date; day_ok[ip]=1}
+      ip=$2; date=substr($1, 1, 10); day=day_ordinal(date)
+      if (day < 0) next
+      ips[ip]=1
+      key=ip SUBSEP day
+      if (!(key in day_initialized)) {
+        day_initialized[key]=1; day_ok[key]=1; day_rows[key]=0; day_min[key]=""; day_avg_sum[key]=0; day_exports[key]=0
+      }
+      if (!(ip in max_day) || day > max_day[ip]) max_day[ip]=day
       row_ok=($12 == "pass" && $8 == "200" && $9 == "200" && ($6 + 0) >= minimum \
         && ($10 + 0) >= min_bytes && ($11 + 0) >= min_bytes)
-      if (!row_ok) day_ok[ip]=0
-      day_rows[ip]++
-      if (day_min[ip] == "" || ($6 + 0) < day_min[ip]) day_min[ip]=$6+0
-      day_avg_sum[ip]+=$7+0
-      day_latest[ip]=$1
-      source_key=ip SUBSEP $3
-      if (!source_seen[source_key]++) day_exports[ip]++
+      if (!row_ok) day_ok[key]=0
+      day_rows[key]++
+      if (day_min[key] == "" || ($6 + 0) < day_min[key]) day_min[key]=$6+0
+      day_avg_sum[key]+=$7+0
+      if (!(key in day_latest) || $1 > day_latest[key]) day_latest[key]=$1
+      day_export_key=key SUBSEP $3
+      if (!(day_export_key in day_export_seen)) {
+        day_export_seen[day_export_key]=1
+        day_exports[key]++
+      }
     }
     END {
       print "candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode"
       for (ip in ips) {
-        finalize_day(ip)
-        if (streak[ip] >= required && streak_exports[ip] >= required && streak_rows[ip] > 0)
+        streak=0; streak_min=""; streak_avg_sum=0; streak_rows=0; latest=""
+        day=max_day[ip]
+        while (day >= 0) {
+          key=ip SUBSEP day
+          if (!(key in day_initialized)) break
+          if (!(day_ok[key] && day_rows[key] > 0 && day_exports[key] > 0 && day_min[key] >= minimum)) break
+          streak++
+          if (streak_min == "" || day_min[key] < streak_min) streak_min=day_min[key]
+          streak_avg_sum += day_avg_sum[key]
+          streak_rows += day_rows[key]
+          if (streak == 1) latest=day_latest[key]
+          day--
+        }
+        streak_start=streak ? max_day[ip] - streak + 1 : 0
+        selected_exports=0
+        for (day_export_key in day_export_seen) {
+          split(day_export_key, parts, SUBSEP)
+          source_ip=parts[1]; source_day=parts[2] + 0; source_epoch=parts[3]
+          if (source_ip == ip && source_day >= streak_start && source_day <= max_day[ip]) {
+            selected_key=ip SUBSEP source_epoch
+            if (!(selected_key in selected_source)) {
+              selected_source[selected_key]=1
+              selected_exports++
+            }
+          }
+        }
+        if (streak >= required && selected_exports >= required && streak_rows > 0)
           printf "%s\t%d\t%d\t%.2f\t%.2f\t%s\t%s\t%s\n", \
-            ip, streak[ip], streak_exports[ip], streak_min[ip], streak_avg_sum[ip] / streak_rows[ip], \
-            latest[ip], qualified_status, path_mode
+            ip, streak, selected_exports, streak_min, streak_avg_sum / streak_rows, \
+            latest, qualified_status, path_mode
       }
     }
   ' "$history_file" 2>/dev/null > "$temporary" || {

@@ -100,24 +100,72 @@ add_history() {
     "$1" "$2" "$3" "$4" "$5" "$6" "$7" >>"$HISTORY"
 }
 REPEATED_EPOCH="$((NOW-100))"
-add_history "$(date -d '2 days ago' '+%F 03:40:00')" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
-add_history "$(date -d '1 day ago' '+%F 03:40:00')" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
-add_history "$(date '+%F 03:40:00')" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-01 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-02 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-03 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
 bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
 [ "$(awk 'END {print NR}' "$QUALIFIED")" -eq 1 ] \
   || { echo "one Sidecar export was counted as three qualification days" >&2; exit 1; }
 
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
-add_history "$(date -d '5 days ago' '+%F 03:40:00')" "$((NOW-432000))" 4.10 4.00 4.00 4.05 pass
-add_history "$(date -d '4 days ago' '+%F 03:40:00')" "$((NOW-345600))" 4.20 4.10 4.10 4.15 pass
-add_history "$(date -d '3 days ago' '+%F 03:40:00')" "$((NOW-259200))" 3.40 3.30 3.30 3.35 low
-add_history "$(date -d '2 days ago' '+%F 03:40:00')" "$((NOW-172000))" 4.10 4.00 4.00 4.05 pass
-add_history "$(date -d '1 day ago' '+%F 03:40:00')" "$((NOW-86000))" 4.20 4.10 4.10 4.15 pass
+add_history "2024-01-01 03:40:00" "$((NOW-432000))" 4.10 4.00 4.00 4.05 pass
+add_history "2024-01-02 03:40:00" "$((NOW-345600))" 4.20 4.10 4.10 4.15 pass
+add_history "2024-01-03 03:40:00" "$((NOW-259200))" 3.40 3.30 3.30 3.35 low
+add_history "2024-01-04 03:40:00" "$((NOW-172000))" 4.10 4.00 4.00 4.05 pass
+add_history "2024-01-05 03:40:00" "$((NOW-86000))" 4.20 4.10 4.10 4.15 pass
 bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
-add_history "$(date '+%F 03:40:00')" "$NOW" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-06 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
 bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=1'
 awk -F '\t' '$1=="104.17.1.10" && $2==3 && $3==3 && $4==4.00 && $7=="competition_qualified" {ok=1} END{exit ok?0:1}' "$QUALIFIED" \
   || { echo "consecutive three-day qualification failed" >&2; exit 1; }
+
+printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+add_history "2024-01-01 03:40:00" "$((NOW-432000))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-02 03:40:00" "$((NOW-345600))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-04 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-06 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
+[ "$(awk 'END {print NR}' "$QUALIFIED")" -eq 1 ] \
+  || { echo "a missing calendar day must break consecutive qualification" >&2; exit 1; }
+add_history "2024-01-03 03:40:00" "$((NOW-259200))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-05 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=1'
+awk -F '\t' '$1=="104.17.1.10" && $2==6 && $3==6 {ok=1} END{exit ok?0:1}' "$QUALIFIED" \
+  || { echo "qualification did not recover after the missing day was restored" >&2; exit 1; }
+
+printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+add_history "2024-02-28 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-02-29 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-03-01 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=1'
+awk -F '\t' '$1=="104.17.1.10" && $2==3 {ok=1} END{exit ok?0:1}' "$QUALIFIED" \
+  || { echo "valid leap day did not count as a calendar day" >&2; exit 1; }
+
+printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+add_history "2026-02-27 03:40:00" "$((NOW-259200))" 4.30 4.20 4.20 4.25 pass
+add_history "2026-02-28 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
+add_history "2026-02-29 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
+add_history "2026-03-02 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
+[ "$(awk 'END {print NR}' "$QUALIFIED")" -eq 1 ] \
+  || { echo "non-leap February 29 incorrectly contributed to qualification" >&2; exit 1; }
+
+printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+add_history "2026-04-29 03:40:00" "$((NOW-259200))" 4.30 4.20 4.20 4.25 pass
+add_history "2026-04-30 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
+add_history "2026-04-31 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
+add_history "2026-05-02 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
+[ "$(awk 'END {print NR}' "$QUALIFIED")" -eq 1 ] \
+  || { echo "invalid month day incorrectly contributed to qualification" >&2; exit 1; }
+
+printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+add_history "0000-12-31 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
+add_history "0001-01-01 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
+add_history "0001-01-02 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
+[ "$(awk 'END {print NR}' "$QUALIFIED")" -eq 1 ] \
+  || { echo "year zero incorrectly contributed to qualification" >&2; exit 1; }
 
 PRIMARY_HISTORY="$APP_DIR/router-primary-canary-history.tsv"
 PRIMARY_QUALIFIED="$APP_DIR/router-primary-baseline-qualified.tsv"
@@ -126,10 +174,10 @@ add_primary_history() {
   printf '%s\t104.17.2.20\t%s\t%s\t%s\t%s\t%s\t200\t200\t20000000\t20000000\t%s\trouter_primary_isolated_xray\n' \
     "$1" "$2" "$3" "$4" "$5" "$6" "$7" >>"$PRIMARY_HISTORY"
 }
-add_primary_history "$(date -d '2 days ago' '+%F 04:20:00')" "$((NOW-172000))" 4.30 4.20 4.20 4.25 pass
-add_primary_history "$(date -d '1 day ago' '+%F 04:20:00')" "$((NOW-86000))" 4.40 4.30 4.30 4.35 pass
+add_primary_history "2024-01-01 04:20:00" "$((NOW-172000))" 4.30 4.20 4.20 4.25 pass
+add_primary_history "2024-01-02 04:20:00" "$((NOW-86000))" 4.40 4.30 4.30 4.35 pass
 bash "$SCRIPT" primary-qualify | grep -q 'primary_baseline_qualified_count=0'
-add_primary_history "$(date '+%F 04:20:00')" "$NOW" 4.50 4.40 4.40 4.45 pass
+add_primary_history "2024-01-03 04:20:00" "$NOW" 4.50 4.40 4.40 4.45 pass
 bash "$SCRIPT" primary-qualify | grep -q 'primary_baseline_qualified_count=1'
 awk -F '\t' '$1=="104.17.2.20" && $2==3 && $3==3 && $4==4.20 && $7=="primary_baseline_qualified" && $8=="router_primary_isolated_xray" {ok=1} END{exit ok?0:1}' "$PRIMARY_QUALIFIED" \
   || { echo "primary three-day baseline qualification failed" >&2; exit 1; }
