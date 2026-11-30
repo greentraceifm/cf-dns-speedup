@@ -248,6 +248,40 @@ choose_pending_primary_target "$REPAIR_CURRENT" "$PRIMARY_TARGETS" "$PENDING"
 awk -F '\t' 'NR==1 && $1=="auto.example.test" && $2=="104.17.200.6"{ok=1} END{exit ok?0:1}' "$PENDING" \
   || { echo "degraded primary repair did not produce a safe single-record update" >&2; exit 1; }
 
+# A primary-grade replacement is not yet available, but a competition-grade
+# candidate outside the five exposed slots can safely enter auto3/auto4 first.
+# The next natural cycle must then be able to promote the released, primary-
+# grade competition candidate into the degraded primary slot.
+TRANSITION_CURRENT="$TEST_TMP/repair-transition-current.tsv"
+printf 'auto.example.test\t104.17.200.1\nauto1.example.test\t104.17.200.2\nauto2.example.test\t104.17.200.3\nauto3.example.test\t104.17.200.4\nauto4.example.test\t104.17.200.5\n' >"$TRANSITION_CURRENT"
+TRANSITION_PRIMARY="$TEST_TMP/repair-transition-primary.tsv"
+printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n104.17.200.3\t5\t5\t4.10\t4.20\t2026-11-01 04:17:00\tprimary_baseline_qualified\trouter_primary_isolated_xray\n' >"$TRANSITION_PRIMARY"
+TRANSITION_COMPETITION="$TEST_TMP/repair-transition-competition.tsv"
+printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n104.17.200.4\t5\t5\t4.20\t4.30\t2026-11-01 04:18:00\tcompetition_qualified\trouter_isolated_xray\n104.17.200.6\t3\t3\t3.80\t4.00\t2026-11-01 04:19:00\tcompetition_qualified\trouter_isolated_xray\n' >"$TRANSITION_COMPETITION"
+TRANSITION_QUALIFIED="$TEST_TMP/repair-transition-eligible.tsv"
+printf '104.17.200.4\t5\t4.20\t4.30\n104.17.200.6\t3\t3.80\t4.00\n' >"$TRANSITION_QUALIFIED"
+TRANSITION_TARGETS="$TEST_TMP/repair-transition-targets.tsv"
+TRANSITION_COMPETITION_TARGETS="$TEST_TMP/repair-transition-competition-targets.tsv"
+build_primary_targets "$TRANSITION_CURRENT" "$TRANSITION_PRIMARY" "$TRANSITION_COMPETITION" "$TRANSITION_TARGETS"
+[ "$PRIMARY_REPAIR_REQUIRED" -eq 1 ] && [ "$PRIMARY_REPAIR_READY" -eq 0 ] \
+  || { echo "primary repair transition did not expose the blocked state" >&2; exit 1; }
+plan_primary_repair_transition "$TRANSITION_CURRENT" "$TRANSITION_QUALIFIED" \
+  "$TRANSITION_COMPETITION_TARGETS" "$PENDING" \
+  || { echo "safe competition transition was not planned" >&2; exit 1; }
+awk -F '\t' 'NR==1 && $1=="auto3.example.test" && $2=="104.17.200.6"{ok=1} END{exit ok?0:1}' "$PENDING" \
+  || { echo "competition transition did not choose the outside candidate" >&2; exit 1; }
+[ "$(awk -F '\t' 'NR==1{print $3}' "$PENDING")" = 104.17.200.4 ] \
+  || { echo "competition transition did not preserve the previous content for rollback" >&2; exit 1; }
+
+TRANSITION_NEXT_CURRENT="$TEST_TMP/repair-transition-next-current.tsv"
+printf 'auto.example.test\t104.17.200.1\nauto1.example.test\t104.17.200.2\nauto2.example.test\t104.17.200.3\nauto3.example.test\t104.17.200.6\nauto4.example.test\t104.17.200.5\n' >"$TRANSITION_NEXT_CURRENT"
+build_primary_targets "$TRANSITION_NEXT_CURRENT" "$TRANSITION_PRIMARY" "$TRANSITION_COMPETITION" "$TRANSITION_TARGETS"
+[ "$PRIMARY_REPAIR_REQUIRED" -eq 1 ] && [ "$PRIMARY_REPAIR_READY" -eq 1 ] \
+  || { echo "released competition candidate was not available for primary repair" >&2; exit 1; }
+choose_pending_primary_target "$TRANSITION_NEXT_CURRENT" "$TRANSITION_TARGETS" "$PENDING"
+awk -F '\t' 'NR==1 && $1=="auto.example.test" && $2=="104.17.200.4"{ok=1} END{exit ok?0:1}' "$PENDING" \
+  || { echo "next-cycle primary repair did not select the released candidate" >&2; exit 1; }
+
 DUPLICATE_CURRENT="$TEST_TMP/duplicate-current.tsv"
 printf 'auto.example.test\t104.17.153.15\nauto1.example.test\t104.17.153.15\nauto2.example.test\t104.17.134.190\nauto3.example.test\t104.17.135.183\nauto4.example.test\t104.17.153.186\n' >"$DUPLICATE_CURRENT"
 DUPLICATE_PRIMARY="$TEST_TMP/duplicate-primary.tsv"

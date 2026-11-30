@@ -1099,6 +1099,20 @@ choose_pending_primary_target() {
     return 0
   done <"$targets"
 }
+
+plan_primary_repair_transition() {
+  local current_records="$1" qualified_file="$2" competition_targets="$3" pending="$4"
+
+  # A primary replacement may need a primary-grade candidate (>=4.0 MB/s),
+  # while the pool only has a competition-grade candidate outside the five
+  # exposed slots. Put that safer candidate in auto3/auto4 first so an already
+  # qualified competition candidate is released for the next natural cycle.
+  # This remains a single competition-slot transition.
+  build_competition_targets "$current_records" "$qualified_file" "$competition_targets"
+  choose_pending_target "$current_records" "$competition_targets" "$pending"
+  [ -s "$pending" ]
+}
+
 validate_target_records() {
   local configured="${CF_RECORD_NAMES:-${CF_RECORD_NAME:-}}" target found
   local -a competition=() primary=()
@@ -1216,6 +1230,13 @@ run_sync() {
     if [ "$PRIMARY_REPAIR_READY" -eq 1 ]; then
       choose_pending_primary_target "$current_records" "$primary_targets" "$pending"
       [ ! -s "$pending" ] || target_kind=primary
+    fi
+    if [ ! -s "$pending" ]; then
+      if plan_primary_repair_transition "$current_records" "$qualified_file" \
+         "$competition_targets" "$pending"; then
+        target_kind=competition
+        PRIMARY_REPAIR_REASON="safe_competition_transition_available"
+      fi
     fi
     if [ ! -s "$pending" ]; then
       write_report awaiting_primary_repair_candidate "" "$PRIMARY_REPAIR_TARGET" "" \
