@@ -1269,17 +1269,28 @@ passwall_node_report_row() {
 }
 
 passwall_node_check_command() {
-  local section metrics status speed_mbps topology_status
+  local section metrics status speed_mbps topology_status runtime_address using_runtime
   mkdir -p "$APP_DIR"
   section="$(passwall_current_tcp_node)"
-  [ -n "$section" ] || die "passwall current tcp_node is empty"
+  using_runtime=0
+  if [ -z "$section" ]; then
+    runtime_address="$(passwall_runtime_address)"
+    [ -n "$runtime_address" ] || die "passwall current tcp_node is empty and no active runtime address is available"
+    section="runtime_fallback"
+    using_runtime=1
+  fi
   printf 'section\tremarks\taddress\tport\tbytes\ttotal_s\tspeed_bps\tspeed_MBps\thttp\n' | tee "$PASSWALL_NODE_REPORT_FILE"
   metrics="$(passwall_measure_current_node "$section")"
-  passwall_node_report_row "$section" "$metrics" | tee -a "$PASSWALL_NODE_REPORT_FILE"
+  if [ "$using_runtime" = "1" ]; then
+    printf '%s\t%s\t%s\t%s\t%s\n' "$section" "runtime" "$runtime_address" "unknown" "$metrics" \
+      | tee -a "$PASSWALL_NODE_REPORT_FILE"
+  else
+    passwall_node_report_row "$section" "$metrics" | tee -a "$PASSWALL_NODE_REPORT_FILE"
+  fi
   speed_mbps="$(printf '%s\n' "$metrics" | awk -F '\t' '{print $4+0}')"
-  status="$(awk -v speed="$speed_mbps" -v min="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" 'BEGIN{print speed >= min ? "ok" : "degraded"}')"
+  status="$(awk -v speed="$speed_mbps" -v min="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" 'BEGIN { if (speed >= min) print "ok"; else print "degraded" }')"
   passwall_print_node_topology > "$PASSWALL_NODE_TOPOLOGY_FILE"
-  topology_status="$(awk -F '\t' '$1 == "global" {print $7; found=1} END{if(!found) print "unknown"}' "$PASSWALL_NODE_TOPOLOGY_FILE")"
+  topology_status="$(passwall_topology_status)"
   echo "status=$status"
   echo "report=$PASSWALL_NODE_REPORT_FILE"
   echo "topology_status=$topology_status"

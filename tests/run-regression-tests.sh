@@ -676,6 +676,23 @@ passwall_node_topology_command > "$TMP_DIR/passwall-runtime-fallback.out"
 awk -F '\t' '$1 == "global" && $2 == "runtime" && $4 == "104.17.10.9" && $7 == "runtime_fallback" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_NODE_TOPOLOGY_FILE" \
   || fail "passwall topology did not fall back to the active runtime JSON"
 pass "passwall node topology reports runtime JSON fallback"
+PASSWALL_NODE_REPORT_FILE="$TMP_DIR/passwall-runtime-node-check.tsv"
+passwall_measure_current_node() {
+  [ "$1" = "runtime_fallback" ] || fail "runtime fallback check used unexpected node section: $1"
+  printf '20971520\t2.500000\t8388608\t8.00\t200\n'
+}
+passwall_restart_for_node_benchmark() { fail "read-only passwall-node-check attempted to restart PassWall"; }
+passwall_node_check_command > "$TMP_DIR/passwall-runtime-node-check.out"
+awk -F '\t' '$1 == "runtime_fallback" && $3 == "104.17.10.9" && $4 == "unknown" && $8 == "8.00" && $9 == "200" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_NODE_REPORT_FILE" \
+  || fail "passwall node check did not report throughput against the active runtime address"
+grep -q '^status=ok$' "$TMP_DIR/passwall-runtime-node-check.out" \
+  || fail "passwall node check should evaluate runtime fallback throughput"
+grep -q '^topology_status=runtime_fallback$' "$TMP_DIR/passwall-runtime-node-check.out" \
+  || fail "passwall node check should retain runtime fallback topology status"
+[ -s "$PASSWALL_NODE_TOPOLOGY_FILE" ] \
+  || fail "passwall node check should still write the topology report"
+[ -z "$current_passwall_node" ] || fail "read-only passwall-node-check changed the UCI global node"
+pass "passwall node check observes active runtime fallback without changing PassWall"
 current_passwall_node="slowNode"
 current_acl_node="slowNode"
 passwall_restart_for_node_benchmark() { :; }
