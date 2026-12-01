@@ -504,6 +504,19 @@ http_gate \
 [ "$(wc -l <"$HTTP_GATE_TEST_COUNTER")" -eq 4 ] \
   || { echo "HTTP gate retry count is wrong" >&2; exit 1; }
 
+EXPORT_KEY="$TEST_TMP/export-key"
+EXPORT_KNOWN_HOSTS="$TEST_TMP/known_hosts"
+touch "$EXPORT_KEY" "$EXPORT_KNOWN_HOSTS"
+SSH_KEY="$EXPORT_KEY"
+SSH_KNOWN_HOSTS="$EXPORT_KNOWN_HOSTS"
+die() { return 1; }
+SYNC_FAILURE_DETAIL=""
+if pull_export "$TEST_TMP/export.tsv"; then
+  echo "invalid known_hosts path was not rejected" >&2; exit 1
+fi
+[ "$SYNC_FAILURE_DETAIL" = export_known_hosts_path_invalid ] \
+  || { echo "known_hosts path failure reason was not captured" >&2; exit 1; }
+
 echo "sidecar auto sync plan test passed"
 grep -Fq 'HTTP_GATE_GOOGLE' "$ROOT/sidecar-auto-sync.sh"
 grep -Fq 'HTTP_GATE_YOUTUBE' "$ROOT/sidecar-auto-sync.sh"

@@ -43,6 +43,7 @@ APPLIED_CONTENT=""
 ROLLBACK_SNAPSHOT_FILE=""
 SYNC_TASK_ID=""
 SYNC_FAILURE_STAGE="startup"
+SYNC_FAILURE_DETAIL=""
 SYNC_EVENT_REPORTING=0
 CF_API_TOKEN=""
 CF_ZONE_ID=""
@@ -109,8 +110,12 @@ cf_patch_content() {
 
 cleanup() {
   local rc=$?
-  local rollback_status=not_required rollback_check=""
+  local rollback_status=not_required rollback_check="" failure_detail
   trap - EXIT INT TERM
+  failure_detail="stage=$SYNC_FAILURE_STAGE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE"
+  if [ -n "$SYNC_FAILURE_DETAIL" ]; then
+    failure_detail="$failure_detail;reason=$SYNC_FAILURE_DETAIL"
+  fi
   if [ "$rc" -ne 0 ] && [ "$SYNC_EVENT_REPORTING" -eq 1 ]; then
     if [ "$UPDATE_APPLIED" -eq 1 ] && [ -n "$ROLLBACK_RECORD_ID" ] && [ -n "$TMP_DIR" ]; then
       rollback_status=rollback_failed
@@ -132,13 +137,13 @@ cleanup() {
     fi
     if [ "$rollback_status" = verified ]; then
       append_history_event failed_rolled_back "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
-        "stage=$SYNC_FAILURE_STAGE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE;rollback=verified_five_slot_snapshot"
+        "$failure_detail;rollback=verified_five_slot_snapshot"
     elif [ "$rollback_status" = rollback_failed ]; then
       append_history_event rollback_failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
-        "stage=$SYNC_FAILURE_STAGE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE;rollback=not_verified"
+        "$failure_detail;rollback=not_verified"
     else
       append_history_event failed "" "" "" \
-        "stage=$SYNC_FAILURE_STAGE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE;rollback=not_required"
+        "$failure_detail;rollback=not_required"
     fi
   fi
   [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
@@ -265,14 +270,31 @@ record_duplicate_guard_rejection() {
 
 pull_export() {
   local destination="$1"
-  [ -f "$SSH_KEY" ] && [ ! -L "$SSH_KEY" ] || die "sidecar pull key is missing"
-  [ -f "$SSH_KNOWN_HOSTS" ] || die "SSH known_hosts is missing"
-  [ "$SSH_KNOWN_HOSTS" = /root/.ssh/known_hosts ] \
-    || die "Dropbear requires the default SSH known_hosts path"
-  timeout 15 ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-    "$REMOTE_HOST" "$REMOTE_COMMAND" >"$destination"
-  [ -s "$destination" ] || die "sidecar export is empty"
-  [ "$(wc -c <"$destination")" -le 65536 ] || die "sidecar export is too large"
+  if ! { [ -f "$SSH_KEY" ] && [ ! -L "$SSH_KEY" ]; }; then
+    SYNC_FAILURE_DETAIL=export_ssh_key_missing
+    die "sidecar pull key is missing" || return 1
+  fi
+  if [ ! -f "$SSH_KNOWN_HOSTS" ]; then
+    SYNC_FAILURE_DETAIL=export_known_hosts_missing
+    die "SSH known_hosts is missing" || return 1
+  fi
+  if [ "$SSH_KNOWN_HOSTS" != /root/.ssh/known_hosts ]; then
+    SYNC_FAILURE_DETAIL=export_known_hosts_path_invalid
+    die "Dropbear requires the default SSH known_hosts path" || return 1
+  fi
+  if ! timeout 15 ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    "$REMOTE_HOST" "$REMOTE_COMMAND" >"$destination"; then
+    SYNC_FAILURE_DETAIL=export_ssh_failed
+    die "sidecar export SSH failed" || return 1
+  fi
+  if [ ! -s "$destination" ]; then
+    SYNC_FAILURE_DETAIL=export_empty
+    die "sidecar export is empty" || return 1
+  fi
+  if [ "$(wc -c <"$destination")" -gt 65536 ]; then
+    SYNC_FAILURE_DETAIL=export_too_large
+    die "sidecar export is too large" || return 1
+  fi
 }
 
 current_epoch() {
