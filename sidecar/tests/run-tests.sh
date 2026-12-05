@@ -22,6 +22,10 @@ grep -q 'SIDECAR_REQUIRE_DIFFERENT_PUBLIC_IP=1' "$ROOT/sidecar/cfip-sidecar.env.
 grep -q 'SIDECAR_HOST_EXIT_RELATION=different' "$ROOT/sidecar/cfip-sidecar.env.example"
 grep -q 'SIDECAR_PATH_CHECK_ATTEMPTS=3' "$ROOT/sidecar/cfip-sidecar.env.example"
 grep -q 'SIDECAR_PATH_CHECK_RETRY_DELAY=3' "$ROOT/sidecar/cfip-sidecar.env.example"
+grep -q '^SIDECAR_RESERVE_ENABLED=0' "$ROOT/sidecar/cfip-sidecar.env.example"
+grep -q '^SIDECAR_RESERVE_MIN_MBPS=2.0' "$ROOT/sidecar/cfip-sidecar.env.example"
+grep -q '^SIDECAR_RESERVE_CANDIDATE_LIMIT=12' "$ROOT/sidecar/cfip-sidecar.env.example"
+grep -q 'export-reserve-candidates.py' "$ROOT/sidecar/install-sidecar.sh"
 grep -q 'CFIP Sidecar direct bypass' "$ROOT/sidecar/router-bypass.sh"
 grep -q 'counter return comment' "$ROOT/sidecar/router-bypass.sh"
 if grep -q -- ' -k ' "$ROOT/sidecar/cfip-sidecar.sh"; then

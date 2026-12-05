@@ -59,4 +59,39 @@ for args in '--min-mbps 3.49 --excellent-min-mbps 6.5 --limit 3' '--min-mbps 3.5
   fi
 done
 
+RESERVE_SOURCE="$TMP_DIR/reserve-observation.tsv"
+RESERVE_DESTINATION="$TMP_DIR/export/reserve-candidates.latest.tsv"
+RESERVE_HEADER=$'observed_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus'
+{
+  printf '%s\n' "$RESERVE_HEADER"
+  printf '2026-07-18 03:40:00\t104.17.1.20\t9.00\t2.60\t2.40\t2.40\t2.50\t200\t200\t20971520\t20971520\tobservation\n'
+  printf '2026-07-18 03:41:00\t104.17.1.21\t9.00\t2.10\t2.00\t2.00\t2.05\t200\t200\t20971520\t20971520\tobservation\n'
+  printf '2026-07-18 03:42:00\t104.17.1.22\t9.00\t1.99\t1.90\t1.90\t1.95\t200\t200\t20971520\t20971520\tfailed\n'
+  printf '2026-07-18 03:43:00\t104.17.1.23\t9.00\t2.30\t2.20\t2.20\t2.25\t503\t503\t0\t0\tfailed\n'
+  printf '2026-07-18 03:44:00\t104.17.1.24\t9.00\t3.60\t3.50\t3.50\t3.55\t200\t200\t20971520\t20971520\tobservation\n'
+} >"$RESERVE_SOURCE"
+"$PYTHON_BIN" "$ROOT/export-reserve-candidates.py" --source "$RESERVE_SOURCE" \
+  --destination "$RESERVE_DESTINATION" --min-mbps 2.0 --limit 12 >/dev/null
+[ "$(wc -l < "$RESERVE_DESTINATION")" -eq 5 ] || { echo "reserve export must include the lower tier and failed observations" >&2; exit 1; }
+head -n 1 "$RESERVE_DESTINATION" | grep -q $'^schema_version\texported_epoch.*\treserve_tier$'
+awk -F '\t' 'NR==2 && $1=="cfip-sidecar-reserve-v1" && $4=="104.17.1.20" && $14=="observation" && $15=="emergency_observation" {ok=1} END{exit ok?0:1}' "$RESERVE_DESTINATION"
+awk -F '\t' 'NR==3 && $4=="104.17.1.23" && $14=="failed" && $15=="failed_observation" {ok=1} END{exit ok?0:1}' "$RESERVE_DESTINATION"
+awk -F '\t' 'NR==4 && $4=="104.17.1.21" && $14=="observation" {ok=1} END{exit ok?0:1}' "$RESERVE_DESTINATION"
+awk -F '\t' 'NR==5 && $4=="104.17.1.22" && $14=="failed" {ok=1} END{exit ok?0:1}' "$RESERVE_DESTINATION"
+if grep -q 'SECRET\|profile_sha256' "$RESERVE_DESTINATION"; then
+  echo "reserve export leaked a forbidden profile field" >&2
+  exit 1
+fi
+sed 's/\t503\t503\t/\t999\t999\t/' "$RESERVE_SOURCE" > "$TMP_DIR/invalid-http.tsv"
+if "$PYTHON_BIN" "$ROOT/export-reserve-candidates.py" --source "$TMP_DIR/invalid-http.tsv" \
+  --destination "$RESERVE_DESTINATION" --min-mbps 2.0 --limit 12 >/dev/null 2>&1; then
+  echo "invalid HTTP status was accepted by reserve export" >&2
+  exit 1
+fi
+if "$PYTHON_BIN" "$ROOT/export-reserve-candidates.py" --source "$RESERVE_SOURCE" \
+  --destination "$RESERVE_DESTINATION" --min-mbps 1.99 --limit 12 >/dev/null 2>&1; then
+  echo "reserve floor below 2.0 MB/s was accepted" >&2
+  exit 1
+fi
+
 echo "candidate export test passed"

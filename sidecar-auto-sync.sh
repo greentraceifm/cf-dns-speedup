@@ -20,6 +20,9 @@ PASSWALL_OBSERVE_LOCK="${CFST_PASSWALL_NODE_OBSERVE_LOCK:-/tmp/cf-dns-speedup-pa
 
 REMOTE_HOST="${CFIP_AUTO_SYNC_REMOTE_HOST:-ollama@192.168.1.110}"
 REMOTE_COMMAND="${CFIP_AUTO_SYNC_REMOTE_COMMAND:-read-cfip-export}"
+CFIP_AUTO_SYNC_RESERVE_ENABLED="${CFIP_AUTO_SYNC_RESERVE_ENABLED:-0}"
+RESERVE_REMOTE_COMMAND="${CFIP_AUTO_SYNC_RESERVE_REMOTE_COMMAND:-read-cfip-reserve-export}"
+RESERVE_SCRIPT="${CFIP_AUTO_SYNC_RESERVE_SCRIPT:-$APP_DIR/cf-dns-speedup.sh}"
 SSH_KEY="${CFIP_AUTO_SYNC_SSH_KEY:-/root/.ssh/cfip-sidecar-export}"
 SSH_KNOWN_HOSTS="${CFIP_AUTO_SYNC_KNOWN_HOSTS:-/root/.ssh/known_hosts}"
 
@@ -198,6 +201,13 @@ load_config() {
     || die "primary improvement requirement cannot be below 25 percent"
   { [ "$CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY" = 0 ] || [ "$CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY" = 1 ]; } \
     || die "CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY must be 0 or 1"
+  { [ "$CFIP_AUTO_SYNC_RESERVE_ENABLED" = 0 ] || [ "$CFIP_AUTO_SYNC_RESERVE_ENABLED" = 1 ]; } \
+    || die "CFIP_AUTO_SYNC_RESERVE_ENABLED must be 0 or 1"
+  if [ "$CFIP_AUTO_SYNC_RESERVE_ENABLED" = 1 ]; then
+    [ -x "$RESERVE_SCRIPT" ] || die "reserve observer script is not executable"
+    [ "$RESERVE_REMOTE_COMMAND" = read-cfip-reserve-export ] \
+      || die "reserve remote command must use the fixed read-only command"
+  fi
   [ -n "$CFIP_AUTO_SYNC_RECORDS" ] || die "automatic competition records are missing"
   [ -n "$CFIP_AUTO_SYNC_PRIMARY_RECORDS" ] || die "automatic primary records are missing"
 }
@@ -295,6 +305,36 @@ pull_export() {
     SYNC_FAILURE_DETAIL=export_too_large
     die "sidecar export is too large" || return 1
   fi
+}
+
+pull_reserve_export() {
+  local destination="$1"
+  if ! { [ -f "$SSH_KEY" ] && [ ! -L "$SSH_KEY" ]; }; then
+    return 1
+  fi
+  if [ ! -f "$SSH_KNOWN_HOSTS" ] || [ "$SSH_KNOWN_HOSTS" != /root/.ssh/known_hosts ]; then
+    return 1
+  fi
+  if ! timeout 15 ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    "$REMOTE_HOST" "$RESERVE_REMOTE_COMMAND" >"$destination"; then
+    return 1
+  fi
+  [ -s "$destination" ] && [ "$(wc -c <"$destination")" -le 131072 ]
+}
+
+ingest_reserve_observation() {
+  local source="$TMP_DIR/reserve-candidates.tsv" report="$TMP_DIR/emergency-reserve.out"
+  [ "$CFIP_AUTO_SYNC_RESERVE_ENABLED" = 1 ] || return 0
+  if ! pull_reserve_export "$source"; then
+    log "reserve observation skipped: restricted reserve export unavailable"
+    return 0
+  fi
+  if ! timeout 180 env CFST_EMERGENCY_RESERVE_SOURCE_FILE="$source" \
+    "$RESERVE_SCRIPT" emergency-reserve >"$report" 2>&1; then
+    log "reserve observation skipped: emergency reserve import failed"
+    return 0
+  fi
+  log "reserve observation imported without DNS or Cloudflare write"
 }
 
 current_epoch() {
@@ -1231,6 +1271,7 @@ run_sync() {
 
   SYNC_FAILURE_STAGE=export
   pull_export "$export_file"
+  ingest_reserve_observation
   CFIP_IMPORT_MAX_AGE_SECONDS="$CFIP_AUTO_SYNC_EXPORT_MAX_AGE_SECONDS" \
     "$GATE_SCRIPT" import "$export_file"
   row_count="$(awk 'NR > 1 {count++} END {print count + 0}' "$STAGING_FILE")"

@@ -190,7 +190,51 @@ if bash "$SCRIPT" primary-canary 203.0.113.9 >"$TMP_DIR/non-cf-primary.out" 2>&1
   echo "non-Cloudflare primary canary target was accepted" >&2; exit 1
 fi
 
-if grep -Eq 'passwall (restart|stop)|/etc/init.d/passwall|uci (set|commit)|api.cloudflare.com' "$SCRIPT"; then
+RESERVE_SOURCE="$TMP_DIR/reserve.tsv"
+RESERVE_HEADER=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\treserve_tier'
+{
+  printf '%s\n' "$RESERVE_HEADER"
+  printf 'cfip-sidecar-reserve-v1\t%s\t%s\t104.17.2.30\t8.00\t2.60\t2.40\t2.40\t2.50\t200\t200\t20000000\t20000000\tobservation\temergency_observation\n' "$NOW" "$OBSERVED_AT"
+  printf 'cfip-sidecar-reserve-v1\t%s\t%s\t104.17.2.31\t8.00\t1.80\t1.70\t1.70\t1.75\t503\t503\t0\t0\tfailed\tfailed_observation\n' "$NOW" "$OBSERVED_AT"
+} >"$RESERVE_SOURCE"
+export CFIP_ROUTER_RESERVE_SOURCE_FILE="$RESERVE_SOURCE"
+export CFIP_ROUTER_RESERVE_REQUIRED_DAYS=3
+export CFIP_ROUTER_RESERVE_QUALIFICATION_MAX_AGE_SECONDS=345600
+export CF_RECORD_NAMES='auto auto1 auto2 auto3 auto4'
+export CF_API_TOKEN=test-token
+export CF_ZONE_ID=test-zone
+cat >"$TMP_DIR/bin/jq" <<'EOF'
+#!/usr/bin/env sh
+case "$1" in
+  -e) exit 0 ;;
+  -r) sed -n 's/.*"content":"\([^"]*\)".*/\1/p' ;;
+  *) exit 2 ;;
+esac
+EOF
+cat >"$TMP_DIR/bin/curl" <<'EOF'
+#!/usr/bin/env sh
+printf '{"success":true,"result":[{"content":"%s"}]}\n' "${FAKE_CF_ACTIVE:-104.17.2.99}"
+EOF
+chmod +x "$TMP_DIR/bin/jq" "$TMP_DIR/bin/curl"
+(
+  # shellcheck disable=SC1090
+  . "$SCRIPT"
+  load_config
+  [ "$(reserve_candidate_from_source)" = 104.17.2.30 ]
+  if (reserve_candidate_from_source 104.17.2.31 >/dev/null 2>&1); then
+    echo "failed reserve observation was selectable for PassWall canary" >&2
+    exit 1
+  fi
+  assert_reserve_candidate_not_active 104.17.2.30
+  FAKE_CF_ACTIVE=104.17.2.30
+  export FAKE_CF_ACTIVE
+  if (assert_reserve_candidate_not_active 104.17.2.30) >/dev/null 2>&1; then
+    echo "active DNS candidate was not excluded from reserve canary" >&2
+    exit 1
+  fi
+)
+
+if grep -Eiq 'passwall (restart|stop)|/etc/init.d/passwall|uci (set|commit)|(--request|-X)[[:space:]]*(PUT|PATCH|DELETE)' "$SCRIPT"; then
   echo "candidate gate contains forbidden production mutation" >&2; exit 1
 fi
 

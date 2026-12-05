@@ -4,6 +4,9 @@ set -Eeuo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 bash "$ROOT/tests/run-regression-tests.sh"
+bash "$ROOT/tests/test-passwall-path-audit.sh"
+bash "$ROOT/tests/test-emergency-reserve.sh"
+bash "$ROOT/tests/test-reserve-sync-integration.sh"
 bash "$ROOT/tests/test-router-candidate-gate.sh"
 bash "$ROOT/tests/test-main-project-lock.sh"
 bash "$ROOT/tests/test-lock-coordination.sh"

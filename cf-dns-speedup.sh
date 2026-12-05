@@ -26,6 +26,11 @@ PASSWALL_RUNTIME_JSON="${CFST_PASSWALL_RUNTIME_JSON:-/tmp/etc/passwall/acl/defau
 PASSWALL_RUNTIME_JSON_FALLBACK="${CFST_PASSWALL_RUNTIME_JSON_FALLBACK:-/tmp/etc/passwall/acl/default/global.json}"
 PASSWALL_STABLE_REPAIR_REPORT_FILE="${PASSWALL_STABLE_REPAIR_REPORT_FILE:-$APP_DIR/passwall-stable-repair.latest.tsv}"
 PASSWALL_STABLE_REPAIR_STATE_FILE="${PASSWALL_STABLE_REPAIR_STATE_FILE:-$APP_DIR/passwall-stable-repair.state.tsv}"
+PASSWALL_PATH_AUDIT_REPORT_FILE="${PASSWALL_PATH_AUDIT_REPORT_FILE:-$APP_DIR/passwall-path-audit.latest.tsv}"
+EMERGENCY_RESERVE_SOURCE_FILE="${CFST_EMERGENCY_RESERVE_SOURCE_FILE:-$APP_DIR/reserve-candidates.latest.tsv}"
+EMERGENCY_RESERVE_HISTORY_FILE="${CFST_EMERGENCY_RESERVE_HISTORY_FILE:-$APP_DIR/emergency-reserve-history.tsv}"
+EMERGENCY_RESERVE_POOL_FILE="${CFST_EMERGENCY_RESERVE_POOL_FILE:-$APP_DIR/emergency-reserve-pool.tsv}"
+EMERGENCY_RESERVE_REPORT_FILE="${CFST_EMERGENCY_RESERVE_REPORT_FILE:-$APP_DIR/emergency-reserve.latest.tsv}"
 OBSERVATION_HISTORY_FILE="${OBSERVATION_HISTORY_FILE:-$APP_DIR/observation-history.tsv}"
 CURRENT_OBSERVATION_REPORT_FILE="${CURRENT_OBSERVATION_REPORT_FILE:-$APP_DIR/current-observation-report.latest.txt}"
 CHAMPION_POOL_FILE="${CHAMPION_POOL_FILE:-$APP_DIR/champion-pool.tsv}"
@@ -229,7 +234,23 @@ load_config() {
   CFST_PASSWALL_CANDIDATE_TEST_SECTION="${CFST_PASSWALL_CANDIDATE_TEST_SECTION:-RcklmTES}"
   CFST_PASSWALL_CANDIDATE_DNS_WAIT_SECONDS="${CFST_PASSWALL_CANDIDATE_DNS_WAIT_SECONDS:-75}"
   CFST_PASSWALL_CANDIDATE_RESTART_WAIT="${CFST_PASSWALL_CANDIDATE_RESTART_WAIT:-10}"
+  CFST_PASSWALL_SOCKS_HOST="${CFST_PASSWALL_SOCKS_HOST:-127.0.0.1:1070}"
+  CFST_PASSWALL_PATH_AUDIT_URLS="${CFST_PASSWALL_PATH_AUDIT_URLS:-https://speed.cloudflare.com/__down?bytes=10485760 https://proof.ovh.net/files/10Mb.dat}"
+  CFST_PASSWALL_PATH_AUDIT_CONNECT_TIMEOUT="${CFST_PASSWALL_PATH_AUDIT_CONNECT_TIMEOUT:-12}"
+  CFST_PASSWALL_PATH_AUDIT_TIMEOUT="${CFST_PASSWALL_PATH_AUDIT_TIMEOUT:-90}"
+  CFST_PASSWALL_PATH_AUDIT_MIN_BYTES="${CFST_PASSWALL_PATH_AUDIT_MIN_BYTES:-1048576}"
   CFST_PASSWALL_DEGRADED_WARN_COUNT="${CFST_PASSWALL_DEGRADED_WARN_COUNT:-2}"
+  CFST_EMERGENCY_RESERVE_MIN_MBPS="${CFST_EMERGENCY_RESERVE_MIN_MBPS:-2.0}"
+  CFST_EMERGENCY_RESERVE_REQUIRED_DAYS="${CFST_EMERGENCY_RESERVE_REQUIRED_DAYS:-3}"
+  CFST_EMERGENCY_RESERVE_LIMIT="${CFST_EMERGENCY_RESERVE_LIMIT:-12}"
+  CFST_EMERGENCY_RESERVE_MAX_AGE_SECONDS="${CFST_EMERGENCY_RESERVE_MAX_AGE_SECONDS:-21600}"
+  # A three-day streak needs more than 72 hours of wall-clock retention:
+  # keep one extra day for scheduler drift and the Sidecar-to-VM36 handoff.
+  CFST_EMERGENCY_RESERVE_QUALIFICATION_MAX_AGE_SECONDS="${CFST_EMERGENCY_RESERVE_QUALIFICATION_MAX_AGE_SECONDS:-345600}"
+  EMERGENCY_RESERVE_SOURCE_FILE="${CFST_EMERGENCY_RESERVE_SOURCE_FILE:-$EMERGENCY_RESERVE_SOURCE_FILE}"
+  EMERGENCY_RESERVE_HISTORY_FILE="${CFST_EMERGENCY_RESERVE_HISTORY_FILE:-$EMERGENCY_RESERVE_HISTORY_FILE}"
+  EMERGENCY_RESERVE_POOL_FILE="${CFST_EMERGENCY_RESERVE_POOL_FILE:-$EMERGENCY_RESERVE_POOL_FILE}"
+  EMERGENCY_RESERVE_REPORT_FILE="${CFST_EMERGENCY_RESERVE_REPORT_FILE:-$EMERGENCY_RESERVE_REPORT_FILE}"
   CFST_DNS_HEALTH_RETRIES="${CFST_DNS_HEALTH_RETRIES:-3}"
   CFST_DNS_HEALTH_API_RETRIES="${CFST_DNS_HEALTH_API_RETRIES:-2}"
   CFST_DNS_HEALTH_RETRY_SLEEP="${CFST_DNS_HEALTH_RETRY_SLEEP:-1}"
@@ -1124,16 +1145,18 @@ passwall_node_degraded_count() {
     echo 0
     return 0
   }
-  local section
-  section="$(passwall_current_tcp_node)"
+  local section address
+  section="$(passwall_current_history_section)"
+  address="$(passwall_current_address)"
   [ -n "$section" ] || {
     echo 0
     return 0
   }
   awk -F '\t' \
     -v section="$section" \
+    -v address="$address" \
     -v min_speed="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" '
-    NR > 1 && $2 == section {
+    NR > 1 && ((section != "" && $2 == section) || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {
       if ($11 == "degraded" || ($9 + 0) < min_speed) count++
       else count=0
     }
@@ -1143,15 +1166,15 @@ passwall_node_degraded_count() {
 
 print_passwall_node_degradation() {
   local section address count threshold latest_speed latest_status status
-  section="$(passwall_current_tcp_node)"
+  section="$(passwall_current_history_section)"
   address="$(passwall_current_address)"
   threshold="${CFST_PASSWALL_DEGRADED_WARN_COUNT:-2}"
   count="$(passwall_node_degraded_count)"
   latest_speed="n/a"
   latest_status="no_history"
   if [ -n "$section" ] && [ -s "$PASSWALL_NODE_HISTORY_FILE" ]; then
-    latest_speed="$(awk -F '\t' -v section="$section" 'NR > 1 && $2 == section {speed=$9; found=1} END{if(found) print speed; else print "n/a"}' "$PASSWALL_NODE_HISTORY_FILE")"
-    latest_status="$(awk -F '\t' -v section="$section" 'NR > 1 && $2 == section {status=$11; found=1} END{if(found) print status; else print "no_history"}' "$PASSWALL_NODE_HISTORY_FILE")"
+    latest_speed="$(awk -F '\t' -v section="$section" -v address="$address" 'NR > 1 && (($2 == section && section != "") || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {speed=$9; found=1} END{if(found) print speed; else print "n/a"}' "$PASSWALL_NODE_HISTORY_FILE")"
+    latest_status="$(awk -F '\t' -v section="$section" -v address="$address" 'NR > 1 && (($2 == section && section != "") || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {status=$11; found=1} END{if(found) print status; else print "no_history"}' "$PASSWALL_NODE_HISTORY_FILE")"
   fi
   if [ -z "$section" ]; then
     status="missing_current_node"
@@ -1295,6 +1318,269 @@ passwall_node_check_command() {
   echo "report=$PASSWALL_NODE_REPORT_FILE"
   echo "topology_status=$topology_status"
   echo "topology_report=$PASSWALL_NODE_TOPOLOGY_FILE"
+}
+
+passwall_path_audit_command() {
+  local url raw http bytes total speed_bps speed_mbps status tmp
+  mkdir -p "$APP_DIR"
+  acquire_lock
+  tmp="$PASSWALL_PATH_AUDIT_REPORT_FILE.tmp.$$"
+  printf 'tested_at\ttarget\thttp\tbytes\ttotal_s\tspeed_bps\tspeed_MBps\tstatus\tpath_mode\n' > "$tmp"
+  for url in $CFST_PASSWALL_PATH_AUDIT_URLS; do
+    case "$url" in
+      https://*) ;;
+      *) rm -f "$tmp"; die "PassWall path audit target must use HTTPS" ;;
+    esac
+    raw="$(curl -sS -L --socks5-hostname "$CFST_PASSWALL_SOCKS_HOST" \
+      --connect-timeout "$CFST_PASSWALL_PATH_AUDIT_CONNECT_TIMEOUT" \
+      --max-time "$CFST_PASSWALL_PATH_AUDIT_TIMEOUT" -o /dev/null \
+      -w '%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}' \
+      "$url" 2>/dev/null)" || raw=$'000\t0\t0\t0'
+    IFS=$'\t' read -r http bytes total speed_bps <<EOF
+$raw
+EOF
+    http="${http:-000}"
+    bytes="${bytes:-0}"
+    total="${total:-0}"
+    speed_bps="${speed_bps:-0}"
+    speed_mbps="$(awk -v bps="$speed_bps" 'BEGIN {printf "%.2f", (bps + 0) / 1048576}')"
+    status="failed"
+    if [ "$http" = "200" ] && [ "${bytes:-0}" -ge "${CFST_PASSWALL_PATH_AUDIT_MIN_BYTES:-1048576}" ] \
+      && awk -v total="$total" 'BEGIN {exit (total + 0) > 0 ? 0 : 1}'; then
+      status="ok"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tpasswall_socks\n' \
+      "$(date '+%F %T')" "$url" "$http" "$bytes" "$total" "$speed_bps" "$speed_mbps" "$status" >> "$tmp"
+  done
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$PASSWALL_PATH_AUDIT_REPORT_FILE"
+  cat "$PASSWALL_PATH_AUDIT_REPORT_FILE"
+}
+
+is_valid_ipv4() {
+  awk -F. '
+    NF != 4 {valid=0; exit}
+    {valid=1; for (i=1; i<=4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i+0 > 255 || (length($i) > 1 && substr($i, 1, 1) == "0")) valid=0}
+    END {exit (NF == 4 && valid != 0) ? 0 : 1}
+  ' <<EOF
+$1
+EOF
+}
+
+validate_emergency_reserve_source() {
+  local file="$1" expected_header
+  expected_header=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\treserve_tier'
+  [ "$(head -n 1 "$file")" = "$expected_header" ] || die "reserve source header is invalid"
+  awk -F '\t' '
+    function valid_ipv4(value, parts, count, i) {
+      count=split(value, parts, ".")
+      if (count != 4) return 0
+      for (i=1; i<=4; i++) {
+        if (parts[i] !~ /^[0-9]+$/ || length(parts[i]) > 3 || parts[i] + 0 > 255) return 0
+        if (length(parts[i]) > 1 && substr(parts[i], 1, 1) == "0") return 0
+      }
+      return 1
+    }
+    function decimal(value) { return value ~ /^[0-9]+([.][0-9]+)?$/ }
+    function valid_timestamp(value, date, clock, year, month, day, hour, minute, second, limit, leap) {
+      if (value !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return 0
+      date=substr(value, 1, 10); clock=substr(value, 12, 8)
+      year=substr(date, 1, 4)+0; month=substr(date, 6, 2)+0; day=substr(date, 9, 2)+0
+      hour=substr(clock, 1, 2)+0; minute=substr(clock, 4, 2)+0; second=substr(clock, 7, 2)+0
+      if (year < 1 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return 0
+      leap=(year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))
+      limit=(month == 2 ? (leap ? 29 : 28) : (month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31))
+      return day >= 1 && day <= limit
+    }
+    NR == 1 { next }
+    {
+      if (NR > 13 || NF != 15) exit 1
+      for (i=1; i<=NF; i++) if ($i == "") exit 1
+      if ($1 != "cfip-sidecar-reserve-v1" || $2 !~ /^[0-9]+$/ || !valid_ipv4($4)) exit 1
+      if (!valid_timestamp($3)) exit 1
+      for (i=5; i<=9; i++) if (!decimal($i)) exit 1
+      if ($12 !~ /^[0-9]+$/ || $13 !~ /^[0-9]+$/) exit 1
+      if (($10 != "000" && $10 !~ /^[1-5][0-9][0-9]$/) || ($11 != "000" && $11 !~ /^[1-5][0-9][0-9]$/)) exit 1
+      if ($8 + 0 > $6 + 0 || $8 + 0 > $7 + 0 || $9 + 0 < $8 + 0 || $8 + 0 >= 3.5) exit 1
+      if (($14 == "observation" && $15 != "emergency_observation") || ($14 == "failed" && $15 != "failed_observation")) exit 1
+      if ($14 != "observation" && $14 != "failed") exit 1
+      if ($14 == "observation" && ($10 != "200" || $11 != "200" || $12 + 0 < 20000000 || $13 + 0 < 20000000 || $8 + 0 < 2.0)) exit 1
+      rows++
+      if (NR == 2) export_epoch=$2
+      else if ($2 != export_epoch) exit 1
+    }
+    END { if (rows < 1 || rows > 12) exit 1 }
+  ' "$file" || die "reserve source rows are malformed or exceed the export contract"
+}
+
+emergency_reserve_occupied_ips() {
+  require_cloudflare_config
+  command -v jq >/dev/null 2>&1 || die "emergency reserve requires jq for Cloudflare DNS exclusion"
+  [ "$IP_VERSION" != "ipv6" ] || die "emergency reserve currently supports only Cloudflare IPv4 candidates"
+  local names name api response records ip
+  names="$CF_RECORD_NAMES"
+  [ -n "$names" ] || names="$CF_RECORD_NAME"
+  [ -n "$names" ] || die "emergency reserve requires CF_RECORD_NAME or CF_RECORD_NAMES"
+  for name in $names; do
+    api="https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$name"
+    response="$(cf_api GET "$api" 2>/dev/null || true)"
+    echo "$response" | jq -e '.success == true' >/dev/null 2>&1 \
+      || die "emergency reserve cannot verify active DNS slots from Cloudflare"
+    records="$(echo "$response" | jq -r '.result[]?.content // empty')"
+    [ -n "$records" ] || die "emergency reserve found no active DNS address for a managed slot"
+    while IFS= read -r ip; do
+      is_valid_ipv4 "$ip" || die "emergency reserve received an invalid active DNS address"
+      printf '%s\n' "$ip"
+    done <<EOF
+$records
+EOF
+  done
+}
+
+emergency_reserve_refresh_pool() {
+  local occupied_file="$1" pool_tmp="$EMERGENCY_RESERVE_POOL_FILE.tmp.$$"
+  mkdir -p "$(dirname "$EMERGENCY_RESERVE_POOL_FILE")"
+  printf 'candidate_ip\tconsecutive_pass_days\tlatest_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tsource_export_epoch\tpath_mode\n' > "$pool_tmp"
+  if [ -s "$EMERGENCY_RESERVE_HISTORY_FILE" ]; then
+    awk -F '\t' -v minimum="${CFST_EMERGENCY_RESERVE_MIN_MBPS:-2.0}" \
+      -v required="${CFST_EMERGENCY_RESERVE_REQUIRED_DAYS:-3}" \
+      -v occupied_file="$occupied_file" \
+      -v max_age="${CFST_EMERGENCY_RESERVE_QUALIFICATION_MAX_AGE_SECONDS:-345600}" \
+      -v now="$(date +%s)" '
+      function leap_year(year) { return (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)) }
+      function day_ordinal(date, year, month, day, days, i) {
+        if (date !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return -1
+        year = substr(date, 1, 4) + 0; month = substr(date, 6, 2) + 0; day = substr(date, 9, 2) + 0
+        if (year < 1 || month < 1 || month > 12) return -1
+        limit = (month == 2 ? (leap_year(year) ? 29 : 28) : (month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31))
+        if (day < 1 || day > limit) return -1
+        days = 365 * (year - 1) + int((year - 1) / 4) - int((year - 1) / 100) + int((year - 1) / 400)
+        for (i = 1; i < month; i++) days += (i == 2 ? (leap_year(year) ? 29 : 28) : (i == 4 || i == 6 || i == 9 || i == 11 ? 30 : 31))
+        return days + day
+      }
+      BEGIN {
+        while ((getline line < occupied_file) > 0) if (line != "") occupied[line] = 1
+        close(occupied_file)
+      }
+      NR == 1 { next }
+      # Keep qualifying reserve history across bounded exports. A missing row
+      # means it was not sampled this cycle; an explicit failed row is what
+      # breaks continuity.
+      $2 != "" && !($2 in occupied) && ($3 + 0) <= now + 300 && now - ($3 + 0) <= max_age {
+        ip=$2; day=day_ordinal(substr($1, 1, 10)); if (day < 0) next
+        key=ip SUBSEP day
+        if (!(key in day_seen)) { day_seen[key]=1; day_ok[key]=1; day_rounds[key]=0; day_min[key]=""; day_avg[key]=0; day_rows[key]=0; day_latest[key]=""; day_epoch[key]="" }
+        if ($8 != "pass" || $6 != "200" || $7 != "200" || ($4 + 0) < minimum) day_ok[key]=0
+        if ($8 == "pass" && $6 == "200" && $7 == "200") day_rounds[key] += 2
+        day_rows[key]++
+        if (day_min[key] == "" || ($4 + 0) < day_min[key]) day_min[key]=$4+0
+        day_avg[key] += $5 + 0
+        if (day_latest[key] == "" || $1 > day_latest[key]) { day_latest[key]=$1; day_epoch[key]=$3 }
+        if (!(ip in max_day) || day > max_day[ip]) max_day[ip]=day
+        ips[ip]=1
+      }
+      END {
+        for (ip in ips) {
+          day=max_day[ip]; streak=0; min_window=""; avg_sum=0; rows=0; last=""; epoch=""
+          while (day >= 0) {
+            key=ip SUBSEP day
+            if (!(key in day_seen) || !day_ok[key] || day_rounds[key] < 2 || day_min[key] < minimum) break
+            streak++
+            if (min_window == "" || day_min[key] < min_window) min_window=day_min[key]
+            avg_sum += day_avg[key]; rows += day_rows[key]
+            if (streak == 1) { last=day_latest[key]; epoch=day_epoch[key] }
+            day--
+          }
+          if (streak > 0 && rows > 0) {
+            rank=(streak >= required ? 2 : 1)
+            status=(streak >= required ? "awaiting_passwall_gate" : "observing")
+            printf "%d\t%s\t%d\t%.2f\t%.2f\t%s\t%s\t%s\t%s\n", rank, ip, streak, min_window, avg_sum / rows, last, status, epoch, "sidecar_reserve"
+          }
+        }
+      }
+    ' "$EMERGENCY_RESERVE_HISTORY_FILE" \
+      | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k3,3nr -k4,4nr -k5,5nr \
+      | head -n "${CFST_EMERGENCY_RESERVE_LIMIT:-12}" \
+      | cut -f2- >> "$pool_tmp"
+  fi
+  chmod 600 "$pool_tmp"
+  mv -f "$pool_tmp" "$EMERGENCY_RESERVE_POOL_FILE"
+}
+
+emergency_reserve_command() {
+  local occupied_file source_row_count=0 accepted_count=0 excluded_count=0 stale_count=0 new_count=0 now
+  local schema epoch observed ip direct round1 round2 minimum average http1 http2 bytes1 bytes2 status tier extra result_tmp occupied_tmp
+  local reserve_min required_days reserve_limit source_max_age qualification_max_age min_required_history
+  acquire_lock
+  mkdir -p "$APP_DIR"
+  now="$(date +%s)"
+  occupied_tmp="$APP_DIR/emergency-reserve-occupied.tmp.$$"
+  emergency_reserve_occupied_ips | sort -u > "$occupied_tmp"
+  if [ ! -e "$EMERGENCY_RESERVE_HISTORY_FILE" ]; then
+    printf 'observed_at\tcandidate_ip\tsource_export_epoch\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\treason\n' > "$EMERGENCY_RESERVE_HISTORY_FILE"
+    chmod 600 "$EMERGENCY_RESERVE_HISTORY_FILE"
+  fi
+  result_tmp="$EMERGENCY_RESERVE_REPORT_FILE.tmp.$$"
+  if [ ! -f "$EMERGENCY_RESERVE_SOURCE_FILE" ]; then
+    printf 'observed_at\tsource\tsource_rows\tnew_rows\texcluded_occupied\tstale_rows\taccepted_rows\tqualified_review_count\tstatus\n' > "$result_tmp"
+    printf '%s\t%s\t0\t0\t0\t0\t0\t0\tno_source\n' "$(date '+%F %T')" "$EMERGENCY_RESERVE_SOURCE_FILE" >> "$result_tmp"
+    chmod 600 "$result_tmp"; mv -f "$result_tmp" "$EMERGENCY_RESERVE_REPORT_FILE"
+    emergency_reserve_refresh_pool "$occupied_tmp"
+    rm -f "$occupied_tmp"
+    cat "$EMERGENCY_RESERVE_REPORT_FILE"
+    return 0
+  fi
+  [ ! -L "$EMERGENCY_RESERVE_SOURCE_FILE" ] || die "reserve source must not be a symlink"
+  [ "$(wc -c < "$EMERGENCY_RESERVE_SOURCE_FILE" | tr -d ' ')" -le 131072 ] || die "reserve source is unexpectedly large"
+  validate_emergency_reserve_source "$EMERGENCY_RESERVE_SOURCE_FILE"
+  reserve_min="${CFST_EMERGENCY_RESERVE_MIN_MBPS:-2.0}"
+  required_days="${CFST_EMERGENCY_RESERVE_REQUIRED_DAYS:-3}"
+  reserve_limit="${CFST_EMERGENCY_RESERVE_LIMIT:-12}"
+  source_max_age="${CFST_EMERGENCY_RESERVE_MAX_AGE_SECONDS:-21600}"
+  qualification_max_age="${CFST_EMERGENCY_RESERVE_QUALIFICATION_MAX_AGE_SECONDS:-345600}"
+  awk -v value="$reserve_min" 'BEGIN {if (value !~ /^[0-9]+([.][0-9]+)?$/ || value + 0 < 2.0 || value + 0 >= 3.5) exit 1}' \
+    || die "emergency reserve minimum must be at least 2.0 and below 3.5 MB/s"
+  [[ "$required_days" =~ ^[0-9]+$ ]] && [ "$required_days" -ge 3 ] && [ "$required_days" -le 30 ] \
+    || die "emergency reserve required days must be between 3 and 30"
+  [[ "$reserve_limit" =~ ^[0-9]+$ ]] && [ "$reserve_limit" -ge 1 ] && [ "$reserve_limit" -le 12 ] \
+    || die "emergency reserve limit must be between 1 and 12"
+  [[ "$source_max_age" =~ ^[0-9]+$ ]] && [ "$source_max_age" -ge 1 ] && [ "$source_max_age" -le 21600 ] \
+    || die "emergency reserve source age must be between 1 and 21600 seconds"
+  [[ "$qualification_max_age" =~ ^[0-9]+$ ]] \
+    || die "emergency reserve qualification history age must be an integer"
+  min_required_history=$(( (required_days + 1) * 86400 ))
+  [ "$qualification_max_age" -ge "$min_required_history" ] \
+    || die "emergency reserve history age must cover required days plus one day of schedule tolerance"
+  while IFS=$'\t' read -r schema epoch observed ip direct round1 round2 minimum average http1 http2 bytes1 bytes2 status tier extra; do
+    [ -n "$ip" ] || continue
+    source_row_count=$((source_row_count + 1))
+    [ "$schema" = "cfip-sidecar-reserve-v1" ] && [ "$tier" = "emergency_observation" -o "$tier" = "failed_observation" ] \
+      || die "reserve source row schema or tier is invalid"
+    is_valid_ipv4 "$ip" \
+      || die "reserve source candidate IP is invalid"
+    [ -z "$extra" ] || die "reserve source row values are invalid"
+    if grep -Fqx "$ip" "$occupied_tmp"; then excluded_count=$((excluded_count + 1)); continue; fi
+    if ! [[ "$epoch" =~ ^[0-9]+$ ]] || [ $((now - epoch)) -lt 0 ] || [ $((now - epoch)) -gt "${CFST_EMERGENCY_RESERVE_MAX_AGE_SECONDS:-21600}" ]; then stale_count=$((stale_count + 1)); continue; fi
+    if awk -F '\t' -v ip="$ip" -v epoch="$epoch" 'NR > 1 && $2 == ip && $3 == epoch {found=1} END {exit found ? 0 : 1}' "$EMERGENCY_RESERVE_HISTORY_FILE"; then continue; fi
+    if [ "$status" = "observation" ] && [ "$http1" = "200" ] && [ "$http2" = "200" ] \
+      && [ "${bytes1:-0}" -ge 20000000 ] && [ "${bytes2:-0}" -ge 20000000 ] \
+      && awk -v minimum="$minimum" -v floor="${CFST_EMERGENCY_RESERVE_MIN_MBPS:-2.0}" 'BEGIN {exit minimum >= floor ? 0 : 1}'; then
+      status=pass; accepted_count=$((accepted_count + 1))
+    else
+      status=failed
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$observed" "$ip" "$epoch" "$minimum" "$average" "$http1" "$http2" "$status" \
+      "$([ "$status" = pass ] && echo pass_two_http_rounds || echo failed_round_or_floor)" >> "$EMERGENCY_RESERVE_HISTORY_FILE"
+    new_count=$((new_count + 1))
+  done < <(tail -n +2 "$EMERGENCY_RESERVE_SOURCE_FILE")
+  emergency_reserve_refresh_pool "$occupied_tmp"
+  rm -f "$occupied_tmp"
+  result_tmp="$EMERGENCY_RESERVE_REPORT_FILE.tmp.$$"
+  printf 'observed_at\tsource\tsource_rows\tnew_rows\texcluded_occupied\tstale_rows\taccepted_rows\tqualified_review_count\tstatus\n' > "$result_tmp"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$EMERGENCY_RESERVE_SOURCE_FILE" "$source_row_count" "$new_count" "$excluded_count" "$stale_count" "$accepted_count" \
+    "$(awk 'NR > 1 && $6 == "awaiting_passwall_gate" {count++} END {print count + 0}' "$EMERGENCY_RESERVE_POOL_FILE")" "$( [ "$new_count" -gt 0 ] && echo updated || echo already_processed )" >> "$result_tmp"
+  chmod 600 "$result_tmp"; mv -f "$result_tmp" "$EMERGENCY_RESERVE_REPORT_FILE"
+  cat "$EMERGENCY_RESERVE_REPORT_FILE"
 }
 
 passwall_node_benchmark_command() {
@@ -2812,8 +3098,21 @@ apply_guard_repair_report_updates() {
 passwall_current_address() {
   local section
   section="$(passwall_current_tcp_node)"
-  [ -n "$section" ] || return 0
-  uci -q get "passwall.$section.address" 2>/dev/null || true
+  if [ -n "$section" ]; then
+    uci -q get "passwall.$section.address" 2>/dev/null || true
+  else
+    passwall_runtime_address
+  fi
+}
+
+passwall_current_history_section() {
+  local section
+  section="$(passwall_current_tcp_node)"
+  if [ -n "$section" ]; then
+    printf '%s\n' "$section"
+  elif [ -n "$(passwall_runtime_address)" ]; then
+    printf '%s\n' "runtime_fallback"
+  fi
 }
 
 passwall_current_record_name() {
@@ -2841,12 +3140,14 @@ passwall_stable_repair_degraded_count() {
     echo 0
     return 0
   }
-  local section
-  section="$(passwall_current_tcp_node)"
+  local section address
+  section="$(passwall_current_history_section)"
+  address="$(passwall_current_address)"
   awk -F '\t' \
     -v section="$section" \
+    -v address="$address" \
     -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" '
-    NR > 1 && $2 != "" && (section == "" || $2 == section) {
+    NR > 1 && $2 != "" && ((section != "" && $2 == section) || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {
       if ($11 == "degraded" || ($9 + 0) < min_speed) count++
       else count=0
     }
@@ -3003,7 +3304,7 @@ EOF
   if ! passwall_stable_repair_degraded; then
     local degraded_count current_section
     degraded_count="$(passwall_stable_repair_degraded_count)"
-    current_section="$(passwall_current_tcp_node)"
+    current_section="$(passwall_current_history_section)"
     printf '%s\tnot_checked\tnot_checked\tskip_not_degraded\tcurrent_section=%s consecutive_degraded=%s need=%s\n' \
       "$target_name" "${current_section:-unknown}" "$degraded_count" "${CFST_PASSWALL_STABLE_REPAIR_DEGRADED_COUNT:-2}"
     return 0
@@ -4285,6 +4586,17 @@ main() {
       external_candidate_check_command
       return
       ;;
+    passwall-path-audit)
+      need_cmd awk
+      passwall_path_audit_command
+      return
+      ;;
+    emergency-reserve)
+      need_cmd awk
+      need_cmd sed
+      emergency_reserve_command
+      return
+      ;;
   esac
   install_deps_openwrt
   need_cmd jq
@@ -4311,6 +4623,8 @@ main() {
     passwall-node-topology) passwall_node_topology_command ;;
     passwall-node-degradation) passwall_node_degradation_command ;;
     passwall-node-benchmark) passwall_node_benchmark_command ;;
+    passwall-path-audit) passwall_path_audit_command ;;
+    emergency-reserve) emergency_reserve_command ;;
     passwall-candidate-validate) passwall_candidate_validate_command ;;
     passwall-stable-repair) passwall_stable_repair_command ;;
     stability-update) stability_update_command ;;

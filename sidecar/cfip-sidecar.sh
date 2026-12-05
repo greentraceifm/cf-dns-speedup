@@ -41,6 +41,10 @@ SIDECAR_PROXY_MIN_MBPS="${SIDECAR_PROXY_MIN_MBPS:-6.5}"
 SIDECAR_EXPORT_OBSERVATION_MIN_MBPS="${SIDECAR_EXPORT_OBSERVATION_MIN_MBPS:-3.5}"
 SIDECAR_EXPORT_EXCELLENT_MIN_MBPS="${SIDECAR_EXPORT_EXCELLENT_MIN_MBPS:-6.5}"
 SIDECAR_EXPORT_LIMIT="${SIDECAR_EXPORT_LIMIT:-3}"
+SIDECAR_RESERVE_ENABLED="${SIDECAR_RESERVE_ENABLED:-0}"
+SIDECAR_RESERVE_MIN_MBPS="${SIDECAR_RESERVE_MIN_MBPS:-2.0}"
+SIDECAR_RESERVE_CANDIDATE_LIMIT="${SIDECAR_RESERVE_CANDIDATE_LIMIT:-12}"
+SIDECAR_RESERVE_EXPORT_LIMIT="${SIDECAR_RESERVE_EXPORT_LIMIT:-12}"
 SIDECAR_PROXY_MIN_BYTES="${SIDECAR_PROXY_MIN_BYTES:-20000000}"
 SIDECAR_PROXY_ROUNDS="${SIDECAR_PROXY_ROUNDS:-2}"
 SIDECAR_DIAG_ALT_URL="${SIDECAR_DIAG_ALT_URL:-https://speed.cloudflare.com/__down?bytes=20000000}"
@@ -68,8 +72,10 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 LOCK_FILE="$SIDECAR_RUN_DIR/sidecar.lock"
 LOG_FILE="$SIDECAR_DATA_DIR/sidecar.log"
 EXPORT_FILE="$SIDECAR_EXPORT_DIR/candidates.latest.tsv"
+RESERVE_EXPORT_FILE="${SIDECAR_RESERVE_EXPORT_FILE:-$SIDECAR_EXPORT_DIR/reserve-candidates.latest.tsv}"
 ACTIVE_CONTAINERS=""
 ACTIVE_CONFIGS=()
+RESERVE_VALIDATION_REPORT=""
 
 log() {
   mkdir -p "$SIDECAR_DATA_DIR"
@@ -142,6 +148,39 @@ export_candidates() {
       --limit "$SIDECAR_EXPORT_LIMIT"
   )" || die "candidate export failed; previous export was preserved"
   log "candidate export complete: $result; destination=$EXPORT_FILE"
+}
+
+export_reserve_candidates() {
+  local report="$1" result
+  prepare_export_dir
+  result="$(
+    "$PYTHON_BIN" "$SCRIPT_DIR/export-reserve-candidates.py" \
+      --source "$report" --destination "$RESERVE_EXPORT_FILE" \
+      --min-mbps "$SIDECAR_RESERVE_MIN_MBPS" \
+      --limit "$SIDECAR_RESERVE_EXPORT_LIMIT"
+  )" || die "reserve candidate export failed; previous reserve export was preserved"
+  log "reserve candidate export complete: $result; destination=$RESERVE_EXPORT_FILE"
+}
+
+validate_reserve_config() {
+  case "$SIDECAR_RESERVE_ENABLED" in
+    0|1) ;;
+    *) die "SIDECAR_RESERVE_ENABLED must be 0 or 1" ;;
+  esac
+  [ "$SIDECAR_RESERVE_ENABLED" = "1" ] || return 0
+  awk -v value="$SIDECAR_RESERVE_MIN_MBPS" \
+    'BEGIN {if (value !~ /^[0-9]+([.][0-9]+)?$/ || value + 0 < 2.0 || value + 0 >= 3.5) exit 1}' \
+    || die "SIDECAR_RESERVE_MIN_MBPS must be at least 2.0 and below 3.5 MB/s"
+  case "$SIDECAR_RESERVE_CANDIDATE_LIMIT" in
+    ''|*[!0-9]*) die "SIDECAR_RESERVE_CANDIDATE_LIMIT must be an integer" ;;
+  esac
+  [ "$SIDECAR_RESERVE_CANDIDATE_LIMIT" -ge 1 ] && [ "$SIDECAR_RESERVE_CANDIDATE_LIMIT" -le 12 ] \
+    || die "SIDECAR_RESERVE_CANDIDATE_LIMIT must be between 1 and 12"
+  case "$SIDECAR_RESERVE_EXPORT_LIMIT" in
+    ''|*[!0-9]*) die "SIDECAR_RESERVE_EXPORT_LIMIT must be an integer" ;;
+  esac
+  [ "$SIDECAR_RESERVE_EXPORT_LIMIT" -ge 1 ] && [ "$SIDECAR_RESERVE_EXPORT_LIMIT" -le 12 ] \
+    || die "SIDECAR_RESERVE_EXPORT_LIMIT must be between 1 and 12"
 }
 
 acquire_lock() {
@@ -349,7 +388,8 @@ run_direct_scan() {
 }
 
 select_candidates() {
-  awk -F, -v limit="$SIDECAR_CANDIDATE_LIMIT" '
+  local source="$1" limit="${2:-$SIDECAR_CANDIDATE_LIMIT}"
+  awk -F, -v limit="$limit" '
     NR > 1 && count < limit {
       gsub(/\r/, "", $0); gsub(/[[:space:]]/, "", $1)
       if ($1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
@@ -438,6 +478,18 @@ validate_candidate() {
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$observed_at" "$candidate" "$direct_speed" "$speed1" "$speed2" "$min_speed" "$avg_speed" \
     "$http1" "$http2" "$status" "$profile_sha" "sidecar_proxy" >>"$report"
+  if [ -n "$RESERVE_VALIDATION_REPORT" ]; then
+    local reserve_status
+    reserve_status="failed"
+    if [ "$http1" = "200" ] && [ "$http2" = "200" ] \
+      && [ "$bytes1" -ge "$SIDECAR_PROXY_MIN_BYTES" ] && [ "$bytes2" -ge "$SIDECAR_PROXY_MIN_BYTES" ] \
+      && awk -v speed="$min_speed" -v floor="$SIDECAR_RESERVE_MIN_MBPS" 'BEGIN {exit speed >= floor ? 0 : 1}'; then
+      reserve_status="observation"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$observed_at" "$candidate" "$direct_speed" "$speed1" "$speed2" "$min_speed" "$avg_speed" \
+      "$http1" "$http2" "$bytes1" "$bytes2" "$reserve_status" >>"$RESERVE_VALIDATION_REPORT"
+  fi
   log "proxy validation: candidate=$candidate min=${min_speed}MB/s avg=${avg_speed}MB/s status=$status"
 }
 
@@ -513,9 +565,10 @@ diagnose() {
 }
 
 observe() {
-  local run_id report direct candidates count qualified candidate direct_speed
+  local run_id report reserve_report direct candidates production_candidates reserve_candidates count qualified candidate direct_speed
   acquire_lock
   need_cmd "$DOCKER_BIN"; need_cmd "$CURL_BIN"; need_cmd "$PYTHON_BIN"; need_cmd flock; need_cmd timeout
+  validate_reserve_config
   gate_check
   network_check || die "sidecar ipvlan network is missing or invalid"
   image_check
@@ -524,6 +577,7 @@ observe() {
   network_probe
   run_id="$(date '+%Y%m%d-%H%M%S')"
   report="$SIDECAR_DATA_DIR/observations/sidecar-observation-$run_id.tsv"
+  reserve_report="$SIDECAR_RUN_DIR/reserve-observation-$run_id.tsv"
   direct="$SIDECAR_DATA_DIR/observations/direct-$run_id.csv"
   printf 'observed_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\tprofile_sha256\tpath_mode\n' >"$report"
   count="$SIDECAR_DIRECT_INITIAL_COUNT"
@@ -536,7 +590,18 @@ observe() {
     run_direct_scan "$count" "$direct"
   fi
   candidates="$SIDECAR_RUN_DIR/candidates.tsv"
-  select_candidates "$direct" >"$candidates"
+  production_candidates="$SIDECAR_RUN_DIR/production-candidates.tsv"
+  select_candidates "$direct" "$SIDECAR_CANDIDATE_LIMIT" >"$production_candidates"
+  RESERVE_VALIDATION_REPORT=""
+  if [ "$SIDECAR_RESERVE_ENABLED" = "1" ]; then
+    printf 'observed_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\n' >"$reserve_report"
+    RESERVE_VALIDATION_REPORT="$reserve_report"
+    reserve_candidates="$SIDECAR_RUN_DIR/reserve-candidates.tsv"
+    select_candidates "$direct" "$SIDECAR_RESERVE_CANDIDATE_LIMIT" >"$reserve_candidates"
+    awk -F '\t' '!seen[$1]++' "$production_candidates" "$reserve_candidates" >"$candidates"
+  else
+    cp "$production_candidates" "$candidates"
+  fi
   [ -s "$candidates" ] || die "direct scan produced no candidates"
   while IFS=$'\t' read -r candidate direct_speed; do
     validate_candidate "$candidate" "$direct_speed" "$report"
@@ -544,6 +609,12 @@ observe() {
   cp "$report" "$SIDECAR_DATA_DIR/sidecar-observation.latest.tsv"
   cp "$direct" "$SIDECAR_DATA_DIR/direct.latest.csv"
   export_candidates "$report"
+  if [ "$SIDECAR_RESERVE_ENABLED" = "1" ]; then
+    export_reserve_candidates "$reserve_report"
+  else
+    printf 'observed_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\n' >"$reserve_report"
+    export_reserve_candidates "$reserve_report"
+  fi
   find "$SIDECAR_DATA_DIR/observations" -type f -mtime +30 -delete 2>/dev/null || true
   log "observation complete: report=$report; no DNS or champion-pool update was attempted"
 }

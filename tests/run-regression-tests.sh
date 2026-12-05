@@ -693,6 +693,26 @@ grep -q '^topology_status=runtime_fallback$' "$TMP_DIR/passwall-runtime-node-che
   || fail "passwall node check should still write the topology report"
 [ -z "$current_passwall_node" ] || fail "read-only passwall-node-check changed the UCI global node"
 pass "passwall node check observes active runtime fallback without changing PassWall"
+current_passwall_node=""
+passwall_current_tcp_node() { echo "$current_passwall_node"; }
+passwall_current_address() {
+  if [ -n "$current_passwall_node" ]; then echo auto3.example.test; else passwall_runtime_address; fi
+}
+cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
+observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
+2026-07-05 09:05:00	legacyNode	legacy	104.17.10.9	443	5242880	3.0	1700000	1.62	200	degraded	104.17.10.9
+2026-07-05 15:05:00	legacyNode	legacy	104.17.10.9	443	5242880	3.2	1600000	1.53	200	degraded	104.17.10.9
+2026-07-05 15:10:00	otherNode	other	other.example.test	443	5242880	3.0	1700000	1.62	200	degraded	104.17.10.8
+EOF
+CFST_PASSWALL_DEGRADED_WARN_COUNT=2
+passwall_node_degraded_count_result="$(passwall_node_degraded_count)"
+[ "$passwall_node_degraded_count_result" = "2" ] || fail "runtime fallback degradation count should use the active runtime address"
+print_passwall_node_degradation > "$TMP_DIR/passwall-runtime-degradation.tsv"
+awk -F '\t' 'NR == 2 && $1 == "runtime_fallback" && $2 == "104.17.10.9" && $3 == "1.53" && $5 == "2" && $7 == "needs_maintenance" {found=1} END {exit found ? 0 : 1}' "$TMP_DIR/passwall-runtime-degradation.tsv" \
+  || fail "runtime fallback degradation report should flag repeated low throughput"
+passwall_stable_repair_degraded_count_result="$(passwall_stable_repair_degraded_count)"
+[ "$passwall_stable_repair_degraded_count_result" = "2" ] || fail "stable repair should count only the active runtime fallback history"
+pass "runtime fallback degradation history is isolated and actionable"
 current_passwall_node="slowNode"
 current_acl_node="slowNode"
 passwall_restart_for_node_benchmark() { :; }

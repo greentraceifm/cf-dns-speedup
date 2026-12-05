@@ -36,6 +36,17 @@ CANARY_ALLOWED_FILE="${CFIP_ROUTER_CANARY_ALLOWED_FILE:-}"
 PRIMARY_CANARY_HISTORY_FILE="${CFIP_ROUTER_PRIMARY_CANARY_HISTORY_FILE:-$APP_DIR/router-primary-canary-history.tsv}"
 PRIMARY_CANARY_REPORT_FILE="${CFIP_ROUTER_PRIMARY_CANARY_REPORT_FILE:-$APP_DIR/router-primary-canary.latest.tsv}"
 PRIMARY_CANARY_QUALIFIED_FILE="${CFIP_ROUTER_PRIMARY_CANARY_QUALIFIED_FILE:-$APP_DIR/router-primary-baseline-qualified.tsv}"
+RESERVE_SOURCE_FILE="${CFIP_ROUTER_RESERVE_SOURCE_FILE:-$APP_DIR/reserve-candidates.latest.tsv}"
+RESERVE_HISTORY_FILE="${CFIP_ROUTER_RESERVE_HISTORY_FILE:-$APP_DIR/router-reserve-canary-history.tsv}"
+RESERVE_REPORT_FILE="${CFIP_ROUTER_RESERVE_REPORT_FILE:-$APP_DIR/router-reserve-canary.latest.tsv}"
+RESERVE_QUALIFIED_FILE="${CFIP_ROUTER_RESERVE_QUALIFIED_FILE:-$APP_DIR/router-reserve-passwall-qualified.tsv}"
+RESERVE_SCHEMA_VERSION="cfip-sidecar-reserve-v1"
+RESERVE_EXPECTED_HEADER=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\treserve_tier'
+RESERVE_MIN_MBPS="${CFIP_ROUTER_RESERVE_MIN_MBPS:-2.0}"
+RESERVE_MAX_MBPS="${CFIP_ROUTER_RESERVE_MAX_MBPS:-3.5}"
+RESERVE_REQUIRED_DAYS="${CFIP_ROUTER_RESERVE_REQUIRED_DAYS:-3}"
+RESERVE_QUALIFICATION_MAX_AGE_SECONDS="${CFIP_ROUTER_RESERVE_QUALIFICATION_MAX_AGE_SECONDS:-345600}"
+RESERVE_SOURCE_MAX_AGE_SECONDS="${CFIP_ROUTER_RESERVE_SOURCE_MAX_AGE_SECONDS:-21600}"
 CANARY_REQUIRED_DAYS="${CFIP_ROUTER_CANARY_REQUIRED_DAYS:-3}"
 CANARY_QUALIFICATION_MAX_AGE_SECONDS="${CFIP_ROUTER_CANARY_QUALIFICATION_MAX_AGE_SECONDS:-604800}"
 CANARY_PID=""
@@ -85,6 +96,20 @@ load_config() {
   [[ "$CANARY_NICE" =~ ^[0-9]+$ ]] && [ "$CANARY_NICE" -le 19 ] \
     || die "router canary nice value must be between 0 and 19"
   case "$CANARY_URL" in https://*) ;; *) die "router canary URL must use HTTPS" ;; esac
+  decimal_at_least "$RESERVE_MIN_MBPS" 2.0 \
+    || die "reserve canary threshold cannot be below 2.0 MB/s"
+  decimal_value "$RESERVE_MAX_MBPS" \
+    && awk -v minimum="$RESERVE_MIN_MBPS" -v maximum="$RESERVE_MAX_MBPS" 'BEGIN {exit maximum > minimum && maximum <= 3.5 ? 0 : 1}' \
+    || die "reserve canary upper bound must be above the minimum and no higher than 3.5 MB/s"
+  [ "$RESERVE_MAX_MBPS" = "3.5" ] || die "reserve canary upper bound must remain 3.5 MB/s"
+  [[ "$RESERVE_REQUIRED_DAYS" =~ ^[0-9]+$ ]] && [ "$RESERVE_REQUIRED_DAYS" -ge 3 ] \
+    || die "reserve canary requires at least three distinct passing days"
+  [[ "$RESERVE_QUALIFICATION_MAX_AGE_SECONDS" =~ ^[0-9]+$ ]] \
+    && [ "$RESERVE_QUALIFICATION_MAX_AGE_SECONDS" -ge $((RESERVE_REQUIRED_DAYS * 86400)) ] \
+    || die "reserve qualification history window is too short"
+  [[ "$RESERVE_SOURCE_MAX_AGE_SECONDS" =~ ^[0-9]+$ ]] \
+    && [ "$RESERVE_SOURCE_MAX_AGE_SECONDS" -gt 0 ] && [ "$RESERVE_SOURCE_MAX_AGE_SECONDS" -le 21600 ] \
+    || die "reserve source age must be between 1 and 21600 seconds"
 }
 
 prepare_dirs() {
@@ -148,6 +173,9 @@ main_project_lock_busy() {
 assert_no_project_lock() {
   if main_project_lock_busy; then
     die "main CFIP project lock is busy; canary stopped before start"
+  fi
+  if main_project_lock_busy /tmp/cfip-sidecar-auto-sync.lock; then
+    die "sidecar auto-sync lock is busy; canary stopped before start"
   fi
   if main_project_lock_busy "$PASSWALL_OBSERVE_LOCK"; then
     die "PassWall observation lock is busy; canary stopped before start"
@@ -221,6 +249,109 @@ candidate_source_epoch() {
   fi
   [ -n "$epoch" ] || die "candidate source epoch is missing"
   printf '%s\n' "$epoch"
+}
+
+validate_reserve_export_file() {
+  local source="$1" size header now first_epoch="" row_count=0
+  local schema epoch observed ip direct round1 round2 minimum average http1 http2 bytes1 bytes2 status tier extra
+  local eligible_count=0
+  [ -f "$source" ] && [ ! -L "$source" ] || die "reserve export must be a regular non-symlink file"
+  size="$(wc -c <"$source" | tr -d ' ')"
+  [ "$size" -gt 0 ] && [ "$size" -le 131072 ] || die "reserve export size is outside the allowed range"
+  [ "$(head -n 1 "$source")" = "$RESERVE_EXPECTED_HEADER" ] || die "reserve export header is invalid"
+  awk -F '\t' 'NR > 1 && NF != 15 {exit 1}' "$source" || die "reserve export has an invalid field count"
+  [ "$(wc -l <"$source" | tr -d ' ')" -le 13 ] || die "reserve export has too many rows"
+  now="$(date +%s)"
+  while IFS=$'\t' read -r schema epoch observed ip direct round1 round2 minimum average http1 http2 bytes1 bytes2 status tier extra; do
+    [ -n "$ip" ] || continue
+    [ -z "${extra:-}" ] || die "reserve export contains extra fields"
+    [ "$schema" = "$RESERVE_SCHEMA_VERSION" ] || die "reserve export schema is invalid"
+    [[ "$epoch" =~ ^[0-9]{10}$ ]] && [ "$epoch" -le "$((now + 300))" ] \
+      && [ "$((now - epoch))" -le "$RESERVE_SOURCE_MAX_AGE_SECONDS" ] \
+      || die "reserve export is stale or has an invalid epoch"
+    [ -z "$first_epoch" ] && first_epoch="$epoch"
+    [ "$epoch" = "$first_epoch" ] || die "reserve export rows have mixed epochs"
+    [[ "$observed" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] \
+      || die "reserve export observed_at is invalid"
+    is_cloudflare_ipv4 "$ip" || die "reserve export candidate is outside Cloudflare IPv4 ranges"
+    decimal_value "$direct" && decimal_value "$round1" && decimal_value "$round2" \
+      && decimal_value "$minimum" && decimal_value "$average" \
+      || die "reserve export speed fields are invalid"
+    [[ "$bytes1" =~ ^[0-9]+$ ]] && [[ "$bytes2" =~ ^[0-9]+$ ]] \
+      || die "reserve export byte counts are invalid"
+    [[ "$http1" = "000" || "$http1" =~ ^[1-5][0-9][0-9]$ ]] \
+      && [[ "$http2" = "000" || "$http2" =~ ^[1-5][0-9][0-9]$ ]] \
+      || die "reserve export HTTP status is invalid"
+    awk -v a="$round1" -v b="$round2" -v m="$minimum" -v avg="$average" \
+      -v floor="$RESERVE_MIN_MBPS" -v ceiling="$RESERVE_MAX_MBPS" \
+      -v status="$status" -v http1="$http1" -v http2="$http2" \
+      -v bytes1="$bytes1" -v bytes2="$bytes2" -v min_bytes="$CANARY_MIN_BYTES" 'BEGIN {
+      expected_min = a < b ? a : b; expected_avg = (a + b) / 2
+      min_diff = m - expected_min; if (min_diff < 0) min_diff = -min_diff
+      avg_diff = avg - expected_avg; if (avg_diff < 0) avg_diff = -avg_diff
+      if (min_diff > 0.011 || avg_diff > 0.011 || m >= ceiling) exit 1
+      if (status == "observation" && (m < floor || http1 != "200" || http2 != "200" || bytes1 < min_bytes || bytes2 < min_bytes)) exit 1
+      exit 0
+    }' || die "reserve export speed statistics are inconsistent or outside the reserve tier"
+    case "$status:$tier" in
+      observation:emergency_observation)
+        [ "$http1" = "200" ] && [ "$http2" = "200" ] \
+          && [[ "$bytes1" =~ ^[0-9]+$ ]] && [[ "$bytes2" =~ ^[0-9]+$ ]] \
+          && [ "$bytes1" -ge "$CANARY_MIN_BYTES" ] && [ "$bytes2" -ge "$CANARY_MIN_BYTES" ] \
+          || die "reserve export observation did not pass complete HTTP rounds"
+        eligible_count=$((eligible_count + 1))
+        ;;
+      failed:failed_observation) ;;
+      *) die "reserve export status and tier do not match" ;;
+    esac
+    row_count=$((row_count + 1))
+  done < <(tail -n +2 "$source")
+  [ "$row_count" -gt 0 ] || die "reserve export has no rows"
+  [ "$eligible_count" -gt 0 ] || die "reserve export has no eligible observation rows"
+}
+
+reserve_candidate_from_source() {
+  local requested="${1:-}" candidate
+  validate_reserve_export_file "$RESERVE_SOURCE_FILE"
+  if [ -n "$requested" ]; then
+    is_cloudflare_ipv4 "$requested" || die "requested reserve candidate is not a Cloudflare IPv4"
+    candidate="$(awk -F '\t' -v ip="$requested" 'NR > 1 && $4 == ip && $14 == "observation" && $15 == "emergency_observation" {print $4; exit}' "$RESERVE_SOURCE_FILE")"
+    [ "$candidate" = "$requested" ] || die "requested reserve candidate is not an eligible observation"
+  else
+    candidate="$(awk -F '\t' '$14 == "observation" && $15 == "emergency_observation" {print $4; exit}' "$RESERVE_SOURCE_FILE")"
+  fi
+  printf '%s\n' "$candidate"
+}
+
+reserve_candidate_source_epoch() {
+  local candidate="$1" epoch
+  epoch="$(awk -F '\t' -v ip="$candidate" 'NR > 1 && $4 == ip && $14 == "observation" && $15 == "emergency_observation" {print $2; exit}' "$RESERVE_SOURCE_FILE")"
+  [ -n "$epoch" ] || die "reserve candidate source epoch is missing"
+  printf '%s\n' "$epoch"
+}
+
+assert_reserve_candidate_not_active() {
+  local candidate="$1" names name response content
+  local -a slots=()
+  [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_ZONE_ID:-}" ] \
+    || die "reserve canary requires Cloudflare credentials for read-only active-slot exclusion"
+  names="${CF_RECORD_NAMES:-}"
+  [ -n "$names" ] || names="${CF_RECORD_NAME:-}"
+  [ -n "$names" ] || names="${CFIP_AUTO_SYNC_PRIMARY_RECORDS:-} ${CFIP_AUTO_SYNC_RECORDS:-}"
+  read -r -a slots <<<"$(printf '%s' "$names" | tr ',\t' '  ' | tr -s ' ')"
+  [ "${#slots[@]}" -eq 5 ] || die "reserve canary requires exactly five configured active DNS slots"
+  for name in "${slots[@]}"; do
+    [[ "$name" =~ ^[A-Za-z0-9.-]+$ ]] || die "active DNS slot name is invalid"
+    response="$(curl -sS --connect-timeout 10 --max-time 30 \
+      -H "Authorization: Bearer $CF_API_TOKEN" \
+      "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$name" 2>/dev/null)" \
+      || die "Cloudflare read-only active-slot lookup failed"
+    printf '%s' "$response" | jq -e '.success == true and (.result | length == 1)' >/dev/null 2>&1 \
+      || die "Cloudflare active-slot lookup did not return exactly one A record"
+    content="$(printf '%s' "$response" | jq -r '.result[0].content' 2>/dev/null)"
+    is_cloudflare_ipv4 "$content" || die "Cloudflare active slot returned an invalid IPv4 address"
+    [ "$content" != "$candidate" ] || die "reserve canary candidate is already used by an active DNS slot"
+  done
 }
 
 proxy_tag_from_runtime() {
@@ -439,7 +570,7 @@ run_isolated_canary() {
   local baseline_config_sha baseline_runtime_sha baseline_staging_sha="" after_pids after_listeners source_epoch
   local round raw http bytes bps speed1=0 speed2=0 bytes1=0 bytes2=0
   local http1=000 http2=000 min_speed avg_speed status observed_at report_tmp
-  local threshold report_file history_file path_mode protect_staging=0
+  local threshold report_file history_file path_mode source_file protect_staging=0
 
   load_config
   need_cmd jq; need_cmd curl; need_cmd netstat; need_cmd pidof; need_cmd sha256sum; need_cmd nice
@@ -465,6 +596,18 @@ run_isolated_canary() {
       history_file="$CANARY_HISTORY_FILE"
       path_mode=router_isolated_xray
       protect_staging=1
+      ;;
+    reserve)
+      baseline_staging_sha="$(sha256sum "$RESERVE_SOURCE_FILE" | awk '{print $1}')"
+      candidate="$(reserve_candidate_from_source "$requested")"
+      source_epoch="$(reserve_candidate_source_epoch "$candidate")"
+      assert_reserve_candidate_not_active "$candidate"
+      threshold="$RESERVE_MIN_MBPS"
+      report_file="$RESERVE_REPORT_FILE"
+      history_file="$RESERVE_HISTORY_FILE"
+      path_mode=router_reserve_isolated_xray
+      source_file="$RESERVE_SOURCE_FILE"
+      protect_staging=2
       ;;
     primary)
       [ -n "$requested" ] || die "primary canary requires an IP"
@@ -511,6 +654,9 @@ run_isolated_canary() {
   if [ "$protect_staging" -eq 1 ]; then
     [ "$(sha256sum "$STAGING_FILE" | awk '{print $1}')" = "$baseline_staging_sha" ] \
       || die "candidate staging file changed during isolated canary"
+  elif [ "$protect_staging" -eq 2 ]; then
+    [ "$(sha256sum "$source_file" | awk '{print $1}')" = "$baseline_staging_sha" ] \
+      || die "reserve source file changed during isolated canary"
   fi
 
   min_speed="$(awk -v a="$speed1" -v b="$speed2" 'BEGIN {printf "%.2f", a < b ? a : b}')"
@@ -540,6 +686,7 @@ run_isolated_canary() {
   case "$mode" in
     candidate) refresh_competition_qualified ;;
     primary) refresh_primary_qualified ;;
+    reserve) refresh_reserve_qualified ;;
   esac
   log "isolated router $mode canary complete: candidate=$candidate min=${min_speed}MB/s status=$status; existing PassWall was not stopped or changed"
 }
@@ -550,6 +697,10 @@ canary_candidate() {
 
 primary_canary_candidate() {
   run_isolated_canary primary "${1:-}"
+}
+
+reserve_canary_candidate() {
+  run_isolated_canary reserve "${1:-}"
 }
 
 canary_plan() {
@@ -613,6 +764,30 @@ refresh_primary_qualification_command() {
   fi
   awk 'NR > 1 {count++} END {print "primary_baseline_qualified_count=" (count + 0)}' \
     "$PRIMARY_CANARY_QUALIFIED_FILE"
+}
+
+refresh_reserve_qualified() {
+  local old_required="$CANARY_REQUIRED_DAYS" old_age="$CANARY_QUALIFICATION_MAX_AGE_SECONDS"
+  CANARY_REQUIRED_DAYS="$RESERVE_REQUIRED_DAYS"
+  CANARY_QUALIFICATION_MAX_AGE_SECONDS="$RESERVE_QUALIFICATION_MAX_AGE_SECONDS"
+  refresh_qualified_report "$RESERVE_HISTORY_FILE" "$RESERVE_QUALIFIED_FILE" \
+    "$RESERVE_MIN_MBPS" passwall_reserve_qualified router_reserve_isolated_xray reserve
+  CANARY_REQUIRED_DAYS="$old_required"
+  CANARY_QUALIFICATION_MAX_AGE_SECONDS="$old_age"
+}
+
+refresh_reserve_qualification_command() {
+  load_config
+  mkdir -p "$(dirname "$RESERVE_QUALIFIED_FILE")"
+  if [ -s "$RESERVE_HISTORY_FILE" ]; then
+    refresh_reserve_qualified
+  else
+    printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n' \
+      >"$RESERVE_QUALIFIED_FILE"
+    chmod 600 "$RESERVE_QUALIFIED_FILE"
+  fi
+  awk 'NR > 1 {count++} END {print "reserve_passwall_qualified_count=" (count + 0)}' \
+    "$RESERVE_QUALIFIED_FILE"
 }
 
 
@@ -762,10 +937,12 @@ main() {
     canary-plan) canary_plan "${2:-}" ;;
     canary) canary_candidate "${2:-}" ;;
     primary-canary) primary_canary_candidate "${2:-}" ;;
+    reserve-canary) reserve_canary_candidate "${2:-}" ;;
     qualify) refresh_qualification_command ;;
     primary-qualify) refresh_primary_qualification_command ;;
+    reserve-qualify) refresh_reserve_qualification_command ;;
     validate-candidate) is_cloudflare_ipv4 "${2:-}" || exit 1 ;;
-    *) echo "Usage: $0 {import FILE|list|canary-plan [IP]|canary [IP]|primary-canary IP|qualify|primary-qualify|validate-candidate IP}" >&2; exit 2 ;;
+    *) echo "Usage: $0 {import FILE|list|canary-plan [IP]|canary [IP]|primary-canary IP|reserve-canary IP|qualify|primary-qualify|reserve-qualify|validate-candidate IP}" >&2; exit 2 ;;
   esac
 }
 

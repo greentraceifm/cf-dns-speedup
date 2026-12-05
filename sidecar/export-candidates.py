@@ -115,7 +115,6 @@ def export_candidates(
                         ),
                     }
                 )
-
     rows.sort(
         key=lambda row: (
             -parse_decimal(row["min_MBps"], "min_MBps"),
