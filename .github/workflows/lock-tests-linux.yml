@@ -10,6 +10,7 @@ on:
       - 'lib/**'
       - 'sidecar/**'
       - 'tests/**'
+      - 'tools/**'
       - '.github/workflows/lock-tests-linux.yml'
   pull_request:
     paths:
@@ -20,6 +21,7 @@ on:
       - 'lib/**'
       - 'sidecar/**'
       - 'tests/**'
+      - 'tools/**'
       - '.github/workflows/lock-tests-linux.yml'
 
 permissions:
@@ -52,3 +54,10 @@ jobs:
           set -Eeuo pipefail
           export CFIP_REQUIRE_REAL_FLOCK=1
           bash tests/run-all-regression-tests.sh
+
+      - name: Validate reserve bootstrap package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n tools/cfip-reserve-sidecar-bootstrap.sh
+          bash tools/cfip-reserve-sidecar-bootstrap.sh --self-test
