@@ -2,11 +2,13 @@
 
 ## 当前状态
 
-2026-12-07 修复安装器的阶段化错误输出，并改为失败时保留备份。当前包已通过 Bash 语法检查及本机生成器自测；Linux 容器预检测试和项目全回归尚待 GitHub Actions 验证。旧包不得继续使用：
+2026-12-07，`.110` 使用 `7476031` 时自测通过，预检在 `libexec_parent_missing` 处退出。旧版在检查该目录前已检查当时清单中的命令。更早一次安装的退出码 `127` 缺少对应的命令证据。
+
+修订版 `7dfd84f` 将目录创建推迟到正式安装，并补查导出读取器调用的 `head`、`tr`、`wc`。本机生成器自测通过。Linux 全回归和隔离容器测试验证了缺目录时的只读预检、安全建目录，以及后检失败时恢复原文件、清理本次新建目录并保留既有目录。[GitHub Actions 验证记录](https://github.com/greentraceifm/cf-dns-speedup/actions/runs/47815661654)
 
 ```text
 tools/cfip-reserve-sidecar-bootstrap.sh
-SHA256=8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6
+SHA256=fd2acc64b78d88e3b4b04461ff0a72afdc8950dcfe30fa37c428077e197c0728
 ```
 
 安装包只负责 `.110` Sidecar 备用观察端：更新 Sidecar 脚本和 reserve 导出器，安装 root-owned 的受限正式/备用导出入口，并把 `SIDECAR_RESERVE_ENABLED=1`、最低 `2.0 MB/s`、最多 12 个候选写入现有配置。
@@ -25,16 +27,16 @@ SHA256=8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6
 
 ```sh
 curl -fL --retry 3 \
-  https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/7476031/tools/cfip-reserve-sidecar-bootstrap.sh \
+  https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/7dfd84fa0e2b48b0286f4deb3091817438632a53/tools/cfip-reserve-sidecar-bootstrap.sh \
   -o /root/cfip-reserve.sh &&
 chmod 700 /root/cfip-reserve.sh
 
-echo '8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6  /root/cfip-reserve.sh' | sha256sum -c - &&
+echo 'fd2acc64b78d88e3b4b04461ff0a72afdc8950dcfe30fa37c428077e197c0728  /root/cfip-reserve.sh' | sha256sum -c - &&
   bash /root/cfip-reserve.sh --self-test &&
   bash /root/cfip-reserve.sh --preflight
 ```
 
-`CFIP_RESERVE_PREFLIGHT=PASS` 表示当前主机通过预检。安装是单独的步骤 `bash /root/cfip-reserve.sh install`。新包会将缺失依赖报告为 `CFIP_RESERVE_INSTALL_BLOCKED=missing_command:<命令>`；其他意外错误会报告阶段、行号和退出码。预检或安装报错时，请保留完整标记行和退出码。
+`CFIP_RESERVE_PREFLIGHT=PASS` 表示本机当前的安装前检查通过。缺少命令时预检逐一输出 `CFIP_RESERVE_INSTALL_BLOCKED=missing_command:<命令>` 并以 `127` 退出。目录所有权、权限及服务状态另有独立标记。`/usr/local/libexec` 可以缺失，预检保持只读；安装阶段才在经检查的父目录下创建 root:root、0755 的目录。请保留报错标记和退出码，按具体原因处理。
 
 只有在预检通过后才执行安装：
 
