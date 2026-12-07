@@ -21,14 +21,18 @@ head -n "$((MAIN_LINE - 1))" "$ROOT/router-candidate-gate.sh" >"$TEST_TMP/gate-l
   exec 9>"$TEST_TMP/sidecar.lock"
   flock -n 9
 
-  if CFIP_ROUTER_CANARY_PARENT_LOCK_HELD=1 assert_no_project_lock; then
-    :
-  else
+  set +e
+  CFIP_ROUTER_CANARY_PARENT_LOCK_HELD=1 assert_no_project_lock
+  parent_rc=$?
+  assert_no_project_lock
+  standalone_rc=$?
+  set -e
+
+  if [ "$parent_rc" -ne 0 ]; then
     echo "sidecar parent lock was rejected by nested canary gate" >&2
     exit 1
   fi
-
-  if assert_no_project_lock; then
+  if [ "$standalone_rc" -eq 0 ]; then
     echo "standalone canary gate ignored an active sidecar lock" >&2
     exit 1
   fi
