@@ -48,6 +48,10 @@ jobs:
         shell: bash
         run: bash tests/run-lock-tests.sh
 
+      - name: Run nested sidecar lock bridge test
+        shell: bash
+        run: bash -x tests/test-sidecar-gate-lock-bridge.sh
+
       - name: Run full regression with strict lock enforcement
         shell: bash
         run: |
