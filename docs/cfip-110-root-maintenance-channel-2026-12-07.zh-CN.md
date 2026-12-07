@@ -1,178 +1,33 @@
-# `.110` CFIP 固定 root 维护通道（2026-12-07）
+# `.110` CFIP 固定维护手册
 
-## 结论
+维护路径为本机 → `192.168.1.140` OpenClaw → `192.168.1.110`。自然采集与 VM36 导入另走已有生产链路。
 
-`.110` 不需要开启 root 密码登录，也不需要把 `ollama` 加入 `sudo` 组。
-本项目使用一次性 root 控制台 bootstrap 建立一个独立的、最小权限、
-可回滚 CFIP 维护通道：
+## 当前进度
 
-```text
-本机 -> 192.168.1.140 OpenClaw -> 192.168.1.110
-```
+2026-12-07，`.110` 备用观察安装器返回 `CFIP_RESERVE_INSTALL=PASS`、`CFIP_RESERVE_ENABLED=1`、退出码 0。已有只读入口实测返回 `SERVICE=success`、`SERVICE_STATUS=inactive` 和 timer `active/enabled`。
 
-之后本机只调用 `.140` 上的固定脚本。`.110` 上的维护 SSH key：
+`.140` 固定调用脚本 SHA256 为 `c176bfec61e16232071d3a2a4b3c6be18dbd37a5523bdff3bba0a0eebcdf7478`，专用密钥留在该主机。新增维护 key 在 `.110` 返回 `Permission denied (publickey)`。当前状态为 `PENDING_ROOT_ENROLLMENT`。后续人员应先试 `-Status`，用实测结果更新状态。
 
-- 只允许来源 `192.168.1.140`；
-- 禁止 agent、端口、X11 转发和 PTY；
-- forced-command 固定为 `/usr/bin/sudo -n /usr/local/sbin/cfip-root-maintenance-v1`；
-- sudo 只允许这一条 root wrapper；
-- wrapper 只接受 `status`、`self-test`、`deploy-sidecar` 三个固定动作；
-- `deploy-sidecar` 只接受两个固定文件名，并逐文件校验 SHA256、大小、语法和 root 所有权；
-- 替换前创建 root-only 备份，后验失败自动恢复；
-- 不启动或重启 Sidecar、Docker、Ollama、Sub2API、PassWall、DNS、VM 或 cron；
-- 不修改 DNS、Cloudflare、订阅、凭据或完整配置。
+## 一次性注册
 
-这不是任意 root shell，也不应扩展成任意远程命令执行入口。
+由 `.110` 已登录的管理员在 `root@ollama-server` 控制台执行经 SHA256 校验的 `tools/cfip-110-root-maintenance-bootstrap.sh install`。使用本次发布的完整提交固定下载地址和随包指纹。早期 `b78a746` 的 bootstrap 已替换，应使用新版。安装器先检查本机配置和 timer，备份保存到 `/var/backups/cfip-root-maintenance/bootstrap-*`，最后原子追加受限公钥。成功标志为 `CFIP_ROOT_CHANNEL_INSTALL=PASS`。
 
-## 当前固定组件
+## 平时由维护端执行
 
-本地仓库：
-
-```text
-tools/cfip-110-root-maintenance-bootstrap.sh
-tools/cfip-110-maintenance-on-openclaw.sh
-tools/Invoke-Cfip110RootMaintenance.ps1
-tests/test-cfip-110-root-maintenance-static.sh
-```
-
-`.140` 固定调用入口：
-
-```text
-/home/ubuntu/.openclaw/tools/cfip-110-maintenance-on-openclaw.sh
-```
-
-`.110` 安装后组件：
-
-```text
-/usr/local/sbin/cfip-root-maintenance-v1
-/etc/sudoers.d/cfip-root-maintenance-v1
-/home/ollama/.ssh/authorized_keys
-/var/backups/cfip-root-maintenance/
-```
-
-私钥只保存在 `.140`：
-
-```text
-/home/ubuntu/.ssh/cfip-110-root-maint-ed25519
-```
-
-不得复制到本机、仓库、报告、Notion 或 OpenClaw 记忆。
-
-## 一次性安装
-
-这一步必须在 `.110` 正常启动后的 root 控制台执行一次。不能从只有
-`ollama` 的会话绕过，也不能通过 GRUB、initramfs、旧密码或任意 sudo
-获得 root。
-
-将仓库中的 bootstrap 放到 `.110`，然后在 root 提示符执行：
-
-```bash
-chmod 700 /root/cfip-110-root-maintenance-bootstrap.sh
-bash /root/cfip-110-root-maintenance-bootstrap.sh --self-test
-bash /root/cfip-110-root-maintenance-bootstrap.sh install
-```
-
-必须看到：
-
-```text
-CFIP_ROOT_CHANNEL_BOOTSTRAP_SELFTEST=PASS
-CFIP_ROOT_CHANNEL_KEY=installed
-CFIP_ROOT_CHANNEL_INSTALL=PASS
-CFIP_ROOT_CHANNEL_RESTARTED=0
-```
-
-安装器会自动备份：
-
-```text
-/var/backups/cfip-root-maintenance/bootstrap-<随机目录>
-```
-
-若出现 `CFIP_ROOT_CHANNEL_BOOTSTRAP_ROLLBACK=...`，停止，不重试，不删除
-备份目录。
-
-## 日常调用
-
-### 本机检查通道
+在项目目录运行以下 PowerShell 命令。
 
 ```powershell
+.\tools\Invoke-CfipReadonlyAudit.ps1
 .\tools\Invoke-Cfip110RootMaintenance.ps1 -Status
 .\tools\Invoke-Cfip110RootMaintenance.ps1 -SelfTest
 ```
 
-### 本机部署 CFIP Sidecar 文件
+当状态返回 UID 0 且自检返回 `CFIP_ROOT_CHANNEL_SELFTEST=PASS`，维护员可将记录更新为 `ACTIVE`。SSH 密钥要求固定来源 `.140`，登录执行固定 sudo 命令。密钥、密码及业务配置留在各自宿主机。
 
-```powershell
-.\tools\Invoke-Cfip110RootMaintenance.ps1 -DeploySidecar
-```
+## 发布 Sidecar 修复
 
-该命令通过 `.140` 固定入口传送已经在本机读取并计算 SHA256 的两个文件。
-它不会启动 Sidecar；自然 timer 仍按原计划运行。
+1. 在仓库中提交并测试 `sidecar/cfip-sidecar.sh` 和 `sidecar/export-reserve-candidates.py`。Linux CI 通过后，将批准版本的完整提交号及两份文件的 SHA256 写入 `sidecar/approved-release.txt`，按发布流程推送 `main`。能修改该清单的仓库维护者拥有这两个程序的发布权。
+2. 由维护端运行 `.\tools\Invoke-Cfip110RootMaintenance.ps1 -DeploySidecar`。`.110` 从固定 HTTPS 仓库读取批准清单，按固定提交取回两份文件，核对 SHA256 和语法，取得 Sidecar 运行锁后才执行替换。`already_current` 表示线上内容与批准版本一致。
+3. 重跑 `-Status` 和 `-SelfTest`。替换备份见 `/var/backups/cfip-root-maintenance/deploy-*`。替换后检查失败时恢复原文件；若出现 `ROLLBACK_FAILED`，保留输出中的备份目录供管理员恢复。
 
-成功输出应包含：
-
-```text
-CFIP_ROOT_CHANNEL_DEPLOY=PASS
-CFIP_ROOT_CHANNEL_RESTARTED=0
-```
-
-### 本机后验
-
-部署后按原固定只读链路运行：
-
-```powershell
-.\tools\Invoke-CfipReadonlyAudit.ps1
-```
-
-后验不把一次性 `cfip-sidecar.service` 的 `inactive` 单独判为失败；
-需要同时检查 timer、Result、退出码、最新自然报告和现有生产链路。
-
-## 回滚
-
-每次 `deploy-sidecar` 都会在 `.110` 创建：
-
-```text
-/var/backups/cfip-root-maintenance/deploy-<随机目录>
-```
-
-如果文件替换、语法校验、root 所有权或 timer 后验失败，wrapper 自动恢复
-原文件并输出：
-
-```text
-CFIP_ROOT_CHANNEL_ROLLBACK=<备份目录>
-```
-
-不得手工删除临时文件，不得重启服务，不得再次重复安装。
-
-## 权限与安全约束
-
-禁止以下行为：
-
-- 开启 root 密码 SSH 登录；
-- 把 `ollama` 加入 `sudo` 组；
-- 使用 `sudo -S`、`sudo sh -s`、任意 shell 或旧密码回退；
-- 复用只读导出 key 执行部署；
-- 关闭严格主机密钥校验；
-- 把 `.140` 私钥拷回本机；
-- 修改 `.110` 的 Sub2API、Docker、Ollama、网络、DNS、Cloudflare、PassWall 或 cron；
-- 用 `deploy-sidecar` 传送任意路径或任意文件。
-
-如果本机固定入口报 `key_missing`、`key_permissions`、主机密钥错误或
-forced-command 拒绝，停止并报告原始错误；不要切换密码或扩大权限。
-
-## 状态与下一步
-
-在一次性 root bootstrap 尚未成功前，项目状态是：
-
-```text
-CFIP_ROOT_CHANNEL=NOT_INSTALLED
-```
-
-bootstrap 成功且 `.140` 固定入口 `-Status`、`-SelfTest` 均通过后，状态才可
-记为：
-
-```text
-CFIP_ROOT_CHANNEL=ACTIVE
-```
-
-备用池是否启用仍由独立的 Sidecar/VM36 自然周期验收决定。本维护通道建立
-成功，不等于备用候选已经进入 VM36，也不等于 DNS 已被修改。
+如遇 `Permission denied (publickey)`，检查是否已完成一次性注册、公钥与 `.140` 身份是否匹配。主机密钥异常时，在控制台核验指纹。操作窗口内服务或锁忙时，等待任务结束。现有只读审计和 VM36 定时导入继续使用原入口。
