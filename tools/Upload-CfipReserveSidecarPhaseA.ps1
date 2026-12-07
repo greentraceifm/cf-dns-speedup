@@ -10,6 +10,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 $root = Split-Path -Parent $PSScriptRoot
 $sidecarScript = Join-Path $root 'sidecar\cfip-sidecar.sh'
 $reserveExporter = Join-Path $root 'sidecar\export-reserve-candidates.py'
+$authMigrator = Join-Path $PSScriptRoot 'cfip-authorized-keys-migrate.py'
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
 $remoteName = "cfip-reserve-sidecar-bootstrap-$stamp.sh"
 
@@ -36,7 +37,7 @@ if (-not $bash) {
     throw 'Git for Windows Bash was not found; refusing the Windows WSL bash.exe shim.'
 }
 
-$requiredPaths = @($sidecarScript, $reserveExporter)
+$requiredPaths = @($sidecarScript, $reserveExporter, $authMigrator)
 foreach ($path in $requiredPaths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Required file is missing: $path"
@@ -51,6 +52,7 @@ $reserveSha = Get-Sha256 $reserveExporter
 $sidecarSha = Get-Sha256 $sidecarScript
 $sidecarB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($sidecarScript))
 $reserveB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($reserveExporter))
+$authMigratorB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($authMigrator))
 
 $reserveReader = @'
 #!/bin/sh
@@ -90,6 +92,19 @@ awk -F '\t' '
 cat "$file"
 '@
 
+$formalReader = @'
+#!/bin/sh
+set -eu
+
+file=/var/lib/cfip-sidecar-export/candidates.latest.tsv
+test -f "$file"
+test ! -L "$file"
+bytes=$(wc -c <"$file" | tr -d ' ')
+test "$bytes" -gt 0
+test "$bytes" -le 65536
+exec /bin/cat -- "$file"
+'@
+
 $dispatcherTemplate = @'
 #!/bin/sh
 # CFIP_RESERVE_DISPATCH_V1
@@ -107,12 +122,14 @@ esac
 '@
 
 $reserveReaderB64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($reserveReader))
+$formalReaderB64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($formalReader))
 $dispatcherB64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($dispatcherTemplate))
 
 $remote = @'
 #!/bin/bash
 set -Eeuo pipefail
 umask 077
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 APP=/opt/cfip-sidecar
 SIDECAR_SCRIPT="$APP/cfip-sidecar.sh"
@@ -122,24 +139,37 @@ RESERVE_EXPORT="$EXPORT_DIR/reserve-candidates.latest.tsv"
 LIBEXEC=/usr/local/libexec/cfip-sidecar
 RESERVE_EXPORTER="$APP/export-reserve-candidates.py"
 RESERVE_READER="$LIBEXEC/read-cfip-reserve-export"
-FORMAL_BACKUP="$LIBEXEC/read-cfip-export-formal"
+FORMAL_READER="$LIBEXEC/read-cfip-export-formal"
 RESERVE_EXPORTER_SHA='__RESERVE_EXPORTER_SHA__'
 SIDECAR_SCRIPT_SHA='__SIDECAR_SCRIPT_SHA__'
 
-stage="/tmp/cfip-reserve-sidecar-stage-$$-$(date +%s)"
+stage=""
 backup=""
 installed=0
-completed=0
 had_exporter=0
 had_sidecar=0
 had_reader=0
 had_formal=0
-had_formal_backup=0
+had_formal_reader=0
 had_config=0
+had_auth=0
+had_libexec=0
+auth_file=""
+auth_sha256=""
 formal_path=/usr/local/sbin/read-cfip-export
 
 cleanup() {
-  rm -rf "$stage"
+  [ -z "$stage" ] || rm -rf -- "$stage"
+}
+
+cleanup_new_files() {
+  rm -f -- \
+    "$SIDECAR_SCRIPT.new" \
+    "$RESERVE_EXPORTER.new" \
+    "$RESERVE_READER.new" \
+    "$FORMAL_READER.new" \
+    "$formal_path.new" \
+    "$CONFIG.new"
 }
 
 restore_file() {
@@ -147,9 +177,14 @@ restore_file() {
   saved="$2"
   existed="$3"
   if [ "$existed" = 1 ]; then
-    install -o root -g root -m 0755 "$saved" "$target"
+    test -f "$saved"
+    test ! -L "$saved"
+    restore_tmp="$target.rollback.$$"
+    test ! -e "$restore_tmp"
+    cp -a -- "$saved" "$restore_tmp"
+    mv -f -- "$restore_tmp" "$target"
   else
-    rm -f "$target"
+    rm -f -- "$target"
   fi
 }
 
@@ -157,16 +192,48 @@ rollback() {
   rc=$?
   trap - EXIT INT TERM
   rollback_failed=0
+  if [ "$installed" -eq 1 ]; then
+    cleanup_new_files
+  fi
+  if [ "$rc" -ne 0 ] && [ "$installed" -eq 0 ] && [ -n "$backup" ]; then
+    case "$backup" in
+      /var/backups/cfip-sidecar/reserve-phase-a-*)
+        [ -d "$backup" ] && [ ! -L "$backup" ] && rm -rf -- "$backup"
+        ;;
+    esac
+  fi
   if [ "$rc" -ne 0 ] && [ "$installed" -eq 1 ] && [ -n "$backup" ]; then
+    if [ "$had_auth" -eq 1 ]; then
+      saved_auth_path="$(cat "$backup/authorized_keys.path")"
+      case "$saved_auth_path" in
+        /home/ollama/.ssh/authorized_keys|/root/.ssh/authorized_keys) ;;
+        *) rollback_failed=1; saved_auth_path="" ;;
+      esac
+      if [ -n "$saved_auth_path" ]; then
+        auth_tmp="$saved_auth_path.rollback.$$"
+        if test ! -e "$auth_tmp" && cp -a -- "$backup/authorized_keys" "$auth_tmp"; then
+          if ! mv -f -- "$auth_tmp" "$saved_auth_path"; then
+            rollback_failed=1
+            rm -f -- "$auth_tmp"
+          fi
+        else
+          rollback_failed=1
+          rm -f -- "$auth_tmp"
+        fi
+      fi
+    fi
     restore_file "$SIDECAR_SCRIPT" "$backup/cfip-sidecar.sh" "$had_sidecar" || rollback_failed=1
     restore_file "$RESERVE_EXPORTER" "$backup/export-reserve-candidates.py" "$had_exporter" || rollback_failed=1
     restore_file "$RESERVE_READER" "$backup/read-cfip-reserve-export" "$had_reader" || rollback_failed=1
     restore_file "$formal_path" "$backup/read-cfip-export" "$had_formal" || rollback_failed=1
-    restore_file "$FORMAL_BACKUP" "$backup/read-cfip-export-formal" "$had_formal_backup" || rollback_failed=1
+    restore_file "$FORMAL_READER" "$backup/read-cfip-export-formal" "$had_formal_reader" || rollback_failed=1
     if [ "$had_config" -eq 1 ]; then
-      install -o root -g root -m 0600 "$backup/sidecar.env" "$CONFIG" || rollback_failed=1
+      restore_file "$CONFIG" "$backup/sidecar.env" 1 || rollback_failed=1
     else
-      rm -f "$CONFIG" || rollback_failed=1
+      restore_file "$CONFIG" "$backup/sidecar.env" 0 || rollback_failed=1
+    fi
+    if [ "$had_libexec" -eq 0 ]; then
+      rmdir "$LIBEXEC" 2>/dev/null || true
     fi
     if [ "$rollback_failed" -eq 0 ]; then
       printf 'CFIP_RESERVE_INSTALL_ROLLBACK=PASS:%s\n' "$backup" >&2
@@ -183,15 +250,25 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "${1:-}" = "--self-test" ]; then
-  test "$(id -u)" -ge 0
-  tmp="$(mktemp)"
-  trap 'rm -f "$tmp"' EXIT INT TERM
-  printf '%s' '__RESERVE_EXPORTER_B64__' | base64 -d >"$tmp"
-  test "$(sha256sum "$tmp" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
-  printf '%s' '__SIDECAR_SCRIPT_B64__' | base64 -d >"$tmp"
-  test "$(sha256sum "$tmp" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
-  bash -n "$tmp"
-  rm -f "$tmp"
+  test_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$test_dir"' EXIT INT TERM
+  printf '%s' '__RESERVE_EXPORTER_B64__' | base64 -d >"$test_dir/export-reserve-candidates.py"
+  printf '%s' '__SIDECAR_SCRIPT_B64__' | base64 -d >"$test_dir/cfip-sidecar.sh"
+  printf '%s' '__RESERVE_READER_B64__' | base64 -d >"$test_dir/read-cfip-reserve-export"
+  printf '%s' '__FORMAL_READER_B64__' | base64 -d >"$test_dir/read-cfip-export-formal"
+  printf '%s' '__DISPATCHER_B64__' | base64 -d >"$test_dir/read-cfip-export"
+  printf '%s' '__AUTH_MIGRATOR_B64__' | base64 -d >"$test_dir/cfip-authorized-keys-migrate.py"
+  test "$(sha256sum "$test_dir/export-reserve-candidates.py" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
+  test "$(sha256sum "$test_dir/cfip-sidecar.sh" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
+  bash -n "$test_dir/cfip-sidecar.sh"
+  sh -n "$test_dir/read-cfip-reserve-export"
+  sh -n "$test_dir/read-cfip-export-formal"
+  sh -n "$test_dir/read-cfip-export"
+  "$PYTHON_BIN" -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$test_dir/export-reserve-candidates.py"
+  "$PYTHON_BIN" -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$test_dir/cfip-authorized-keys-migrate.py"
+  "$PYTHON_BIN" "$test_dir/cfip-authorized-keys-migrate.py" --self-test
+  rm -rf -- "$test_dir"
+  trap - EXIT INT TERM
   printf 'CFIP_RESERVE_BOOTSTRAP_SELFTEST=PASS\n'
   exit 0
 fi
@@ -208,9 +285,10 @@ test -f "$CONFIG"
 test ! -L "$CONFIG"
 test -x "$APP/cfip-sidecar.sh"
 test -x "$APP/export-candidates.py"
-test -x /usr/local/sbin/read-cfip-export
-test ! -L /usr/local/sbin/read-cfip-export
 test -x /usr/bin/systemctl
+command -v "$PYTHON_BIN" >/dev/null 2>&1
+test -d /usr/local/libexec
+test ! -L /usr/local/libexec
 
 if systemctl is-active --quiet cfip-sidecar.service; then
   printf '%s\n' 'CFIP_RESERVE_INSTALL_BLOCKED=sidecar_active_retry_after_natural_task' >&2
@@ -219,12 +297,61 @@ fi
 test "$(systemctl is-enabled cfip-sidecar.timer 2>/dev/null || true)" = enabled
 test "$(systemctl is-active cfip-sidecar.timer 2>/dev/null || true)" = active
 
-mkdir -p "$stage" "$LIBEXEC"
-chmod 700 "$stage"
-chown root:root "$LIBEXEC"
-chmod 0755 "$LIBEXEC"
+stage="$(mktemp -d /tmp/cfip-reserve-sidecar-stage-XXXXXXXX)"
+chmod 0700 "$stage"
+if [ -e "$LIBEXEC" ]; then
+  test -d "$LIBEXEC" && test ! -L "$LIBEXEC"
+  test "$(stat -c '%u:%g' "$LIBEXEC")" = 0:0
+  had_libexec=1
+fi
+if [ -e "$formal_path" ]; then
+  test -f "$formal_path" && test ! -L "$formal_path"
+  grep -q 'CFIP_RESERVE_DISPATCH_V1' "$formal_path" || {
+    printf '%s\n' 'CFIP_RESERVE_INSTALL_BLOCKED=unexpected_existing_formal_reader' >&2
+    exit 1
+  }
+fi
+for new_path in \
+  "$SIDECAR_SCRIPT.new" \
+  "$RESERVE_EXPORTER.new" \
+  "$RESERVE_READER.new" \
+  "$FORMAL_READER.new" \
+  "$formal_path.new" \
+  "$CONFIG.new"; do
+  test ! -e "$new_path" || {
+    printf '%s\n' "CFIP_RESERVE_INSTALL_BLOCKED=stale_temp_path:$new_path" >&2
+    exit 1
+  }
+done
 backup="$(mktemp -d /var/backups/cfip-sidecar/reserve-phase-a-XXXXXXXX)"
 chmod 700 "$backup"
+
+printf '%s' '__RESERVE_EXPORTER_B64__' | base64 -d >"$stage/export-reserve-candidates.py"
+printf '%s' '__RESERVE_READER_B64__' | base64 -d >"$stage/read-cfip-reserve-export"
+printf '%s' '__FORMAL_READER_B64__' | base64 -d >"$stage/read-cfip-export-formal"
+printf '%s' '__DISPATCHER_B64__' | base64 -d >"$stage/read-cfip-export"
+printf '%s' '__AUTH_MIGRATOR_B64__' | base64 -d >"$stage/cfip-authorized-keys-migrate.py"
+printf '%s' '__SIDECAR_SCRIPT_B64__' | base64 -d >"$stage/cfip-sidecar.sh"
+chmod 0755 "$stage"/*
+test "$(sha256sum "$stage/cfip-sidecar.sh" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
+test "$(sha256sum "$stage/export-reserve-candidates.py" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
+bash -n "$stage/cfip-sidecar.sh"
+sh -n "$stage/read-cfip-reserve-export"
+sh -n "$stage/read-cfip-export-formal"
+sh -n "$stage/read-cfip-export"
+"$PYTHON_BIN" -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$stage/export-reserve-candidates.py"
+"$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" --self-test
+auth_file="$("$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" inspect /home/ollama/.ssh/authorized_keys /root/.ssh/authorized_keys)"
+test -n "$auth_file"
+case "$auth_file" in
+  /home/ollama/.ssh/authorized_keys|/root/.ssh/authorized_keys) ;;
+  *) printf '%s\n' 'CFIP_RESERVE_INSTALL_BLOCKED=unexpected_authorized_keys_path' >&2; exit 1 ;;
+esac
+cp -a -- "$auth_file" "$backup/authorized_keys"
+auth_sha256="$(sha256sum "$auth_file" | awk '{print $1}')"
+printf '%s\n' "$auth_file" >"$backup/authorized_keys.path"
+printf '%s\n' "$auth_sha256" >"$backup/authorized_keys.sha256"
+had_auth=1
 
 if [ -e "$RESERVE_EXPORTER" ]; then
   test -f "$RESERVE_EXPORTER" && test ! -L "$RESERVE_EXPORTER"
@@ -241,55 +368,33 @@ if [ -e "$RESERVE_READER" ]; then
   had_reader=1
   cp -p "$RESERVE_READER" "$backup/read-cfip-reserve-export"
 fi
+if [ -e "$FORMAL_READER" ]; then
+  test -f "$FORMAL_READER" && test ! -L "$FORMAL_READER"
+  had_formal_reader=1
+  cp -p "$FORMAL_READER" "$backup/read-cfip-export-formal"
+fi
 if [ -e "$formal_path" ]; then
   test -f "$formal_path" && test ! -L "$formal_path"
   had_formal=1
   cp -p "$formal_path" "$backup/read-cfip-export"
 fi
-if [ -e "$FORMAL_BACKUP" ]; then
-  test -f "$FORMAL_BACKUP" && test ! -L "$FORMAL_BACKUP"
-  had_formal_backup=1
-  cp -p "$FORMAL_BACKUP" "$backup/read-cfip-export-formal"
-fi
 if [ -e "$CONFIG" ]; then
   had_config=1
   cp -p "$CONFIG" "$backup/sidecar.env"
 fi
-(cd "$backup" && sha256sum * > SHA256SUMS)
-
-printf '%s' '__RESERVE_EXPORTER_B64__' | base64 -d >"$stage/export-reserve-candidates.py"
-printf '%s' '__RESERVE_READER_B64__' | base64 -d >"$stage/read-cfip-reserve-export"
-printf '%s' '__DISPATCHER_B64__' | base64 -d >"$stage/read-cfip-export"
-printf '%s' '__SIDECAR_SCRIPT_B64__' | base64 -d >"$stage/cfip-sidecar.sh"
-chmod 0755 "$stage"/*
-test "$(sha256sum "$stage/cfip-sidecar.sh" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
-test "$(sha256sum "$stage/export-reserve-candidates.py" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
-bash -n "$stage/cfip-sidecar.sh"
-bash -n "$stage/read-cfip-reserve-export"
-bash -n "$stage/read-cfip-export"
-python3 -m py_compile "$stage/export-reserve-candidates.py"
-auth_found=0
-auth_matches=0
-for auth in /home/ollama/.ssh/authorized_keys /root/.ssh/authorized_keys; do
-  if [ -f "$auth" ] && grep -Fq 'command="/usr/local/sbin/read-cfip-export"' "$auth"; then
-    auth_found=1
-    auth_matches=$((auth_matches + 1))
-  fi
-done
-test "$auth_found" = 1
-test "$auth_matches" = 1
+(cd "$backup" && sha256sum * > SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
 
 installed=1
+mkdir -p -m 0755 "$LIBEXEC"
+chown root:root "$LIBEXEC"
 install -o root -g root -m 0755 "$stage/cfip-sidecar.sh" "$SIDECAR_SCRIPT.new"
 mv -f "$SIDECAR_SCRIPT.new" "$SIDECAR_SCRIPT"
 install -o root -g root -m 0755 "$stage/export-reserve-candidates.py" "$RESERVE_EXPORTER.new"
 mv -f "$RESERVE_EXPORTER.new" "$RESERVE_EXPORTER"
 install -o root -g root -m 0755 "$stage/read-cfip-reserve-export" "$RESERVE_READER.new"
 mv -f "$RESERVE_READER.new" "$RESERVE_READER"
-if [ "$had_formal_backup" -eq 0 ]; then
-  install -o root -g root -m 0755 "$formal_path" "$FORMAL_BACKUP.new"
-  mv -f "$FORMAL_BACKUP.new" "$FORMAL_BACKUP"
-fi
+install -o root -g root -m 0755 "$stage/read-cfip-export-formal" "$FORMAL_READER.new"
+mv -f "$FORMAL_READER.new" "$FORMAL_READER"
 install -o root -g root -m 0755 "$stage/read-cfip-export" "$formal_path.new"
 mv -f "$formal_path.new" "$formal_path"
 
@@ -321,6 +426,7 @@ mv -f "$cfg_tmp" "$CONFIG"
 test "$(sha256sum "$SIDECAR_SCRIPT" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
 test "$(sha256sum "$RESERVE_EXPORTER" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
 test -x "$RESERVE_READER"
+test -x "$FORMAL_READER"
 grep -q 'CFIP_RESERVE_DISPATCH_V1' "$formal_path"
 grep -q '^SIDECAR_RESERVE_ENABLED=1$' "$CONFIG"
 grep -q '^SIDECAR_RESERVE_MIN_MBPS=2.0$' "$CONFIG"
@@ -333,12 +439,15 @@ if systemctl is-active --quiet cfip-sidecar.service; then
   exit 1
 fi
 
-completed=1
+auth_result="$("$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" migrate "$auth_file" --expected-sha256 "$auth_sha256")"
+test "$("$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" inspect /home/ollama/.ssh/authorized_keys /root/.ssh/authorized_keys)" = "$auth_file"
+
 trap - EXIT INT TERM
 cleanup
 printf 'CFIP_RESERVE_INSTALL=PASS\n'
 printf 'CFIP_RESERVE_BACKUP=%s\n' "$backup"
 printf 'CFIP_RESERVE_EXPORTER_SHA=%s\n' "$RESERVE_EXPORTER_SHA"
+printf '%s\n' "$auth_result"
 printf 'CFIP_RESERVE_ENABLED=1\n'
 printf 'CFIP_SIDECAR_STARTED=0\n'
 printf 'CFIP_CRON_CHANGED=0\n'
@@ -348,7 +457,9 @@ printf 'CFIP_PASSWALL_CHANGED=0\n'
 
 $remote = $remote.Replace('__RESERVE_EXPORTER_B64__', $reserveB64)
 $remote = $remote.Replace('__SIDECAR_SCRIPT_B64__', $sidecarB64)
+$remote = $remote.Replace('__AUTH_MIGRATOR_B64__', $authMigratorB64)
 $remote = $remote.Replace('__RESERVE_READER_B64__', $reserveReaderB64)
+$remote = $remote.Replace('__FORMAL_READER_B64__', $formalReaderB64)
 $remote = $remote.Replace('__DISPATCHER_B64__', $dispatcherB64)
 $remote = $remote.Replace('__RESERVE_EXPORTER_SHA__', $reserveSha)
 $remote = $remote.Replace('__SIDECAR_SCRIPT_SHA__', $sidecarSha)
@@ -356,13 +467,22 @@ $remote = $remote.TrimStart([char]0xFEFF, [char]0x0D, [char]0x0A)
 
 $localBootstrap = Join-Path $env:TEMP $remoteName
 [IO.File]::WriteAllBytes($localBootstrap, [Text.Encoding]::ASCII.GetBytes($remote))
+$pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+if (-not $pythonCommand) {
+    throw 'A real Python interpreter was not found; refusing the Python Store execution alias.'
+}
+$pythonPath = $pythonCommand.Source
+$pythonDrive = $pythonPath.Substring(0, 1).ToLowerInvariant()
+$pythonBashPath = "/$pythonDrive/" + ($pythonPath.Substring(3) -replace '\\', '/')
+$previousPythonBin = $env:PYTHON_BIN
+$env:PYTHON_BIN = $pythonBashPath
 
 try {
     & $bash -n $localBootstrap
     if ($LASTEXITCODE -ne 0) { throw 'Generated bootstrap failed bash -n.' }
     $selfTestOutput = @(& $bash $localBootstrap --self-test 2>&1)
     $selfTestOutput | ForEach-Object { Write-Output "$_" }
-    if ($LASTEXITCODE -ne 0 -or ($selfTestOutput -notmatch 'CFIP_RESERVE_BOOTSTRAP_SELFTEST=PASS')) {
+    if ($LASTEXITCODE -ne 0 -or -not ($selfTestOutput -match 'CFIP_RESERVE_BOOTSTRAP_SELFTEST=PASS')) {
         throw 'Generated bootstrap self-test failed.'
     }
 
@@ -372,6 +492,12 @@ try {
     Write-Output 'ROOT_INSTALL_PERFORMED=0'
 }
 finally {
+    if ($null -eq $previousPythonBin) {
+        Remove-Item Env:PYTHON_BIN -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:PYTHON_BIN = $previousPythonBin
+    }
     if (-not $BuildOnly) {
         Remove-Item -LiteralPath $localBootstrap -Force -ErrorAction SilentlyContinue
     }

@@ -1,15 +1,20 @@
-# CFIP 备用池 `.110` 安装包说明（2026-12-05）
+# CFIP 备用池 `.110` 安装包说明（2026-12-07 修订）
 
 ## 当前状态
 
-本地已生成并通过 Bash 语法、自测、备用池专项测试、Sidecar 测试和项目全回归的 root 安装包：
+本地已生成并通过 Bash 语法、自测、备用池专项测试、Sidecar 测试和项目全回归的 root 安装包。2026-12-07
+重新修复了授权迁移和回滚路径，旧包不得继续使用：
 
 ```text
 tools/cfip-reserve-sidecar-bootstrap.sh
-SHA256=00db61c69e525c76db38a76207f042362c61bf397199a8206509cbf2a0e3cda9
+SHA256=a6fef8a886271bf31347af5dc53b19cdb9bb0edfa02d9f4d3971973788d8e70b
 ```
 
 安装包只负责 `.110` Sidecar 备用观察端：更新 Sidecar 脚本和 reserve 导出器，安装 root-owned 的受限正式/备用导出入口，并把 `SIDECAR_RESERVE_ENABLED=1`、最低 `2.0 MB/s`、最多 12 个候选写入现有配置。
+安装时还会精确把 `/home/ollama/.ssh/authorized_keys` 或 `/root/.ssh/authorized_keys`
+中唯一的旧强制命令 `cat /var/lib/cfip-sidecar-export/candidates.latest.tsv` 迁移为
+`/usr/local/sbin/read-cfip-export`；其他授权行、注释和文件元数据保持不变。迁移前后都有
+哈希和格式校验，发现歧义或并发修改会拒绝安装。
 
 它不会启动 Sidecar，不重启 Docker/Ollama，不修改 DNS、Cloudflare、PassWall、cron 或 VM36。
 
@@ -41,4 +46,5 @@ CFIP_PASSWALL_CHANGED=0
 
 ## 失败处理
 
-安装器在替换或后验失败时自动恢复 root-only 备份；不要手动重启服务或补跑 Sidecar。输出 `CFIP_RESERVE_INSTALL_ROLLBACK=PASS:<backup>` 后停止并报告备份路径。
+安装器在替换或后验失败时自动恢复 root-only 备份，并保留原文件权限/所有权，清理本次产生的临时 `.new`
+文件；不要手动重启服务或补跑 Sidecar。输出 `CFIP_RESERVE_INSTALL_ROLLBACK=PASS:<backup>` 后停止并报告备份路径。
