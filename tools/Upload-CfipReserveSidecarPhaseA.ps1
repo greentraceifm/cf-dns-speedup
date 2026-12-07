@@ -153,7 +153,8 @@ had_formal=0
 had_formal_reader=0
 had_config=0
 had_auth=0
-had_libexec=0
+created_libexec=0
+created_libexec_parent=0
 auth_file=""
 auth_sha256=""
 formal_path=/usr/local/sbin/read-cfip-export
@@ -164,6 +165,15 @@ trap 'printf "CFIP_RESERVE_INSTALL_ERROR=phase=%s;line=%s;rc=%s\n" "$install_pha
 blocked() {
   printf 'CFIP_RESERVE_INSTALL_BLOCKED=%s\n' "$1" >&2
   exit "${2:-1}"
+}
+
+check_reader_dir() {
+  local path=$1 label=$2 mode
+  test -d "$path" && test ! -L "$path" || blocked "${label}_not_directory"
+  test "$(stat -c '%u' "$path")" = 0 || blocked "${label}_not_root_owned"
+  mode=$(stat -c '%a' "$path")
+  (( (8#$mode & 022) == 0 )) || blocked "${label}_writable_by_group_or_other"
+  (( (8#$mode & 001) != 0 )) || blocked "${label}_not_traversable"
 }
 
 check_systemd() {
@@ -240,8 +250,11 @@ rollback() {
     else
       restore_file "$CONFIG" "$backup/sidecar.env" 0 || rollback_failed=1
     fi
-    if [ "$had_libexec" -eq 0 ]; then
-      rmdir "$LIBEXEC" 2>/dev/null || true
+    if [ "$created_libexec" -eq 1 ]; then
+      rmdir "$LIBEXEC" || rollback_failed=1
+    fi
+    if [ "$created_libexec_parent" -eq 1 ]; then
+      rmdir /usr/local/libexec || rollback_failed=1
     fi
     if [ "$rollback_failed" -eq 0 ]; then
       printf 'CFIP_RESERVE_INSTALL_ROLLBACK=PASS:%s\n' "$backup" >&2
@@ -291,10 +304,17 @@ case "${1:-}:$#" in
 esac
 
 install_phase="preflight"
-command -v "$PYTHON_BIN" >/dev/null 2>&1 || blocked "missing_command:$PYTHON_BIN" 127
-for required_cmd in awk base64 bash cat chmod chown cp grep install mkdir mktemp mv rm rmdir sh sha256sum stat systemctl; do
-  command -v "$required_cmd" >/dev/null 2>&1 || blocked "missing_command:$required_cmd" 127
+missing_commands=()
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || missing_commands+=("$PYTHON_BIN")
+for required_cmd in awk base64 bash cat chmod chown cp grep head install mkdir mktemp mv rm rmdir sh sha256sum stat systemctl tr wc; do
+  command -v "$required_cmd" >/dev/null 2>&1 || missing_commands+=("$required_cmd")
 done
+if [ "${#missing_commands[@]}" -gt 0 ]; then
+  for missing_command in "${missing_commands[@]}"; do
+    printf 'CFIP_RESERVE_INSTALL_BLOCKED=missing_command:%s\n' "$missing_command" >&2
+  done
+  exit 127
+fi
 test "$EUID" = 0 || blocked root_required
 test -d "$APP" || blocked app_dir_missing
 test -d "$EXPORT_DIR" || blocked export_dir_missing
@@ -302,19 +322,21 @@ test -f "$CONFIG" && test ! -L "$CONFIG" || blocked config_missing_or_symlink
 test -x "$SIDECAR_SCRIPT" || blocked sidecar_not_executable
 test -x "$APP/export-candidates.py" || blocked exporter_not_executable
 test -x /usr/bin/systemctl || blocked systemctl_not_executable
-test -d /usr/local/libexec || blocked libexec_parent_missing
-test ! -L /usr/local/libexec || blocked libexec_parent_symlink
+check_reader_dir /usr/local local_parent
+check_reader_dir /usr/local/sbin sbin_parent
+if [ -e /usr/local/libexec ] || [ -L /usr/local/libexec ]; then
+  check_reader_dir /usr/local/libexec libexec_parent
+fi
+if [ -e "$LIBEXEC" ] || [ -L "$LIBEXEC" ]; then
+  check_reader_dir "$LIBEXEC" libexec
+  test "$(stat -c '%g' "$LIBEXEC")" = 0 || blocked libexec_not_root_group
+fi
 test -d /var/backups/cfip-sidecar || blocked backup_parent_missing
 
 install_phase="systemd_gate"
 check_systemd
 
 install_phase="target_checks"
-if [ -e "$LIBEXEC" ] || [ -L "$LIBEXEC" ]; then
-  test -d "$LIBEXEC" && test ! -L "$LIBEXEC" || blocked invalid_libexec
-  test "$(stat -c '%u:%g' "$LIBEXEC")" = 0:0
-  had_libexec=1
-fi
 if [ -e "$formal_path" ] || [ -L "$formal_path" ]; then
   test -f "$formal_path" && test ! -L "$formal_path" || blocked invalid_formal_reader
   grep -q 'CFIP_RESERVE_DISPATCH_V1' "$formal_path" || {
@@ -411,8 +433,18 @@ fi
 
 install_phase="install_files"
 installed=1
-mkdir -p -m 0755 "$LIBEXEC"
-chown root:root "$LIBEXEC"
+if [ ! -d /usr/local/libexec ]; then
+  mkdir -m 0755 /usr/local/libexec
+  created_libexec_parent=1
+  chown root:root /usr/local/libexec
+  chmod =0755 /usr/local/libexec
+fi
+if [ ! -d "$LIBEXEC" ]; then
+  mkdir -m 0755 "$LIBEXEC"
+  created_libexec=1
+  chown root:root "$LIBEXEC"
+  chmod =0755 "$LIBEXEC"
+fi
 install -o root -g root -m 0755 "$stage/cfip-sidecar.sh" "$SIDECAR_SCRIPT.new"
 mv -f "$SIDECAR_SCRIPT.new" "$SIDECAR_SCRIPT"
 install -o root -g root -m 0755 "$stage/export-reserve-candidates.py" "$RESERVE_EXPORTER.new"
