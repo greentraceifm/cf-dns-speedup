@@ -64,12 +64,26 @@ sidecar auto-sync lock is busy; canary stopped before start
 - Bash 语法检查通过。
 - Windows Git Bash 全量回归通过。
 - Windows Git Bash 没有真实 Linux `flock`，锁竞争测试按设计跳过。
-- GitHub Actions Linux 必须执行真实 `flock` 锁竞争、锁桥接回归和全项目回归；在 Linux 验证通过前不部署 VM36。
+- GitHub Actions Linux 执行了真实 `flock` 锁竞争、锁桥接回归和全项目回归，运行 `47831795038` 通过。
 
-## 下一步
+## 锁修复部署结果
 
-1. Linux CI 通过后，使用受保护 VM36 部署入口原子部署三脚本及回归测试。
-2. 只读确认部署前后 PassWall、四监听、DNS、HTTP 204、cron 和锁不变。
-3. 等待下一次自然 Sidecar 周期，确认主同步实际进入 canary，而不是再次被自身锁阻断。
-4. 自然导出 `reserve-candidates.latest.tsv` 成功且新鲜后，才启用 VM36 备用导入；备用导入本身不直接写 DNS。
+2026-12-07 21:35（北京时间）通过受保护 VM36 部署入口完成原子部署：
+
+```text
+VM36_THROUGHPUT_RESERVE=PASS
+VM36_PASSWALL_RESTART=0
+VM36_DNS_CHANGED=0
+VM36_CRON_CHANGED=0
+VM36_CLOUDFLARE_WRITE=0
+VM36_RESERVE_ENABLED=0
+```
+
+部署后只读验收确认四把项目锁空闲、Xray 四监听正常、五槽三路 DNS 一致、Google/YouTube 默认及 SOCKS 路径均为 HTTP 204。
+
+## 后续观察门槛
+
+1. 等待下一次自然 Sidecar 周期，确认 VM36 主同步实际进入 canary，而不是再次被自身锁阻断。
+2. 只读确认 `.110` 产生新鲜的 `reserve-candidates.latest.tsv`，并通过正式受限读取器验证表头、时间戳和候选数量。
+3. 只有自然导出成功且新鲜，才启用 VM36 备用导入；备用导入本身不直接写 DNS。
 
