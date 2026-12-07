@@ -24,12 +24,23 @@ SHA256=8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6
 由 `.110` root 控制台将固定提交的安装包下载到 `/root/cfip-reserve.sh`，先验证哈希并执行只读预检。
 
 ```sh
+curl -fL --retry 3 \
+  https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/7476031/tools/cfip-reserve-sidecar-bootstrap.sh \
+  -o /root/cfip-reserve.sh &&
+chmod 700 /root/cfip-reserve.sh
+
 echo '8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6  /root/cfip-reserve.sh' | sha256sum -c - &&
   bash /root/cfip-reserve.sh --self-test &&
   bash /root/cfip-reserve.sh --preflight
 ```
 
 `CFIP_RESERVE_PREFLIGHT=PASS` 表示当前主机通过预检。安装是单独的步骤 `bash /root/cfip-reserve.sh install`。新包会将缺失依赖报告为 `CFIP_RESERVE_INSTALL_BLOCKED=missing_command:<命令>`；其他意外错误会报告阶段、行号和退出码。预检或安装报错时，请保留完整标记行和退出码。
+
+只有在预检通过后才执行安装：
+
+```sh
+bash /root/cfip-reserve.sh install
+```
 
 期望输出包含：
 
