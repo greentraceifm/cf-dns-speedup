@@ -2,12 +2,11 @@
 
 ## 当前状态
 
-本地已生成并通过 Bash 语法、自测、备用池专项测试、Sidecar 测试和项目全回归的 root 安装包。2026-12-07
-重新修复了授权迁移和回滚路径，旧包不得继续使用：
+2026-12-07 修复安装器的阶段化错误输出，并改为失败时保留备份。当前包已通过 Bash 语法检查及本机生成器自测；Linux 容器预检测试和项目全回归尚待 GitHub Actions 验证。旧包不得继续使用：
 
 ```text
 tools/cfip-reserve-sidecar-bootstrap.sh
-SHA256=a6fef8a886271bf31347af5dc53b19cdb9bb0edfa02d9f4d3971973788d8e70b
+SHA256=8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6
 ```
 
 安装包只负责 `.110` Sidecar 备用观察端：更新 Sidecar 脚本和 reserve 导出器，安装 root-owned 的受限正式/备用导出入口，并把 `SIDECAR_RESERVE_ENABLED=1`、最低 `2.0 MB/s`、最多 12 个候选写入现有配置。
@@ -22,13 +21,15 @@ SHA256=a6fef8a886271bf31347af5dc53b19cdb9bb0edfa02d9f4d3971973788d8e70b
 
 当前 `.140 -> .110` 的 `ollama-server` 身份被固定为只读 `read-cfip-export`，没有批准的 `.110` root 投递入口。因此不能使用该身份执行 `scp`、`cat >`、任意 shell 或伪造“上传成功”。本轮上传器已明确拒绝这种错误路径。
 
-应将该文件通过受保护的管理员投递方式放到 `.110`，由 `.110` root 控制台执行：
+由 `.110` root 控制台将固定提交的安装包下载到 `/root/cfip-reserve.sh`，先验证哈希并执行只读预检。
 
 ```sh
-sha256sum /tmp/cfip-reserve-sidecar-bootstrap.sh
-bash /tmp/cfip-reserve-sidecar-bootstrap.sh --self-test
-bash /tmp/cfip-reserve-sidecar-bootstrap.sh install
+echo '8713e20497be867184a2aa468e69952643a8e6f6472ccd192d74dfe0a3e9f6c6  /root/cfip-reserve.sh' | sha256sum -c - &&
+  bash /root/cfip-reserve.sh --self-test &&
+  bash /root/cfip-reserve.sh --preflight
 ```
+
+`CFIP_RESERVE_PREFLIGHT=PASS` 表示当前主机通过预检。安装是单独的步骤 `bash /root/cfip-reserve.sh install`。新包会将缺失依赖报告为 `CFIP_RESERVE_INSTALL_BLOCKED=missing_command:<命令>`；其他意外错误会报告阶段、行号和退出码。预检或安装报错时，请保留完整标记行和退出码。
 
 期望输出包含：
 
@@ -47,4 +48,4 @@ CFIP_PASSWALL_CHANGED=0
 ## 失败处理
 
 安装器在替换或后验失败时自动恢复 root-only 备份，并保留原文件权限/所有权，清理本次产生的临时 `.new`
-文件；不要手动重启服务或补跑 Sidecar。输出 `CFIP_RESERVE_INSTALL_ROLLBACK=PASS:<backup>` 后停止并报告备份路径。
+文件；失败备份不会自动删除，并会输出 `CFIP_RESERVE_INSTALL_BACKUP_RETAINED=<backup>`。不要手动重启服务或补跑 Sidecar；出现失败标记后停止并报告完整标记行与退出码。

@@ -157,6 +157,21 @@ had_libexec=0
 auth_file=""
 auth_sha256=""
 formal_path=/usr/local/sbin/read-cfip-export
+install_phase="startup"
+
+trap 'printf "CFIP_RESERVE_INSTALL_ERROR=phase=%s;line=%s;rc=%s\n" "$install_phase" "$LINENO" "$?" >&2' ERR
+
+blocked() {
+  printf 'CFIP_RESERVE_INSTALL_BLOCKED=%s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+check_systemd() {
+  test "$(systemctl is-enabled cfip-sidecar.timer)" = enabled || blocked timer_not_enabled
+  test "$(systemctl is-active cfip-sidecar.timer)" = active || blocked timer_not_active
+  test "$(systemctl show cfip-sidecar.service -p LoadState --value)" = loaded || blocked service_not_loaded
+  test "$(systemctl show cfip-sidecar.service -p ActiveState --value)" = inactive || blocked service_not_inactive
+}
 
 cleanup() {
   [ -z "$stage" ] || rm -rf -- "$stage"
@@ -190,17 +205,10 @@ restore_file() {
 
 rollback() {
   rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM ERR
   rollback_failed=0
   if [ "$installed" -eq 1 ]; then
     cleanup_new_files
-  fi
-  if [ "$rc" -ne 0 ] && [ "$installed" -eq 0 ] && [ -n "$backup" ]; then
-    case "$backup" in
-      /var/backups/cfip-sidecar/reserve-phase-a-*)
-        [ -d "$backup" ] && [ ! -L "$backup" ] && rm -rf -- "$backup"
-        ;;
-    esac
   fi
   if [ "$rc" -ne 0 ] && [ "$installed" -eq 1 ] && [ -n "$backup" ]; then
     if [ "$had_auth" -eq 1 ]; then
@@ -241,6 +249,9 @@ rollback() {
       printf 'CFIP_RESERVE_INSTALL_ROLLBACK=FAILED:%s\n' "$backup" >&2
     fi
   fi
+  if [ "$rc" -ne 0 ] && [ -n "$backup" ]; then
+    printf 'CFIP_RESERVE_INSTALL_BACKUP_RETAINED=%s\n' "$backup" >&2
+  fi
   cleanup
   [ "$rollback_failed" = 0 ] 2>/dev/null || exit 90
   exit "$rc"
@@ -250,6 +261,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "${1:-}" = "--self-test" ]; then
+  install_phase="self_test"
   test_dir="$(mktemp -d)"
   trap 'rm -rf -- "$test_dir"' EXIT INT TERM
   printf '%s' '__RESERVE_EXPORTER_B64__' | base64 -d >"$test_dir/export-reserve-candidates.py"
@@ -273,39 +285,38 @@ if [ "${1:-}" = "--self-test" ]; then
   exit 0
 fi
 
-if [ "${1:-}" != "install" ] || [ "$#" -ne 1 ]; then
-  printf 'Usage: %s install\n' "$0" >&2
-  exit 64
-fi
+case "${1:-}:$#" in
+  --preflight:1|install:1) ;;
+  *) printf 'Usage: %s --preflight | install\n' "$0" >&2; exit 64 ;;
+esac
 
-test "$(id -u)" = 0
-test -d "$APP"
-test -d "$EXPORT_DIR"
-test -f "$CONFIG"
-test ! -L "$CONFIG"
-test -x "$APP/cfip-sidecar.sh"
-test -x "$APP/export-candidates.py"
-test -x /usr/bin/systemctl
-command -v "$PYTHON_BIN" >/dev/null 2>&1
-test -d /usr/local/libexec
-test ! -L /usr/local/libexec
+install_phase="preflight"
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || blocked "missing_command:$PYTHON_BIN" 127
+for required_cmd in awk base64 bash cat chmod chown cp grep install mkdir mktemp mv rm rmdir sh sha256sum stat systemctl; do
+  command -v "$required_cmd" >/dev/null 2>&1 || blocked "missing_command:$required_cmd" 127
+done
+test "$EUID" = 0 || blocked root_required
+test -d "$APP" || blocked app_dir_missing
+test -d "$EXPORT_DIR" || blocked export_dir_missing
+test -f "$CONFIG" && test ! -L "$CONFIG" || blocked config_missing_or_symlink
+test -x "$SIDECAR_SCRIPT" || blocked sidecar_not_executable
+test -x "$APP/export-candidates.py" || blocked exporter_not_executable
+test -x /usr/bin/systemctl || blocked systemctl_not_executable
+test -d /usr/local/libexec || blocked libexec_parent_missing
+test ! -L /usr/local/libexec || blocked libexec_parent_symlink
+test -d /var/backups/cfip-sidecar || blocked backup_parent_missing
 
-if systemctl is-active --quiet cfip-sidecar.service; then
-  printf '%s\n' 'CFIP_RESERVE_INSTALL_BLOCKED=sidecar_active_retry_after_natural_task' >&2
-  exit 1
-fi
-test "$(systemctl is-enabled cfip-sidecar.timer 2>/dev/null || true)" = enabled
-test "$(systemctl is-active cfip-sidecar.timer 2>/dev/null || true)" = active
+install_phase="systemd_gate"
+check_systemd
 
-stage="$(mktemp -d /tmp/cfip-reserve-sidecar-stage-XXXXXXXX)"
-chmod 0700 "$stage"
-if [ -e "$LIBEXEC" ]; then
-  test -d "$LIBEXEC" && test ! -L "$LIBEXEC"
+install_phase="target_checks"
+if [ -e "$LIBEXEC" ] || [ -L "$LIBEXEC" ]; then
+  test -d "$LIBEXEC" && test ! -L "$LIBEXEC" || blocked invalid_libexec
   test "$(stat -c '%u:%g' "$LIBEXEC")" = 0:0
   had_libexec=1
 fi
-if [ -e "$formal_path" ]; then
-  test -f "$formal_path" && test ! -L "$formal_path"
+if [ -e "$formal_path" ] || [ -L "$formal_path" ]; then
+  test -f "$formal_path" && test ! -L "$formal_path" || blocked invalid_formal_reader
   grep -q 'CFIP_RESERVE_DISPATCH_V1' "$formal_path" || {
     printf '%s\n' 'CFIP_RESERVE_INSTALL_BLOCKED=unexpected_existing_formal_reader' >&2
     exit 1
@@ -318,14 +329,25 @@ for new_path in \
   "$FORMAL_READER.new" \
   "$formal_path.new" \
   "$CONFIG.new"; do
-  test ! -e "$new_path" || {
+  test ! -e "$new_path" && test ! -L "$new_path" || {
     printf '%s\n' "CFIP_RESERVE_INSTALL_BLOCKED=stale_temp_path:$new_path" >&2
     exit 1
   }
 done
+if [ "$1" = "--preflight" ]; then
+  install_phase="authorized_keys_inspect"
+  printf '%s' '__AUTH_MIGRATOR_B64__' | base64 -d | "$PYTHON_BIN" -B - inspect \
+    /home/ollama/.ssh/authorized_keys /root/.ssh/authorized_keys >/dev/null
+  printf 'CFIP_RESERVE_PREFLIGHT=PASS\n'
+  exit 0
+fi
+install_phase="stage_setup"
+stage="$(mktemp -d /tmp/cfip-reserve-sidecar-stage-XXXXXXXX)"
+chmod 0700 "$stage"
 backup="$(mktemp -d /var/backups/cfip-sidecar/reserve-phase-a-XXXXXXXX)"
 chmod 700 "$backup"
 
+install_phase="payload_decode"
 printf '%s' '__RESERVE_EXPORTER_B64__' | base64 -d >"$stage/export-reserve-candidates.py"
 printf '%s' '__RESERVE_READER_B64__' | base64 -d >"$stage/read-cfip-reserve-export"
 printf '%s' '__FORMAL_READER_B64__' | base64 -d >"$stage/read-cfip-export-formal"
@@ -333,6 +355,7 @@ printf '%s' '__DISPATCHER_B64__' | base64 -d >"$stage/read-cfip-export"
 printf '%s' '__AUTH_MIGRATOR_B64__' | base64 -d >"$stage/cfip-authorized-keys-migrate.py"
 printf '%s' '__SIDECAR_SCRIPT_B64__' | base64 -d >"$stage/cfip-sidecar.sh"
 chmod 0755 "$stage"/*
+install_phase="payload_validation"
 test "$(sha256sum "$stage/cfip-sidecar.sh" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
 test "$(sha256sum "$stage/export-reserve-candidates.py" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
 bash -n "$stage/cfip-sidecar.sh"
@@ -341,12 +364,14 @@ sh -n "$stage/read-cfip-export-formal"
 sh -n "$stage/read-cfip-export"
 "$PYTHON_BIN" -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$stage/export-reserve-candidates.py"
 "$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" --self-test
+install_phase="authorized_keys_inspect"
 auth_file="$("$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" inspect /home/ollama/.ssh/authorized_keys /root/.ssh/authorized_keys)"
 test -n "$auth_file"
 case "$auth_file" in
   /home/ollama/.ssh/authorized_keys|/root/.ssh/authorized_keys) ;;
   *) printf '%s\n' 'CFIP_RESERVE_INSTALL_BLOCKED=unexpected_authorized_keys_path' >&2; exit 1 ;;
 esac
+install_phase="backup"
 cp -a -- "$auth_file" "$backup/authorized_keys"
 auth_sha256="$(sha256sum "$auth_file" | awk '{print $1}')"
 printf '%s\n' "$auth_file" >"$backup/authorized_keys.path"
@@ -384,6 +409,7 @@ if [ -e "$CONFIG" ]; then
 fi
 (cd "$backup" && sha256sum * > SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
 
+install_phase="install_files"
 installed=1
 mkdir -p -m 0755 "$LIBEXEC"
 chown root:root "$LIBEXEC"
@@ -423,6 +449,7 @@ chmod 0600 "$cfg_tmp"
 chown root:root "$cfg_tmp"
 mv -f "$cfg_tmp" "$CONFIG"
 
+install_phase="postcheck"
 test "$(sha256sum "$SIDECAR_SCRIPT" | awk '{print $1}')" = "$SIDECAR_SCRIPT_SHA"
 test "$(sha256sum "$RESERVE_EXPORTER" | awk '{print $1}')" = "$RESERVE_EXPORTER_SHA"
 test -x "$RESERVE_READER"
@@ -432,16 +459,13 @@ grep -q '^SIDECAR_RESERVE_ENABLED=1$' "$CONFIG"
 grep -q '^SIDECAR_RESERVE_MIN_MBPS=2.0$' "$CONFIG"
 grep -q '^SIDECAR_RESERVE_CANDIDATE_LIMIT=12$' "$CONFIG"
 grep -q '^SIDECAR_RESERVE_EXPORT_LIMIT=12$' "$CONFIG"
-test "$(systemctl is-enabled cfip-sidecar.timer 2>/dev/null || true)" = enabled
-test "$(systemctl is-active cfip-sidecar.timer 2>/dev/null || true)" = active
-if systemctl is-active --quiet cfip-sidecar.service; then
-  printf '%s\n' 'CFIP_RESERVE_INSTALL_FAILED=sidecar_became_active_unexpectedly' >&2
-  exit 1
-fi
+check_systemd
 
+install_phase="authorized_keys_migrate"
 auth_result="$("$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" migrate "$auth_file" --expected-sha256 "$auth_sha256")"
 test "$("$PYTHON_BIN" "$stage/cfip-authorized-keys-migrate.py" inspect /home/ollama/.ssh/authorized_keys /root/.ssh/authorized_keys)" = "$auth_file"
 
+install_phase="complete"
 trap - EXIT INT TERM
 cleanup
 printf 'CFIP_RESERVE_INSTALL=PASS\n'

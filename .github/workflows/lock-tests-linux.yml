@@ -61,3 +61,4 @@ jobs:
           set -Eeuo pipefail
           bash -n tools/cfip-reserve-sidecar-bootstrap.sh
           bash tools/cfip-reserve-sidecar-bootstrap.sh --self-test
+          bash tests/test-reserve-bootstrap-preflight.sh
