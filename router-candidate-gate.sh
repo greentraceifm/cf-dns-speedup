@@ -10,6 +10,7 @@ STAGING_FILE="$STAGING_DIR/sidecar-candidates.latest.tsv"
 IMPORT_REPORT_FILE="$STAGING_DIR/import.latest.tsv"
 LOCK_FILE="${CFIP_CANDIDATE_GATE_LOCK:-/tmp/cfip-candidate-gate.lock}"
 PASSWALL_OBSERVE_LOCK="${CFST_PASSWALL_NODE_OBSERVE_LOCK:-/tmp/cf-dns-speedup-passwall-node-observe.lock}"
+SIDECAR_SYNC_LOCK="${CFIP_ROUTER_CANARY_SIDECAR_LOCK_FILE:-/tmp/cfip-sidecar-auto-sync.lock}"
 SCHEMA_VERSION_V1="cfip-sidecar-candidates-v1"
 SCHEMA_VERSION_V2="cfip-sidecar-candidates-v2"
 EXPECTED_HEADER_V1=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\tpath_mode'
@@ -174,7 +175,9 @@ assert_no_project_lock() {
   if main_project_lock_busy; then
     die "main CFIP project lock is busy; canary stopped before start"
   fi
-  if main_project_lock_busy /tmp/cfip-sidecar-auto-sync.lock; then
+  # The sync parent deliberately holds this lock while invoking the gate.
+  if [ "${CFIP_ROUTER_CANARY_PARENT_LOCK_HELD:-0}" != 1 ] \
+    && main_project_lock_busy "$SIDECAR_SYNC_LOCK"; then
     die "sidecar auto-sync lock is busy; canary stopped before start"
   fi
   if main_project_lock_busy "$PASSWALL_OBSERVE_LOCK"; then

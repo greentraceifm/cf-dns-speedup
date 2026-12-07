@@ -14,7 +14,8 @@ $testFiles = @(
     (Join-Path $root 'tests\test-emergency-reserve.sh'),
     (Join-Path $root 'tests\assert-real-flock.sh'),
     (Join-Path $root 'tests\test-main-project-lock.sh'),
-    (Join-Path $root 'tests\test-lock-coordination.sh')
+    (Join-Path $root 'tests\test-lock-coordination.sh'),
+    (Join-Path $root 'tests\test-sidecar-gate-lock-bridge.sh')
 )
 $testAssets = @((Join-Path $root 'sidecar-auto-sync.example.env'))
 $identity = Join-Path $env:USERPROFILE '.ssh\openclaw_ubuntu_20261003'
@@ -24,9 +25,9 @@ $scp = (Get-Command scp.exe -ErrorAction Stop).Source
 $openClaw = 'ubuntu@192.168.1.140'
 $vm36Tool = '/home/ubuntu/.openclaw/tools/cfip-vm36-ssh.sh'
 $expectedOld = @{
-    'cf-dns-speedup.sh' = '2cef7a1c0ca37a1830eefc885c3ca583c418a4416cfb129e54609609667bf4ea'
-    'router-candidate-gate.sh' = '9bf42ab79245c8f6058cfc508bb4d75884ca54dc638477e2874f369bad2e1b4c'
-    'sidecar-auto-sync.sh' = 'd67a851ff6bc853fc97c33357d58170fa935810d334e6a3a1e7ea71faffcd351'
+    'cf-dns-speedup.sh' = 'ff135c70018cfcc4d4687570184771e607fc77eda7f34906fa1caf610709d15a'
+    'router-candidate-gate.sh' = '70c22067c456abcb9f659625b1012cd68cbdff086b74661fa700cb7bb926793b'
+    'sidecar-auto-sync.sh' = '00f3b9258f6c90e0d74345ab2d4ff6115fa493f4709f3b715b887db6a0eb5f4e'
 }
 
 foreach ($path in ($files + $testFiles + $testAssets + @($identity, $knownHosts))) {
@@ -236,6 +237,7 @@ printf '%s' '__RESERVE_STATE_TEST_B64__' | base64 -d >"$stage/tests/test-emergen
 printf '%s' '__ASSERT_FLOCK_B64__' | base64 -d >"$stage/tests/assert-real-flock.sh"
 printf '%s' '__MAIN_LOCK_TEST_B64__' | base64 -d >"$stage/tests/test-main-project-lock.sh"
 printf '%s' '__LOCK_COORDINATION_TEST_B64__' | base64 -d >"$stage/tests/test-lock-coordination.sh"
+printf '%s' '__LOCK_BRIDGE_TEST_B64__' | base64 -d >"$stage/tests/test-sidecar-gate-lock-bridge.sh"
 printf '%s' '__SYNC_CONFIG_FIXTURE_B64__' | base64 -d >"$stage/sidecar-auto-sync.example.env"
 chmod 700 "$stage"/*.sh "$stage/tests"/*.sh
 LAST_STAGE=stage_shell_syntax
@@ -255,6 +257,8 @@ LAST_STAGE=stage_test_main_lock
 bash "$stage/tests/test-main-project-lock.sh"
 LAST_STAGE=stage_test_lock_coordination
 bash "$stage/tests/test-lock-coordination.sh"
+LAST_STAGE=stage_test_lock_bridge
+bash "$stage/tests/test-sidecar-gate-lock-bridge.sh"
 LAST_STAGE=stage_tests_complete
 echo "VM36_THROUGHPUT_RESERVE_STEP=stage_tests_ok"
 
@@ -340,6 +344,7 @@ $remote = $remote.Replace('__RESERVE_STATE_TEST_B64__', $encoded['test-emergency
 $remote = $remote.Replace('__ASSERT_FLOCK_B64__', $encoded['assert-real-flock.sh'])
 $remote = $remote.Replace('__MAIN_LOCK_TEST_B64__', $encoded['test-main-project-lock.sh'])
 $remote = $remote.Replace('__LOCK_COORDINATION_TEST_B64__', $encoded['test-lock-coordination.sh'])
+$remote = $remote.Replace('__LOCK_BRIDGE_TEST_B64__', $encoded['test-sidecar-gate-lock-bridge.sh'])
 $remote = $remote.Replace('__SYNC_CONFIG_FIXTURE_B64__', $encoded['sidecar-auto-sync.example.env'])
 $remote = $remote.Replace('__CF_DNS_SPEEDUP_SHA__', $sha['cf-dns-speedup.sh'])
 $remote = $remote.Replace('__ROUTER_GATE_SHA__', $sha['router-candidate-gate.sh'])

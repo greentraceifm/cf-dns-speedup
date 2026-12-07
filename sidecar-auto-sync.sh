@@ -418,7 +418,8 @@ run_canaries() {
   local plan="$1" count=0 candidate _epoch _source
   while IFS=$'\t' read -r candidate _epoch _source; do
     [ -n "$candidate" ] || continue
-    CFIP_ROUTER_CANARY_ALLOWED_FILE="$plan" "$GATE_SCRIPT" canary "$candidate"
+    CFIP_ROUTER_CANARY_PARENT_LOCK_HELD=1 \
+      CFIP_ROUTER_CANARY_ALLOWED_FILE="$plan" "$GATE_SCRIPT" canary "$candidate"
     count=$((count + 1))
     [ "$count" -lt "$CFIP_AUTO_SYNC_MAX_CANARIES" ] || break
   done < <(tail -n +2 "$plan")
@@ -482,7 +483,8 @@ run_primary_canaries() {
     candidate="$(record_content "$current_records" "$name")"
     [ -n "$candidate" ] || die "cannot determine current primary record content"
     case " $seen " in *" $candidate "*) continue ;; esac
-    "$GATE_SCRIPT" primary-canary "$candidate"
+    CFIP_ROUTER_CANARY_PARENT_LOCK_HELD=1 \
+      "$GATE_SCRIPT" primary-canary "$candidate"
     seen="$seen $candidate"
   done
 }
