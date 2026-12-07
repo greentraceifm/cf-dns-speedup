@@ -52,6 +52,14 @@ CFIP 自动同步由 VM36 直接使用 `/root/.ssh/cfip-sidecar-export` 从 `.11
 
 ## `.110` 固定入口
 
+2026-12-07 已新增独立的 CFIP root 维护通道，避免后续每次修改都依赖
+ESXi 控制台手工部署。一次性 root bootstrap 和日常调用方法见：
+
+`docs/cfip-110-root-maintenance-channel-2026-12-07.zh-CN.md`
+
+该通道只允许固定 CFIP wrapper 动作，不开放 root shell；现有只读审计入口
+继续保留并优先用于普通巡检。
+
 优先使用 `.140` 上的固定只读入口：
 
 ```text

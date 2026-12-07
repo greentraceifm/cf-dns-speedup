@@ -66,3 +66,12 @@ jobs:
           bash -n tools/cfip-reserve-sidecar-bootstrap.sh
           bash tools/cfip-reserve-sidecar-bootstrap.sh --self-test
           bash tests/test-reserve-bootstrap-preflight.sh
+
+      - name: Validate .110 root maintenance channel package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n tools/cfip-110-root-maintenance-bootstrap.sh
+          bash -n tools/cfip-110-maintenance-on-openclaw.sh
+          bash tools/cfip-110-root-maintenance-bootstrap.sh --self-test
+          bash tests/test-cfip-110-root-maintenance-static.sh
