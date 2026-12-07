@@ -10,7 +10,7 @@ if ! command -v flock >/dev/null 2>&1; then
   exit 0
 fi
 
-MAIN_LINE="$(grep -n '^main ' "$ROOT/router-candidate-gate.sh" | tail -n 1 | cut -d: -f1)"
+MAIN_LINE="$(grep -n '^[[:space:]]*main ' "$ROOT/router-candidate-gate.sh" | tail -n 1 | cut -d: -f1)"
 [ -n "$MAIN_LINE" ]
 head -n "$((MAIN_LINE - 1))" "$ROOT/router-candidate-gate.sh" >"$TEST_TMP/gate-lib.sh"
 
