@@ -112,6 +112,7 @@ status=dry_run
 - `tests/run-regression-tests.sh`：通过。
 - `tests/run-all-regression-tests.sh`：通过。
 - `tests/test-passwall-path-audit.sh`：通过。
+- GitHub Actions `Linux lock tests`：提交 `422d0d8495692820b76d2feab3e5d236440dd2ba` 通过，包含 Linux 原生 `flock` 测试。
 - Windows Git Bash 中真实 `flock` 竞争测试按设计跳过；GitHub Actions Linux workflow 负责执行真实 `flock` 测试。
 
 ## 生产部署结果
