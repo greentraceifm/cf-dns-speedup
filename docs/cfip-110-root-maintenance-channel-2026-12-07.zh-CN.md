@@ -6,7 +6,7 @@
 
 2026-12-07，`.110` 备用观察安装器返回 `CFIP_RESERVE_INSTALL=PASS`、`CFIP_RESERVE_ENABLED=1`、退出码 0。已有只读入口实测返回 `SERVICE=success`、`SERVICE_STATUS=inactive` 和 timer `active/enabled`。
 
-`.140` 固定调用脚本 SHA256 为 `c176bfec61e16232071d3a2a4b3c6be18dbd37a5523bdff3bba0a0eebcdf7478`，专用密钥留在该主机。新增维护 key 在 `.110` 返回 `Permission denied (publickey)`。当前状态为 `PENDING_ROOT_ENROLLMENT`。后续人员应先试 `-Status`，用实测结果更新状态。
+`.140` 固定调用脚本 SHA256 为 `c176bfec61e16232071d3a2a4b3c6be18dbd37a5523bdff3bba0a0eebcdf7478`，专用密钥留在该主机。2026-12-08 已由 `.110` root 控制台完成一次性注册，安装器返回 `CFIP_ROOT_CHANNEL_KEY=installed`、`CFIP_ROOT_CHANNEL_INSTALL=PASS`、`CFIP_ROOT_CHANNEL_RESTARTED=0`。随后本机通过固定链路实测 `CFIP_ROOT_CHANNEL=active`、`CFIP_ROOT_CHANNEL_UID=0` 和 `CFIP_ROOT_CHANNEL_SELFTEST=PASS`，当前状态为 `ACTIVE`。
 
 ## 一次性注册
 
@@ -22,7 +22,15 @@
 .\tools\Invoke-Cfip110RootMaintenance.ps1 -SelfTest
 ```
 
-当状态返回 UID 0 且自检返回 `CFIP_ROOT_CHANNEL_SELFTEST=PASS`，维护员可将记录更新为 `ACTIVE`。SSH 密钥要求固定来源 `.140`，登录执行固定 sudo 命令。密钥、密码及业务配置留在各自宿主机。
+当状态返回 UID 0 且自检返回 `CFIP_ROOT_CHANNEL_SELFTEST=PASS`，维护通道视为 `ACTIVE`。本次实测还确认 `.110` 未重启任何服务；Sidecar timer 保持 `active/enabled`，Sidecar 服务按现有 timer 设计在无任务时为 `inactive`。SSH 密钥要求固定来源 `.140`，登录执行固定 sudo 命令。密钥、密码及业务配置留在各自宿主机。
+
+## 2026-12-08 验收记录
+
+- `.110` root 通道：`ACTIVE`；`UID=0`；`SelfTest=PASS`。
+- `.110` 只读审计：Sidecar `SERVICE=success`，timer `active/enabled`，报告和三条候选导出存在；Sub2API、PostgreSQL、Redis 均 healthy；无 Xray 残留、瞬时容器或 `cfip-direct` 附着。
+- VM36：唯一 `04:35` cron 保留，四把项目锁空闲，Xray 四监听正常，五槽在本地网关、VM36 与 `1.1.1.1` 三路一致；Google/YouTube 默认与 SOCKS 探测均为 HTTP 204。
+- 当前自然周期状态：`awaiting_primary_baseline`，原因是主槽尚未完成连续三日同路径基线；本次没有手工同步、DNS 写入、服务重启或门槛修改。
+- `.110` 直连 Google/YouTube 探测本次出现连接重置，仅作为该出口的瞬时观测异常；不能覆盖 VM36 代理路径已通过的 204 证据。
 
 ## 发布 Sidecar 修复
 
