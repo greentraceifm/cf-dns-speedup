@@ -31,6 +31,7 @@
 - VM36：唯一 `04:35` cron 保留，四把项目锁空闲，Xray 四监听正常，五槽在本地网关、VM36 与 `1.1.1.1` 三路一致；Google/YouTube 默认与 SOCKS 探测均为 HTTP 204。
 - 当前自然周期状态：`awaiting_primary_baseline`，原因是主槽尚未完成连续三日同路径基线；本次没有手工同步、DNS 写入、服务重启或门槛修改。
 - `.110` 直连 Google/YouTube 探测本次出现连接重置，仅作为该出口的瞬时观测异常；不能覆盖 VM36 代理路径已通过的 204 证据。
+- Notion 同步页：`CFIP .110 受限维护通道与项目验收`，页面 ID `430e3468-562d-81eb-aa78-f6cbc23ed5f6`；已通过 OpenClaw Notion MCP 创建并读回验证。
 
 ## 发布 Sidecar 修复
 
