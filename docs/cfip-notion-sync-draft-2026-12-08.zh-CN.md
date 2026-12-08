@@ -2,7 +2,7 @@
 
 ## 同步状态
 
-- GitHub `main`：`422d0d8`，Linux 锁测试工作流成功。
+- GitHub `main`：实现提交 `422d0d8`，同步状态文档提交 `e6403ff`；实现提交的 Linux 锁测试工作流成功。
 - 本机记忆：已写入 `C:\Users\Leopold\.codex\memories\cfip-auto-throughput-2026-12-08.md`。
 - OpenClaw 记忆：已写入 `.140` 的 `/home/ubuntu/.openclaw/workspace/memory/cfip-auto-throughput-2026-12-08.md`，本机与远端 SHA256 一致。
 - Notion：未确认写入。
