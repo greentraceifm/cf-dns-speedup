@@ -663,8 +663,9 @@ printf '{"outbounds":[{"protocol":"vmess","tag":"proxy","settings":{"address":"1
 mkdir -p "$TMP_DIR/runtime-bin"
 cat >"$TMP_DIR/runtime-bin/jq" <<'EOF'
 #!/usr/bin/env sh
-case "$1" in
-  -r) printf '104.17.10.9\n' ;;
+case "$*" in
+  *'.tag // empty'*) printf 'runtime-only\n' ;;
+  *'.settings.address'*) printf '104.17.10.9\n' ;;
   *) exit 1 ;;
 esac
 EOF
@@ -693,6 +694,118 @@ grep -q '^topology_status=runtime_fallback$' "$TMP_DIR/passwall-runtime-node-che
   || fail "passwall node check should still write the topology report"
 [ -z "$current_passwall_node" ] || fail "read-only passwall-node-check changed the UCI global node"
 pass "passwall node check observes active runtime fallback without changing PassWall"
+
+cat >"$TMP_DIR/runtime-bin/jq" <<'EOF'
+#!/usr/bin/env sh
+case "$*" in
+  *'.tag // empty'*) printf 'fastNode\n' ;;
+  *'.settings.address'*) printf 'auto3.example.test\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+printf '{"outbounds":[{"protocol":"vmess","tag":"fastNode","settings":{"address":"auto3.example.test"}}]}\n' \
+  >"$PASSWALL_RUNTIME_JSON_FALLBACK"
+current_passwall_node=""
+current_acl_node="slowNode"
+CFST_PASSWALL_NODE_APPLY=0
+acquire_lock() { :; }
+passwall_measure_current_node() {
+  [ "$1" = "fastNode" ] || fail "runtime-mapped benchmark used unexpected node section: $1"
+  printf '20971520\t2.500000\t8388608\t8.00\t200\n'
+}
+passwall_node_benchmark_command > "$TMP_DIR/passwall-runtime-mapped-benchmark.out"
+awk -F '\t' '$1 == "fastNode" && $3 == "auto3.example.test" && $8 == "8.00" && $9 == "200" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_NODE_REPORT_FILE" \
+  || fail "passwall benchmark did not use the uniquely mapped runtime node"
+grep -q '^source=runtime_mapped$' "$TMP_DIR/passwall-runtime-mapped-benchmark.out" \
+  || fail "passwall benchmark did not identify its runtime mapping"
+[ -z "$current_passwall_node" ] || fail "read-only runtime-mapped benchmark changed the UCI global node"
+pass "passwall benchmark maps an active runtime tag to a configured node without changing PassWall"
+cat >"$TMP_DIR/runtime-bin/jq" <<'EOF'
+#!/usr/bin/env sh
+case "$*" in
+  *'.tag // empty'*) printf 'runtime-only\n' ;;
+  *'.settings.address'*) printf 'auto3.example.test\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+[ "$(passwall_runtime_node_section)" = "fastNode" ] \
+  || fail "unique runtime address should map to its configured node"
+pass "passwall benchmark maps a unique runtime endpoint when its tag differs"
+CFST_PASSWALL_NODE_APPLY=1
+if (passwall_node_benchmark_command >"$TMP_DIR/passwall-runtime-apply-blocked.out" 2>&1); then
+  fail "applying benchmark should be blocked when the original UCI selection is empty"
+fi
+grep -q 'refusing an applying benchmark' "$TMP_DIR/passwall-runtime-apply-blocked.out" \
+  || fail "applying benchmark refusal did not explain the restore safety condition"
+[ -z "$current_passwall_node" ] || fail "blocked applying benchmark changed the UCI global node"
+pass "passwall benchmark refuses configuration changes when the original selection cannot be restored"
+CFST_PASSWALL_NODE_APPLY=1
+
+cat >"$TMP_DIR/runtime-bin/jq" <<'EOF'
+#!/usr/bin/env sh
+case "$*" in
+  *'.tag // empty'*) printf 'unknown-runtime-tag\n' ;;
+  *'.settings.address'*) printf 'shared.example.test\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+current_passwall_node=""
+uci() {
+  case "$1 $2" in
+    "-q get")
+      case "$3" in
+        passwall.@global\[0\].tcp_node) echo "$current_passwall_node" ;;
+        passwall.@acl_rule\[1\].tcp_node) echo "$current_acl_node" ;;
+        passwall.slowNode.address|passwall.fastNode.address) echo shared.example.test ;;
+        passwall.slowNode.remarks) echo slow ;;
+        passwall.fastNode.remarks) echo fast ;;
+        passwall.slowNode.port|passwall.fastNode.port) echo 443 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+[ -z "$(passwall_runtime_node_section)" ] || fail "ambiguous runtime address was mapped to a node"
+if (passwall_node_benchmark_command >"$TMP_DIR/passwall-runtime-ambiguous-benchmark.out" 2>&1); then
+  fail "ambiguous runtime node should fail closed"
+fi
+grep -q 'cannot be mapped uniquely' "$TMP_DIR/passwall-runtime-ambiguous-benchmark.out" \
+  || fail "ambiguous runtime benchmark error did not explain the safe failure"
+pass "passwall benchmark fails closed when runtime mapping is ambiguous"
+
+cat >"$TMP_DIR/runtime-bin/jq" <<'EOF'
+#!/usr/bin/env sh
+case "$*" in
+  *'.tag // empty'*) printf 'runtime-only\n' ;;
+  *'.settings.address'*) printf '104.17.10.9\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+uci() {
+  case "$1 $2" in
+    "-q get")
+      case "$3" in
+        passwall.@global\[0\].tcp_node) echo "$current_passwall_node" ;;
+        passwall.@acl_rule\[1\].tcp_node) echo "$current_acl_node" ;;
+        passwall.@acl_rule\[1\].enabled) echo 1 ;;
+        passwall.@acl_rule\[1\].sources) echo 192.168.1.110 ;;
+        passwall.slowNode.remarks) echo slow ;;
+        passwall.fastNode.remarks) echo fast ;;
+        passwall.slowNode.address) echo auto.example.test ;;
+        passwall.fastNode.address) echo auto3.example.test ;;
+        passwall.slowNode.port|passwall.fastNode.port) echo 443 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    set\ passwall.@global\[0\].tcp_node=slowNode) current_passwall_node="slowNode" ;;
+    set\ passwall.@global\[0\].tcp_node=fastNode) current_passwall_node="fastNode" ;;
+    set\ passwall.@acl_rule\[1\].tcp_node=slowNode) current_acl_node="slowNode" ;;
+    set\ passwall.@acl_rule\[1\].tcp_node=fastNode) current_acl_node="fastNode" ;;
+    commit\ passwall) ;;
+    *) return 1 ;;
+  esac
+}
 current_passwall_node=""
 passwall_current_tcp_node() { echo "$current_passwall_node"; }
 passwall_current_address() {

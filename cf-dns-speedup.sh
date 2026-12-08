@@ -1078,6 +1078,42 @@ passwall_runtime_address() {
     "$runtime" 2>/dev/null | head -n 1
 }
 
+passwall_runtime_tag() {
+  local runtime
+  runtime="$(passwall_runtime_json_path)"
+  [ -n "$runtime" ] || return 0
+  jq -r '.outbounds[] | select(.protocol == "vmess" and (.settings.address | type == "string")) | .tag // empty' \
+    "$runtime" 2>/dev/null | head -n 1
+}
+
+passwall_runtime_node_section() {
+  local tag address section candidate match_count
+  tag="$(passwall_runtime_tag)"
+  address="$(passwall_runtime_address)"
+
+  # Prefer the Xray tag when it is also a configured PassWall section.
+  if [ -n "$tag" ] && [ -n "$address" ]; then
+    for section in $(passwall_node_sections); do
+      if [ "$section" = "$tag" ] && [ "$(passwall_node_field "$section" address)" = "$address" ]; then
+        printf '%s\n' "$section"
+        return 0
+      fi
+    done
+  fi
+
+  # Address matching is only safe when exactly one configured section matches.
+  [ -n "$address" ] || return 0
+  candidate=""
+  match_count=0
+  for section in $(passwall_node_sections); do
+    [ "$(passwall_node_field "$section" address)" = "$address" ] || continue
+    candidate="$section"
+    match_count=$((match_count + 1))
+  done
+  [ "$match_count" -eq 1 ] || return 0
+  printf '%s\n' "$candidate"
+}
+
 passwall_topology_status() {
   local global_section acl_section acl_enabled acl_sources
   global_section="$(passwall_current_tcp_node)"
@@ -1585,14 +1621,21 @@ emergency_reserve_command() {
 
 passwall_node_benchmark_command() {
   local apply="${CFST_PASSWALL_NODE_APPLY:-0}"
-  local orig_tcp orig_acl section metrics speed http best_section best_speed selected_speed backup backup_dir passwall_config
+  local orig_tcp orig_acl runtime_section runtime_mapped section metrics speed http best_section best_speed selected_speed backup backup_dir passwall_config
   backup_dir="${PASSWALL_BACKUP_DIR:-/root/openwrt-backup}"
   passwall_config="${PASSWALL_CONFIG_FILE:-/etc/config/passwall}"
   mkdir -p "$APP_DIR" "$backup_dir"
   acquire_lock
   orig_tcp="$(passwall_current_tcp_node)"
   orig_acl="$(passwall_current_acl_node)"
-  [ -n "$orig_tcp" ] || die "passwall current tcp_node is empty"
+  runtime_mapped=0
+  if [ -z "$orig_tcp" ]; then
+    runtime_section="$(passwall_runtime_node_section)"
+    [ -n "$runtime_section" ] || die "passwall current tcp_node is empty and active runtime node cannot be mapped uniquely to a configured PassWall section"
+    [ "$apply" != "1" ] || die "passwall current tcp_node is empty; refusing an applying benchmark because the original UCI selection cannot be restored exactly"
+    orig_tcp="$runtime_section"
+    runtime_mapped=1
+  fi
   backup="$backup_dir/passwall.backup-$(date +%Y%m%d-%H%M%S)-node-benchmark"
   cp -p "$passwall_config" "$backup"
   best_section="$orig_tcp"
@@ -1601,6 +1644,9 @@ passwall_node_benchmark_command() {
   if [ "$apply" != "1" ]; then
     metrics="$(passwall_measure_current_node "$orig_tcp")"
     passwall_node_report_row "$orig_tcp" "$metrics" | tee -a "$PASSWALL_NODE_REPORT_FILE"
+    if [ "$runtime_mapped" = "1" ]; then
+      echo "source=runtime_mapped"
+    fi
     echo "status=readonly_current_only"
     echo "set CFST_PASSWALL_NODE_APPLY=1 to benchmark and switch candidate nodes"
     echo "backup=$backup"
