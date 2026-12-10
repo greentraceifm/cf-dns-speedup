@@ -37,3 +37,18 @@ else
 fi
 
 echo "sidecar gate lock bridge tests passed"
+
+sed '/^main "\$@"/,$d' "$ROOT/cf-dns-speedup.sh" >"$TEST_TMP/main-lib.sh"
+export APP_DIR="$TEST_TMP/app" LOCK_DIR="$TEST_TMP/main.lock" CFIP_AUTO_SYNC_LOCK_FILE="$TEST_TMP/sidecar.lock"
+export CFIP_CANDIDATE_GATE_LOCK="$TEST_TMP/candidate.lock" CFST_PASSWALL_NODE_OBSERVE_LOCK="$TEST_TMP/observe.lock"
+probe='source "$1"; acquire_lock reserve_import; echo RESERVE_LOCK_ACQUIRED; release_lock'
+run_probe() { bash -c "$probe" bash "$TEST_TMP/main-lib.sh"; }
+[[ $(run_probe 8>&9) == *RESERVE_LOCK_ACQUIRED* ]]
+[[ $(run_probe 8>&-) != *RESERVE_LOCK_ACQUIRED* ]]
+[[ $(run_probe 8>"$TEST_TMP/other.lock") != *RESERVE_LOCK_ACQUIRED* ]]
+[[ $(run_probe 8>"$CFIP_AUTO_SYNC_LOCK_FILE") != *RESERVE_LOCK_ACQUIRED* ]]
+exec 7>"$CFIP_CANDIDATE_GATE_LOCK"
+flock -n 7
+[[ $(run_probe 8>&9) != *RESERVE_LOCK_ACQUIRED* ]]
+if flock -n "$CFIP_AUTO_SYNC_LOCK_FILE" -c true; then echo 'parent lock was released' >&2; exit 1; fi
+echo 'reserve importer parent and external lock tests passed'

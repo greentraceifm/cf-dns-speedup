@@ -387,6 +387,11 @@ acquire_lock() {
   printf 'pid=%s\nstarted_at=%s\n' "$$" "$(date '+%F %T')" >&9
 
   for peer in "$SIDECAR_SYNC_LOCK" "$CANDIDATE_GATE_LOCK"; do
+    # The reserve importer inherits the sync job's open file description on fd 8.
+    if [ "${1:-}" = reserve_import ] && [ "$peer" = "$SIDECAR_SYNC_LOCK" ] &&
+      [ ! -L "$peer" ] && [ -f "$peer" ] && [ /proc/self/fd/8 -ef "$peer" ] && flock -n 8; then
+      continue
+    fi
     if project_file_lock_busy "$peer"; then
       log "Sidecar 协调锁正在使用：$peer，退出以避免并发执行"
       release_lock
@@ -1545,7 +1550,7 @@ emergency_reserve_command() {
   local occupied_file source_row_count=0 accepted_count=0 excluded_count=0 stale_count=0 new_count=0 now
   local schema epoch observed ip direct round1 round2 minimum average http1 http2 bytes1 bytes2 status tier extra result_tmp occupied_tmp
   local reserve_min required_days reserve_limit source_max_age qualification_max_age min_required_history report_status
-  acquire_lock
+  acquire_lock reserve_import
   mkdir -p "$APP_DIR"
   now="$(date +%s)"
   occupied_tmp="$APP_DIR/emergency-reserve-occupied.tmp.$$"

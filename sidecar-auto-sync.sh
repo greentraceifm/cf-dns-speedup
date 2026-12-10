@@ -323,18 +323,22 @@ pull_reserve_export() {
 }
 
 ingest_reserve_observation() {
-  local source="$TMP_DIR/reserve-candidates.tsv" report="$TMP_DIR/emergency-reserve.out"
+  local source="$TMP_DIR/reserve-candidates.tsv" report="$TMP_DIR/emergency-reserve.out" result
   [ "$CFIP_AUTO_SYNC_RESERVE_ENABLED" = 1 ] || return 0
   if ! pull_reserve_export "$source"; then
     log "reserve observation skipped: restricted reserve export unavailable"
     return 0
   fi
   if ! timeout 180 env CFST_EMERGENCY_RESERVE_SOURCE_FILE="$source" \
-    "$RESERVE_SCRIPT" emergency-reserve >"$report" 2>&1; then
+    "$RESERVE_SCRIPT" emergency-reserve 8>&9 >"$report" 2>&1; then
     log "reserve observation skipped: emergency reserve import failed"
     return 0
   fi
-  log "reserve observation imported without DNS or Cloudflare write"
+  result="$(awk -F '\t' -v source="$source" 'NF == 9 && $2 == source && $3 ~ /^[0-9]+$/ && $9 ~ /^(updated|already_processed|no_candidates)$/ {print $9}' "$report")"
+  case "$result" in
+    updated|already_processed|no_candidates) log "reserve observation result: $result" ;;
+    *) log "reserve observation skipped: no confirmed import report" ;;
+  esac
 }
 
 current_epoch() {
