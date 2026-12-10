@@ -92,6 +92,14 @@ expect 1 CFIP_RESERVE_INSTALL_ROLLBACK=PASS env MOCK_FAIL_POSTCHECK=1 bash /pack
 rmdir /usr/local/libexec
 
 expect 0 CFIP_RESERVE_INSTALL=PASS bash /package.sh install
+reserve_file=/var/lib/cfip-sidecar-export/reserve-candidates.latest.tsv
+reader=/usr/local/libexec/cfip-sidecar/read-cfip-reserve-export
+printf '%s\n' $'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\treserve_tier' >"$reserve_file"
+"$reader" | cmp - "$reserve_file"
+printf 'malformed\n' >>"$reserve_file"
+if "$reader" >/dev/null; then echo "reader accepted malformed row" >&2; exit 1; fi
+printf 'invalid_header\n' >"$reserve_file"
+if "$reader" >/dev/null; then echo "reader accepted invalid header" >&2; exit 1; fi
 [[ $(stat -c '%u:%g:%a' /usr/local/libexec) = 0:0:755 ]]
 [[ $(stat -c '%u:%g:%a' /usr/local/libexec/cfip-sidecar) = 0:0:755 ]]
 [[ -x /usr/local/sbin/read-cfip-export ]]

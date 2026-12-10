@@ -1441,11 +1441,9 @@ validate_emergency_reserve_source() {
       if (($14 == "observation" && $15 != "emergency_observation") || ($14 == "failed" && $15 != "failed_observation")) exit 1
       if ($14 != "observation" && $14 != "failed") exit 1
       if ($14 == "observation" && ($10 != "200" || $11 != "200" || $12 + 0 < 20000000 || $13 + 0 < 20000000 || $8 + 0 < 2.0)) exit 1
-      rows++
       if (NR == 2) export_epoch=$2
       else if ($2 != export_epoch) exit 1
     }
-    END { if (rows < 1 || rows > 12) exit 1 }
   ' "$file" || die "reserve source rows are malformed or exceed the export contract"
 }
 
@@ -1546,7 +1544,7 @@ emergency_reserve_refresh_pool() {
 emergency_reserve_command() {
   local occupied_file source_row_count=0 accepted_count=0 excluded_count=0 stale_count=0 new_count=0 now
   local schema epoch observed ip direct round1 round2 minimum average http1 http2 bytes1 bytes2 status tier extra result_tmp occupied_tmp
-  local reserve_min required_days reserve_limit source_max_age qualification_max_age min_required_history
+  local reserve_min required_days reserve_limit source_max_age qualification_max_age min_required_history report_status
   acquire_lock
   mkdir -p "$APP_DIR"
   now="$(date +%s)"
@@ -1611,10 +1609,16 @@ emergency_reserve_command() {
   done < <(tail -n +2 "$EMERGENCY_RESERVE_SOURCE_FILE")
   emergency_reserve_refresh_pool "$occupied_tmp"
   rm -f "$occupied_tmp"
+  report_status=already_processed
+  if [ "$source_row_count" -eq 0 ]; then
+    report_status=no_candidates
+  elif [ "$new_count" -gt 0 ]; then
+    report_status=updated
+  fi
   result_tmp="$EMERGENCY_RESERVE_REPORT_FILE.tmp.$$"
   printf 'observed_at\tsource\tsource_rows\tnew_rows\texcluded_occupied\tstale_rows\taccepted_rows\tqualified_review_count\tstatus\n' > "$result_tmp"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$EMERGENCY_RESERVE_SOURCE_FILE" "$source_row_count" "$new_count" "$excluded_count" "$stale_count" "$accepted_count" \
-    "$(awk 'NR > 1 && $6 == "awaiting_passwall_gate" {count++} END {print count + 0}' "$EMERGENCY_RESERVE_POOL_FILE")" "$( [ "$new_count" -gt 0 ] && echo updated || echo already_processed )" >> "$result_tmp"
+    "$(awk 'NR > 1 && $6 == "awaiting_passwall_gate" {count++} END {print count + 0}' "$EMERGENCY_RESERVE_POOL_FILE")" "$report_status" >> "$result_tmp"
   chmod 600 "$result_tmp"; mv -f "$result_tmp" "$EMERGENCY_RESERVE_REPORT_FILE"
   cat "$EMERGENCY_RESERVE_REPORT_FILE"
 }

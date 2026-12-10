@@ -134,6 +134,15 @@ awk -F '\t' '$1 == "104.17.1.30" && $2 == 3 && $6 == "awaiting_passwall_gate" {f
 
 # Malformed rows must fail closed before mutating the persisted history.
 history_before="$(sha256sum "$EMERGENCY_RESERVE_HISTORY_FILE")"
+printf '%s\n' "$HEADER" > "$EMERGENCY_RESERVE_SOURCE_FILE"
+emergency_reserve_command >/dev/null
+awk -F '\t' 'NR==2 && $3==0 && $4==0 && $7==0 && $9=="no_candidates"{ok=1} END{exit !ok}' "$EMERGENCY_RESERVE_REPORT_FILE"
+[ "$history_before" = "$(sha256sum "$EMERGENCY_RESERVE_HISTORY_FILE")" ]
+printf '%s\n' 'invalid_header' > "$EMERGENCY_RESERVE_SOURCE_FILE"
+if ( emergency_reserve_command ) >/dev/null 2>&1; then
+  echo "invalid header-only export was accepted" >&2
+  exit 1
+fi
 write_source 2026-12-04 "$((EPOCH_NOW - 30))" observation 104.17.1.31
 awk 'NR == 2 {print} END {$0 = $0 "\textra-field"; print}' "$EMERGENCY_RESERVE_SOURCE_FILE" > "$TMP_DIR/malformed.tsv"
 mv "$TMP_DIR/malformed.tsv" "$EMERGENCY_RESERVE_SOURCE_FILE"
