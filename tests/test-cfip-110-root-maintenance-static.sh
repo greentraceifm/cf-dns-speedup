@@ -10,7 +10,7 @@ if [[ ${1:-} == --reader-only ]]; then
     '684eda232072d3679dc88f43d23bae775289142bb7b9172e42d8ddfffd8b2a59  read-cfip-reserve-export.sh' \
     previous_sha256=373ccbca200c675f03ab10f29331f4bd05587bd9a25a08dba5853c8185a130e8 | sha256sum | cut -d' ' -f1)
   grep -Fxq "READER_MANIFEST_SHA256=$manifest_sha" "$bootstrap"
-  grep -Fq '[[ $current == 650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8 ]]' "$bootstrap"
+  grep -Fq '[[ $current == "$LEGACY_WRAPPER_SHA256" || $current == "$DEPLOYED_WRAPPER_SHA256" ]]' "$bootstrap"
   bash -n "$bootstrap"
   bash "$bootstrap" --self-test
   wrapper=$(sed -n '/^  cat <<.WRAPPER_BODY.$/,/^WRAPPER_BODY$/{ /^  cat <<.WRAPPER_BODY.$/d; /^WRAPPER_BODY$/d; p; }' "$bootstrap")
@@ -53,7 +53,71 @@ touch "$tmp/sidecar.env"
 cat >"$tmp/bin/curl" <<'MOCK'
 #!/bin/bash
 set -eu
-[[ ${@: -3:1} == --output ]] && cp -- "${@: -1}" "${@: -2:1}"
+if [[ ${@: -3:1} == --output ]]; then
+  url=${@: -1}
+  destination=${@: -2:1}
+  prefix="$CFIP_TEST_FIXTURE/remote/"
+  [[ $url == "$prefix"* ]] || exit 22
+  source="$CFIP_TEST_FIXTURE/remote/${url#"$prefix"}"
+  [[ -f $source ]] || exit 22
+  cp -- "$source" "$destination"
+fi
+MOCK
+cat >"$tmp/bin/cp" <<'MOCK'
+#!/bin/bash
+set -eu
+source=''
+destination=''
+previous=''
+for argument in "$@"; do source=$previous; destination=$argument; previous=$argument; done
+if [[ ${MOCK_FAIL_DEPLOY_BACKUP_CP:-0} == 1 &&
+  $destination == "$CFIP_TEST_FIXTURE"/backups/deploy-*/* ]]; then
+  printf 'mock sidecar backup copy failed\n' >&2
+  exit 1
+fi
+if [[ ${MOCK_CORRUPT_DEPLOY_BACKUP_CP:-0} == 1 &&
+  $destination == "$CFIP_TEST_FIXTURE"/backups/deploy-*/* ]]; then
+  /bin/cp "$@"
+  printf 'corrupt backup bytes\n' >"$destination"
+  exit 0
+fi
+if [[ ${MOCK_FAIL_ROLLBACK_SIDECAR_CP:-0} == 1 &&
+  $source == "$CFIP_TEST_FIXTURE"/backups/deploy-*/cfip-sidecar.sh &&
+  $destination == "$CFIP_TEST_FIXTURE"/app/.maintenance-*/restore ]]; then
+  printf 'mock sidecar rollback copy failed\n' >&2
+  exit 1
+fi
+exec /bin/cp "$@"
+MOCK
+cat >"$tmp/bin/mv" <<'MOCK'
+#!/bin/bash
+set -eu
+source=''
+destination=''
+previous=''
+for argument in "$@"; do source=$previous; destination=$argument; previous=$argument; done
+if [[ ${MOCK_FAIL_SECOND_DEPLOY_MOVE:-0} == 1 &&
+  $source == "$CFIP_TEST_FIXTURE"/app/.maintenance-*/* &&
+  $destination == "$CFIP_TEST_FIXTURE"/app/export-reserve-candidates.py &&
+  ! -e $CFIP_TEST_FIXTURE/second-move-failed ]]; then
+  /bin/mv "$@"
+  : >"$CFIP_TEST_FIXTURE/second-move-failed"
+  printf 'mock second deployment move failed after replacement\n' >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+MOCK
+cat >"$tmp/bin/rm" <<'MOCK'
+#!/bin/bash
+set -eu
+for argument in "$@"; do
+  if [[ ${MOCK_FAIL_DEPLOY_STAGE_CLEANUP:-0} == 1 &&
+    $argument == "$CFIP_TEST_FIXTURE"/app/.maintenance-* ]]; then
+    printf 'mock sidecar stage cleanup failed\n' >&2
+    exit 1
+  fi
+done
+exec /bin/rm "$@"
 MOCK
 cat >"$tmp/bin/systemctl" <<'MOCK'
 #!/bin/bash
@@ -64,6 +128,10 @@ case "$1 $2 $3" in
   'show -p ActiveState') echo inactive ;;
   *) exit 1 ;;
 esac
+MOCK
+cat >"$tmp/bin/python3" <<'MOCK'
+#!/bin/bash
+exit 0
 MOCK
 chmod +x "$tmp/bin/"*; bash -n "$tmp/wrapper"
 if ! command -v flock >/dev/null; then
@@ -83,8 +151,48 @@ if deploy >"$tmp/error" 2>&1; then exit 1; fi
 grep -Fx 'CFIP_ROOT_CHANNEL_ERROR=release_digest_mismatch' "$tmp/error"
 mv "$tmp/original" "$tmp/remote/$release/sidecar/cfip-sidecar.sh"
 test -z "$(ls -A "$tmp/backups")"; grep -Fqx 'exit 0' "$tmp/app/cfip-sidecar.sh"
+old_sidecar_sha=$(sha256sum "$tmp/app/cfip-sidecar.sh")
+old_exporter_sha=$(sha256sum "$tmp/app/export-reserve-candidates.py")
+if MOCK_FAIL_DEPLOY_BACKUP_CP=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fx 'mock sidecar backup copy failed' "$tmp/error"
+test "$(sha256sum "$tmp/app/cfip-sidecar.sh")" = "$old_sidecar_sha"
+test "$(sha256sum "$tmp/app/export-reserve-candidates.py")" = "$old_exporter_sha"
+test -z "$(find "$tmp/backups" -mindepth 1 -maxdepth 1 -type d -name 'deploy-*')"
+test -z "$(find "$tmp/app" -name '.maintenance-*')"
+if MOCK_CORRUPT_DEPLOY_BACKUP_CP=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fx 'CFIP_ROOT_CHANNEL_ERROR=backup_verification_failed' "$tmp/error"
+test "$(sha256sum "$tmp/app/cfip-sidecar.sh")" = "$old_sidecar_sha"
+test "$(sha256sum "$tmp/app/export-reserve-candidates.py")" = "$old_exporter_sha"
+test -z "$(find "$tmp/backups" -mindepth 1 -maxdepth 1 -type d -name 'deploy-*')"
+test -z "$(find "$tmp/app" -name '.maintenance-*')"
+rm -f "$tmp/second-move-failed"
+if MOCK_FAIL_SECOND_DEPLOY_MOVE=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fx 'mock second deployment move failed after replacement' "$tmp/error"
+grep -F 'CFIP_ROOT_CHANNEL_ROLLBACK=' "$tmp/error"
+test "$(sha256sum "$tmp/app/cfip-sidecar.sh")" = "$old_sidecar_sha"
+test "$(sha256sum "$tmp/app/export-reserve-candidates.py")" = "$old_exporter_sha"
+test -z "$(find "$tmp/app" -name '.maintenance-*')"
+rm -f "$tmp/second-move-failed"
+if MOCK_FAIL_SECOND_DEPLOY_MOVE=1 MOCK_FAIL_ROLLBACK_SIDECAR_CP=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fx 'mock sidecar rollback copy failed' "$tmp/error"
+grep -Fx 'CFIP_ROOT_CHANNEL_ROLLBACK_FILE_FAILED=cfip-sidecar.sh' "$tmp/error"
+grep -F 'CFIP_ROOT_CHANNEL_ROLLBACK_FAILED=' "$tmp/error"
+unset MOCK_FAIL_SECOND_DEPLOY_MOVE MOCK_FAIL_ROLLBACK_SIDECAR_CP
+test "$(sha256sum "$tmp/app/cfip-sidecar.sh" | cut -d' ' -f1)" = \
+  "$(sha256sum "$tmp/remote/$release/sidecar/cfip-sidecar.sh" | cut -d' ' -f1)"
+test "$(sha256sum "$tmp/app/export-reserve-candidates.py")" = "$old_exporter_sha"
+test -z "$(find "$tmp/app" -name '.maintenance-*')"
+backup_count=$(find "$tmp/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)
 deploy | grep -F 'CFIP_ROOT_CHANNEL_DEPLOY=PASS'
 deploy | grep -F 'CFIP_ROOT_CHANNEL_DEPLOY=already_current'
-test "$(find "$tmp/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1
+test "$(find "$tmp/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq "$((backup_count + 1))"
 test -z "$(find "$tmp/app" -name '.maintenance-*')"
+if MOCK_FAIL_DEPLOY_STAGE_CLEANUP=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fx 'mock sidecar stage cleanup failed' "$tmp/error"
+if grep -Eq '^CFIP_ROOT_CHANNEL_DEPLOY=(PASS|already_current)$' "$tmp/error"; then
+  printf 'deployment reported success despite stage cleanup failure\n' >&2
+  exit 1
+fi
+test "$(find "$tmp/app" -name '.maintenance-*' | wc -l)" -eq 1
+/bin/rm -rf -- "$tmp"/app/.maintenance-*
 echo 'cfip-110-root-maintenance: PASS'

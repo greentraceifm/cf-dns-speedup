@@ -5,6 +5,7 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OLD_RELEASE=21864781e990ab2c40d56afcc4e48fd4a08e6a21
 OLD_READER_SHA256=373ccbca200c675f03ab10f29331f4bd05587bd9a25a08dba5853c8185a130e8
 OLD_WRAPPER_SHA256=650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8
+DEPLOYED_WRAPPER_SHA256=4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293
 CANDIDATE_READER_SHA256=684eda232072d3679dc88f43d23bae775289142bb7b9172e42d8ddfffd8b2a59
 CURRENT_WRAPPER=/usr/local/sbin/cfip-root-maintenance-v1
 CURRENT_READER=/usr/local/libexec/cfip-sidecar/read-cfip-reserve-export
@@ -31,6 +32,18 @@ expect_failure() {
 
 reader_backup_count() {
   find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name 'reader-*' | wc -l
+}
+
+wrapper_backup_count() {
+  find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name 'upgrade-*' | wc -l
+}
+
+wrapper_stage_count() {
+  find /usr/local/sbin -mindepth 1 -maxdepth 1 -type d -name '.cfip-wrapper-*' | wc -l
+}
+
+reader_stage_count() {
+  find /usr/local/libexec/cfip-sidecar -mindepth 1 -maxdepth 1 -type d -name '.reader-*' | wc -l
 }
 
 assert_reader_rollback() {
@@ -64,6 +77,81 @@ check_no_service_mutations() {
   fi
 }
 
+assert_reader_download_failure() {
+  local failed_url=$1 backup_count_before=$2 output rc=0
+  output=$(MOCK_CURL_FAIL_URL="$failed_url" run_reader 2>&1) || rc=$?
+  (( rc == 28 )) || fail "reader download timeout returned $rc instead of 28"
+  [[ $output == *'curl: (28)'* ]] || fail "download timeout was not preserved: $output"
+  [[ $output != *'unbound variable'* ]] ||
+    fail "cleanup trap masked the download error: $output"
+  [[ $output != *'CFIP_READER_ROLLBACK='* && $output != *'CFIP_READER_ROLLBACK_FAILED='* ]] ||
+    fail "pre-replacement download timeout entered the reader rollback path: $output"
+  [[ $(sha256sum "$CURRENT_READER" | cut -d' ' -f1) == "$OLD_READER_SHA256" ]] ||
+    fail 'download timeout changed the installed reader'
+  [[ $(reader_backup_count) == "$backup_count_before" ]] ||
+    fail 'download timeout created a rollback backup'
+  [[ -z $(find /usr/local/libexec/cfip-sidecar \
+    -mindepth 1 -maxdepth 1 -type d -name '.reader-*' -print -quit) ]] ||
+    fail 'download timeout leaked a reader staging directory'
+  grep -Fxq "$failed_url" /tmp/cfip-curl.log ||
+    fail 'mock curl did not attempt the expected download URL'
+  check_no_service_mutations
+}
+
+assert_reader_backup_copy_failure() {
+  local backup_count_before=$1 output rc=0
+  output=$(MOCK_FAIL_BACKUP_CP=1 run_reader 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'reader deployment unexpectedly succeeded after a backup-copy failure'
+  [[ $output == *'mock backup copy failed'* ]] ||
+    fail "backup-copy failure was not preserved: $output"
+  [[ $output != *'unbound variable'* ]] ||
+    fail "cleanup trap masked the backup-copy failure: $output"
+  [[ $(sha256sum "$CURRENT_READER" | cut -d' ' -f1) == "$OLD_READER_SHA256" ]] ||
+    fail 'backup-copy failure changed the installed reader'
+  [[ $(reader_backup_count) == "$backup_count_before" ]] ||
+    fail 'backup-copy failure left a partial backup directory'
+  [[ -z $(find /usr/local/libexec/cfip-sidecar \
+    -mindepth 1 -maxdepth 1 -type d -name '.reader-*' -print -quit) ]] ||
+    fail 'backup-copy failure leaked a reader staging directory'
+  check_no_service_mutations
+}
+
+assert_reader_backup_corruption() {
+  local backup_count_before=$1 output rc=0
+  output=$(MOCK_CORRUPT_READER_BACKUP_CP=1 run_reader 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'reader deployment unexpectedly succeeded after backup corruption'
+  [[ $output == *'CFIP_ROOT_CHANNEL_ERROR=reader_backup_verification_failed'* ]] ||
+    fail "reader backup corruption was not detected: $output"
+  [[ $output != *'unbound variable'* ]] ||
+    fail "cleanup trap masked the reader backup corruption: $output"
+  [[ $(sha256sum "$CURRENT_READER" | cut -d' ' -f1) == "$OLD_READER_SHA256" ]] ||
+    fail 'reader backup corruption changed the installed reader'
+  [[ $(reader_backup_count) == "$backup_count_before" ]] ||
+    fail 'reader backup corruption left a partial backup directory'
+  [[ -z $(find /usr/local/libexec/cfip-sidecar \
+    -mindepth 1 -maxdepth 1 -type d -name '.reader-*' -print -quit) ]] ||
+    fail 'reader backup corruption leaked a staging directory'
+  check_no_service_mutations
+}
+
+assert_wrapper_backup_corruption() {
+  local backup_count_before=$1 output rc=0
+  output=$(MOCK_CORRUPT_WRAPPER_BACKUP_CP=1 bash "$BOOTSTRAP" upgrade-channel 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'dispatcher upgrade unexpectedly succeeded after backup corruption'
+  [[ $output == *'CFIP_READER_CHANNEL_BLOCKED=wrapper_backup_verification_failed'* ]] ||
+    fail "dispatcher backup corruption was not detected: $output"
+  [[ $output != *'unbound variable'* ]] ||
+    fail "cleanup trap masked dispatcher backup corruption: $output"
+  cmp -s "$CURRENT_WRAPPER" /fixture/old-wrapper ||
+    fail 'dispatcher backup corruption changed the installed wrapper'
+  [[ $(wrapper_backup_count) == "$backup_count_before" ]] ||
+    fail 'dispatcher backup corruption left a partial backup directory'
+  [[ $(wrapper_stage_count) == 0 ]] ||
+    fail 'dispatcher backup corruption leaked a staging directory'
+  check_no_service_mutations
+  [[ ! -s /tmp/cfip-curl.log ]] || fail 'dispatcher backup corruption fetched a release'
+}
+
 prepare_scoped_fixture() {
   # Only for a fresh, network-disabled container. Keep the production pins in the source intact.
   [[ -f /.dockerenv && $(hostname -s) == ollama-server && $(stat -f -c %T /fixture) == tmpfs && ! -e $CURRENT_WRAPPER ]] || fail 'scoped fixture requires a fresh container with /fixture on tmpfs'
@@ -71,7 +159,9 @@ prepare_scoped_fixture() {
   BOOTSTRAP=/fixture/bootstrap.sh
   printf '#!/bin/sh\nexit 1\n' >/fixture/old-reader
   printf '#!/bin/bash\nexit 64\n' >/fixture/old-wrapper
+  printf '#!/bin/bash\nexit 65\n' >/fixture/deployed-wrapper
   OLD_WRAPPER_SHA256=$(sha256sum /fixture/old-wrapper | cut -d' ' -f1)
+  DEPLOYED_WRAPPER_SHA256=$(sha256sum /fixture/deployed-wrapper | cut -d' ' -f1)
   OLD_READER_SHA256=$(sha256sum /fixture/old-reader | cut -d' ' -f1)
   local release_dir=/fixture/remote/$OLD_RELEASE/sidecar
   mkdir -p "$release_dir" /fixture/remote/main/sidecar
@@ -86,7 +176,8 @@ READER
   pin=7da66a1af8722f399e0433264ec72d4ec567e2ed61ffb01e30f710f7b153ea67
   synthetic_pin=$(sha256sum "$manifest" | cut -d' ' -f1)
   sed -e "s/^READER_MANIFEST_SHA256=$pin$/READER_MANIFEST_SHA256=$synthetic_pin/" \
-    -e "s/650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8/$OLD_WRAPPER_SHA256/" "$source" >"$BOOTSTRAP"
+    -e "s/650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8/$OLD_WRAPPER_SHA256/" \
+    -e "s/4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293/$DEPLOYED_WRAPPER_SHA256/" "$source" >"$BOOTSTRAP"
   sed -n '/^  cat <<.WRAPPER_BODY.$/,/^WRAPPER_BODY$/{ /^  cat <<.WRAPPER_BODY.$/d; /^WRAPPER_BODY$/d; p; }' "$BOOTSTRAP" >/fixture/current-wrapper
 }
 
@@ -95,6 +186,9 @@ test_first_install() {
   local rule=/etc/sudoers.d/cfip-root-maintenance-v1 auth=/home/ollama/.ssh/authorized_keys key before after output
   install -d -m 0755 /etc/sudoers.d
   install -d -o ollama -g ollama -m 0700 /home/ollama /home/ollama/.ssh
+  output=$(expect_failure 'authorized_keys' bash "$original" install)
+  [[ $output != *'unbound variable'* && ! -e $CURRENT_WRAPPER && ! -e $rule ]] || fail 'early first-install failure changed the installation or hid the error'
+  [[ -z $(find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name 'bootstrap-*' -print -quit) ]] || fail 'early first-install failure left a partial backup'
   runuser -u ollama -- sh -c 'umask 077; printf "# existing key file\n" >"$1"' sh "$auth"
   key=$(sha256sum "$auth")
   exec 7>>"$BACKUPS/upgrade.lock"; flock -n 7
@@ -148,10 +242,92 @@ done
 prefix=https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/
 [[ $url == "$prefix"* && -n $output ]] || exit 22
 printf '%s\n' "$url" >>"$MOCK_CURL_LOG"
+if [[ ${MOCK_CURL_FAIL_URL:-} == "$url" ]]; then
+  printf 'curl: (28) Operation timed out after 25000 milliseconds with 0 bytes received\n' >&2
+  exit 28
+fi
 source="/tmp/cfip-remote/${url#"$prefix"}"
 [[ -f $source ]] || exit 22
 cp -- "$source" "$output"
 MOCK
+
+  mv /usr/bin/cp /tmp/cfip-real-cp
+  cat >/usr/bin/cp <<'MOCK'
+#!/bin/bash
+set -Eeuo pipefail
+source=''
+destination=''
+previous=''
+for argument in "$@"; do source=$previous; destination=$argument; previous=$argument; done
+if [[ ${MOCK_FAIL_BACKUP_CP:-0} == 1 &&
+  $destination == /var/backups/cfip-root-maintenance/reader-*/read-cfip-reserve-export ]]; then
+  printf 'mock backup copy failed\n' >&2
+  exit 1
+fi
+if [[ ${MOCK_CORRUPT_READER_BACKUP_CP:-0} == 1 &&
+  $destination == /var/backups/cfip-root-maintenance/reader-*/read-cfip-reserve-export ]]; then
+  /tmp/cfip-real-cp "$@"
+  printf 'corrupt backup bytes\n' >"$destination"
+  exit 0
+fi
+if [[ ${MOCK_FAIL_READER_ROLLBACK_CP:-0} == 1 &&
+  $source == /var/backups/cfip-root-maintenance/reader-*/read-cfip-reserve-export &&
+  $destination == /usr/local/libexec/cfip-sidecar/.reader-*/restore ]]; then
+  printf 'mock reader rollback copy failed\n' >&2
+  exit 1
+fi
+if [[ ${MOCK_FAIL_WRAPPER_BACKUP_CP:-0} == 1 &&
+  $destination == /var/backups/cfip-root-maintenance/upgrade-*/wrapper ]]; then
+  printf 'mock wrapper backup copy failed\n' >&2
+  exit 1
+fi
+if [[ ${MOCK_CORRUPT_WRAPPER_BACKUP_CP:-0} == 1 &&
+  $destination == /var/backups/cfip-root-maintenance/upgrade-*/wrapper ]]; then
+  /tmp/cfip-real-cp "$@"
+  printf 'corrupt backup bytes\n' >"$destination"
+  exit 0
+fi
+exec /tmp/cfip-real-cp "$@"
+MOCK
+  chmod 0755 /usr/bin/cp
+
+  mv /usr/bin/mv /tmp/cfip-real-mv
+  cat >/usr/bin/mv <<'MOCK'
+#!/bin/bash
+set -Eeuo pipefail
+arguments=("$@")
+source=${arguments[${#arguments[@]}-2]}
+destination=${arguments[${#arguments[@]}-1]}
+if [[ ${MOCK_FAIL_SECOND_DEPLOY_MOVE:-0} == 1 &&
+  $source == /opt/cfip-sidecar/.maintenance-*/* &&
+  $destination == /opt/cfip-sidecar/export-reserve-candidates.py ]]; then
+  /tmp/cfip-real-mv "$@"
+  printf 'mock second deployment move failed after replacement\n' >&2
+  exit 1
+fi
+exec /tmp/cfip-real-mv "$@"
+MOCK
+  chmod 0755 /usr/bin/mv
+
+  mv /usr/bin/rm /tmp/cfip-real-rm
+  cat >/usr/bin/rm <<'MOCK'
+#!/bin/bash
+set -Eeuo pipefail
+for argument in "$@"; do
+  if [[ ${MOCK_FAIL_STAGE_CLEANUP:-} == reader &&
+    $argument == /usr/local/libexec/cfip-sidecar/.reader-* ]]; then
+    printf 'mock reader stage cleanup failed\n' >&2
+    exit 1
+  fi
+  if [[ ${MOCK_FAIL_STAGE_CLEANUP:-} == wrapper &&
+    $argument == /usr/local/sbin/.cfip-wrapper-* ]]; then
+    printf 'mock wrapper stage cleanup failed\n' >&2
+    exit 1
+  fi
+done
+exec /tmp/cfip-real-rm "$@"
+MOCK
+  chmod 0755 /usr/bin/rm
 
   cat >/usr/bin/systemctl <<'MOCK'
 #!/bin/bash
@@ -263,6 +439,28 @@ MOCK
   [[ $(sha256sum /etc/resolv.conf) == "$resolver_before" ]] ||
     fail 'busy upgrade lock changed the resolver configuration'
 
+  backup_count=$(wrapper_backup_count)
+  rc=0
+  output=$(MOCK_FAIL_WRAPPER_BACKUP_CP=1 bash "$BOOTSTRAP" upgrade-channel 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'dispatcher upgrade unexpectedly succeeded after a backup-copy failure'
+  [[ $output == *'mock wrapper backup copy failed'* ]] ||
+    fail "dispatcher backup-copy failure was not preserved: $output"
+  [[ $output != *'unbound variable'* ]] ||
+    fail "dispatcher cleanup trap masked the backup-copy failure: $output"
+  cmp -s "$CURRENT_WRAPPER" /fixture/old-wrapper ||
+    fail 'dispatcher backup-copy failure changed the installed wrapper'
+  [[ $(wrapper_backup_count) == "$backup_count" ]] ||
+    fail 'dispatcher backup-copy failure left a partial backup directory'
+  [[ $(wrapper_stage_count) == 0 ]] ||
+    fail 'dispatcher backup-copy failure leaked a staging directory'
+  check_no_service_mutations
+  [[ ! -s /tmp/cfip-curl.log ]] || fail 'dispatcher backup-copy failure fetched a release'
+  [[ $(sha256sum /etc/resolv.conf) == "$resolver_before" ]] ||
+    fail 'dispatcher backup-copy failure changed the resolver configuration'
+
+  backup_count=$(wrapper_backup_count)
+  assert_wrapper_backup_corruption "$backup_count"
+
   bash "$BOOTSTRAP" upgrade-channel |
     grep -F 'CFIP_ROOT_CHANNEL_UPGRADE=PASS'
   cmp -s "$CURRENT_WRAPPER" /fixture/current-wrapper ||
@@ -315,6 +513,48 @@ MOCK
   [[ $(sha256sum /etc/resolv.conf) == "$resolver_before" ]] ||
     fail 'post-rollback upgrade changed the resolver configuration'
 
+  backup_count=$(wrapper_backup_count)
+  install -m 0755 /fixture/deployed-wrapper "$CURRENT_WRAPPER"
+  [[ $(sha256sum "$CURRENT_WRAPPER" | cut -d' ' -f1) == "$DEPLOYED_WRAPPER_SHA256" ]] ||
+    fail 'deployed production dispatcher fixture has the wrong digest'
+  : >/tmp/cfip-systemctl.log
+  chmod 0666 /tmp/cfip-systemctl.log
+  bash "$BOOTSTRAP" upgrade-channel |
+    grep -F 'CFIP_ROOT_CHANNEL_UPGRADE=PASS'
+  cmp -s "$CURRENT_WRAPPER" /fixture/current-wrapper ||
+    fail 'upgrade did not accept the deployed production dispatcher'
+  [[ $(wrapper_backup_count) == $((backup_count + 1)) ]] ||
+    fail 'production dispatcher upgrade did not create exactly one backup'
+  deployed_backup=''
+  for backup_file in "$BACKUPS"/upgrade-*/wrapper; do
+    if cmp -s "$backup_file" /fixture/deployed-wrapper; then
+      deployed_backup=$backup_file
+      break
+    fi
+  done
+  [[ -n $deployed_backup ]] ||
+    fail 'production dispatcher upgrade backup does not contain the previous bytes'
+  check_no_service_mutations
+  [[ ! -s /tmp/cfip-curl.log ]] || fail 'production dispatcher upgrade fetched a release'
+  [[ $(sha256sum /etc/resolv.conf) == "$resolver_before" ]] ||
+    fail 'production dispatcher upgrade changed the resolver configuration'
+  bash "$BOOTSTRAP" upgrade-channel |
+    grep -F 'CFIP_ROOT_CHANNEL_UPGRADE=PASS'
+  [[ $(wrapper_backup_count) == $((backup_count + 1)) ]] ||
+    fail 'idempotent production dispatcher upgrade created an unnecessary backup'
+  output=''
+  rc=0
+  output=$(MOCK_FAIL_STAGE_CLEANUP=wrapper bash "$BOOTSTRAP" upgrade-channel 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'dispatcher upgrade succeeded after stage cleanup failed'
+  [[ $output == *'mock wrapper stage cleanup failed'* ]] ||
+    fail "dispatcher cleanup failure was not reported: $output"
+  [[ $output != *'CFIP_ROOT_CHANNEL_UPGRADE=PASS'* ]] ||
+    fail 'dispatcher upgrade reported PASS before stage cleanup completed'
+  [[ $(wrapper_stage_count) == 1 ]] || fail 'failed dispatcher cleanup did not leave exactly one staged directory'
+  /tmp/cfip-real-rm -rf -- /usr/local/sbin/.cfip-wrapper-*
+  [[ $(wrapper_stage_count) == 0 ]] || fail 'dispatcher stage fixture cleanup failed'
+  check_no_service_mutations
+
   manifest=/tmp/cfip-remote/main/sidecar/approved-reader-release.txt
   release=$(head -n 1 /fixture/reader-manifest)
   release_reader="/tmp/cfip-remote/$release/sidecar/read-cfip-reserve-export.sh"
@@ -335,6 +575,20 @@ MOCK
     fail 'missing-export preflight mutated the installation'
 
   printf '%s\n' "$header" >"$EXPORT"
+  backup_count=$(reader_backup_count)
+  : >/tmp/cfip-curl.log
+  assert_reader_download_failure \
+    https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/main/sidecar/approved-reader-release.txt \
+    "$backup_count"
+
+  : >/tmp/cfip-curl.log
+  assert_reader_download_failure \
+    "https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/$release/sidecar/read-cfip-reserve-export.sh" \
+    "$backup_count"
+
+  assert_reader_backup_copy_failure "$backup_count"
+  assert_reader_backup_corruption "$backup_count"
+
   exec 7>>"$BACKUPS/upgrade.lock"; flock -n 7
   expect_failure CFIP_ROOT_CHANNEL_ERROR=upgrade_busy run_reader
   flock -u 7; exec 7>&-
@@ -390,6 +644,18 @@ MOCK
   [[ $(stat -c %a "$CURRENT_READER") == 755 ]] || fail 'reader mode is not 0755'
   backup_count=$(reader_backup_count)
 
+  output=''
+  rc=0
+  output=$(MOCK_FAIL_STAGE_CLEANUP=reader run_reader 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'reader deployment succeeded after stage cleanup failed'
+  [[ $output == *'mock reader stage cleanup failed'* ]] ||
+    fail "reader cleanup failure was not reported: $output"
+  [[ $output != *'CFIP_READER_DEPLOY='* ]] ||
+    fail 'reader deployment reported a terminal state before stage cleanup completed'
+  [[ $(reader_stage_count) == 1 ]] || fail 'failed reader cleanup did not leave exactly one staged directory'
+  /tmp/cfip-real-rm -rf -- /usr/local/libexec/cfip-sidecar/.reader-*
+  [[ $(reader_stage_count) == 0 ]] || fail 'reader stage fixture cleanup failed'
+
   # An unchanged, independently pinned manifest remains idempotent.
   output=$(run_reader 2>&1)
   [[ $output == *'CFIP_READER_DEPLOY=already_current'* ]] ||
@@ -410,6 +676,22 @@ MOCK
   backup_count=$(reader_backup_count)
   assert_reader_rollback CFIP_ROOT_CHANNEL_ERROR=reader_postcheck_failed \
     "$backup_count" run_reader
+
+  printf '%s\n' "$header" >"$EXPORT"
+  rm -f /tmp/cfip-active-check-count
+  backup_count=$(reader_backup_count)
+  output=''
+  rc=0
+  output=$(MOCK_FAIL_POSTCHECK=1 MOCK_FAIL_READER_ROLLBACK_CP=1 run_reader 2>&1) || rc=$?
+  (( rc != 0 )) || fail 'reader deployment succeeded after rollback copy failed'
+  [[ $output == *'mock reader rollback copy failed'* &&
+    $output == *'CFIP_READER_ROLLBACK_FAILED='* ]] ||
+    fail "reader rollback failure was not reported: $output"
+  [[ $output != *'CFIP_READER_ROLLBACK='* ]] ||
+    fail 'reader rollback was also reported as successful after a restore failure'
+  [[ $(reader_backup_count) == $((backup_count + 1)) ]] ||
+    fail 'reader rollback failure did not preserve exactly one recovery backup'
+  install -m 0755 /fixture/old-reader "$CURRENT_READER"
 
   : >"$EXPORT"
   backup_count=$(reader_backup_count)
@@ -488,6 +770,10 @@ current_wrapper = extract_wrapper(
     (root / "tools/cfip-110-root-maintenance-bootstrap.sh").read_bytes(),
     "candidate",
 )
+deployed_wrapper = extract_wrapper(
+    git_show("329a1fb1fe4d0121848bc084ff2c5aee5d54c643:tools/cfip-110-root-maintenance-bootstrap.sh"),
+    "deployed production",
+)
 old_bootstrap = git_show("2186478^:tools/cfip-reserve-sidecar-bootstrap.sh")
 payloads = re.findall(
     rb"""printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d >"\$test_dir/read-cfip-reserve-export" """.rstrip(),
@@ -498,6 +784,8 @@ if len(payloads) != 1:
 old_reader = base64.b64decode(payloads[0], validate=True)
 if hashlib.sha256(old_wrapper).hexdigest() != "650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8":
     raise SystemExit("historical wrapper bytes do not match the recognized upgrade digest")
+if hashlib.sha256(deployed_wrapper).hexdigest() != "4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293":
+    raise SystemExit("deployed production wrapper bytes do not match the recognized upgrade digest")
 if hashlib.sha256(old_reader).hexdigest() != "373ccbca200c675f03ab10f29331f4bd05587bd9a25a08dba5853c8185a130e8":
     raise SystemExit("historical reader bytes do not match the previous digest")
 
@@ -515,6 +803,7 @@ if manifest[2] != f"previous_sha256={hashlib.sha256(old_reader).hexdigest()}":
     raise SystemExit("manifest previous digest does not match the historical reader")
 
 (fixture / "old-wrapper").write_bytes(old_wrapper)
+(fixture / "deployed-wrapper").write_bytes(deployed_wrapper)
 (fixture / "current-wrapper").write_bytes(current_wrapper)
 (fixture / "old-reader").write_bytes(old_reader)
 (fixture / "reader-manifest").write_bytes(("\n".join(manifest) + "\n").encode("utf-8"))

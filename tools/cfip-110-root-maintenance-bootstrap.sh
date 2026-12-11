@@ -10,6 +10,8 @@ AUTH=/home/ollama/.ssh/authorized_keys
 WRAPPER=/usr/local/sbin/cfip-root-maintenance-v1
 SUDOERS=/etc/sudoers.d/cfip-root-maintenance-v1
 BACKUPS=/var/backups/cfip-root-maintenance
+LEGACY_WRAPPER_SHA256=650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8
+DEPLOYED_WRAPPER_SHA256=4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293
 
 wrapper_body() {
   cat <<'WRAPPER_BODY'
@@ -59,8 +61,16 @@ deploy_reader() (
   local dir=/usr/local/libexec/cfip-sidecar name=read-cfip-reserve-export
   local export_dir=/var/lib/cfip-sidecar-export
   local export_file=$export_dir/reserve-candidates.latest.tsv
-  local dest=$dir/$name stage backup='' replacing=0 rc hash release path current previous cmd
+  local dest=$dir/$name stage backup='' replacing=0 rc hash release path current current_meta previous cmd
   local -a manifest
+  reader_cleanup_name=$name
+  reader_cleanup_dest=$dest
+  reader_cleanup_stage=''
+  reader_cleanup_backup=''
+  reader_cleanup_replacing=0
+  reader_cleanup_result=''
+  reader_cleanup_release=''
+  reader_cleanup_hash=''
   for cmd in curl flock runuser systemctl sha256sum stat cmp mv cp chmod rm grep cut mktemp sh awk cat head tr wc; do
     command -v "$cmd" >/dev/null || die "missing_dependency_$cmd"
   done
@@ -75,16 +85,35 @@ deploy_reader() (
   [[ -f $dest && -x $dest ]] || die missing_reader; protected "$dest"
   check_systemd
   stage=$(mktemp -d "$dir/.reader-XXXXXXXX")
+  reader_cleanup_stage=$stage
   cleanup_reader() {
-    rc=$?; trap - EXIT HUP INT TERM
-    if (( replacing )); then
-      if ! cp -p -- "$backup/$name" "$stage/restore" || ! mv -T -- "$stage/restore" "$dest" || ! cmp -s "$dest" "$backup/$name" \
-        || [[ $(stat -c %u:%g:%a -- "$dest") != "$(stat -c %u:%g:%a -- "$backup/$name")" ]]; then
-        printf 'CFIP_READER_ROLLBACK_FAILED=%s\n' "$backup" >&2; exit 1
+    rc=$?; cleanup_failed=0; trap - EXIT HUP INT TERM
+    if (( reader_cleanup_replacing )); then
+      if ! cp -p -- "$reader_cleanup_backup/$reader_cleanup_name" "$reader_cleanup_stage/restore" || ! mv -T -- "$reader_cleanup_stage/restore" "$reader_cleanup_dest" || ! cmp -s "$reader_cleanup_dest" "$reader_cleanup_backup/$reader_cleanup_name" \
+        || [[ $(stat -c %u:%g:%a -- "$reader_cleanup_dest") != "$(stat -c %u:%g:%a -- "$reader_cleanup_backup/$reader_cleanup_name")" ]]; then
+        printf 'CFIP_READER_ROLLBACK_FAILED=%s\n' "$reader_cleanup_backup" >&2
+        cleanup_failed=1
       fi
-      printf 'CFIP_READER_ROLLBACK=%s\n' "$backup" >&2
+      if (( ! cleanup_failed )); then
+        printf 'CFIP_READER_ROLLBACK=%s\n' "$reader_cleanup_backup" >&2
+      fi
+    elif (( rc != 0 )) && [[ -n $reader_cleanup_backup ]]; then
+      if ! rm -rf -- "$reader_cleanup_backup"; then
+        printf 'CFIP_READER_BACKUP_CLEANUP_FAILED=%s\n' "$reader_cleanup_backup" >&2
+        cleanup_failed=1
+      fi
     fi
-    rm -rf -- "$stage"; exit "$rc"
+    if [[ -n $reader_cleanup_stage ]] && ! rm -rf -- "$reader_cleanup_stage"; then
+      printf 'CFIP_READER_STAGE_CLEANUP_FAILED=%s\n' "$reader_cleanup_stage" >&2
+      cleanup_failed=1
+    fi
+    (( cleanup_failed )) && rc=1
+    if (( rc == 0 )) && [[ -n $reader_cleanup_result ]]; then
+      printf 'CFIP_READER_DEPLOY=%s\n' "$reader_cleanup_result"
+      [[ -z $reader_cleanup_backup ]] || printf 'CFIP_READER_BACKUP=%s\n' "$reader_cleanup_backup"
+      printf 'CFIP_READER_RELEASE=%s\nCFIP_READER_SHA256=%s\n' "$reader_cleanup_release" "$reader_cleanup_hash"
+    fi
+    exit "$rc"
   }
   trap cleanup_reader EXIT; trap 'exit 1' HUP INT TERM
   fetch main/sidecar/approved-reader-release.txt "$stage/manifest" 256
@@ -102,17 +131,23 @@ deploy_reader() (
   current=$(sha256sum "$dest" | cut -d' ' -f1)
   if [[ $current != "$hash" ]]; then
     [[ $current == "$previous" ]] || die unrecognized_reader
-    backup=$(mktemp -d "$BACKUPS/reader-XXXXXXXX"); cp -p -- "$dest" "$backup/$name"
-    replacing=1; mv -T -- "$stage/new" "$dest"
+    current_meta=$(stat -c '%u:%g:%a' -- "$dest")
+    backup=$(mktemp -d "$BACKUPS/reader-XXXXXXXX"); reader_cleanup_backup=$backup
+    cp -p -- "$dest" "$backup/$name"
+    [[ $(sha256sum "$backup/$name" | cut -d' ' -f1) == "$current" &&
+      $(stat -c '%u:%g:%a' -- "$backup/$name") == "$current_meta" ]] || die reader_backup_verification_failed
+    replacing=1; reader_cleanup_replacing=1; mv -T -- "$stage/new" "$dest"
   fi
   protected "$dest"
   [[ $(stat -c %a -- "$dest") == 755 && $(sha256sum "$dest" | cut -d' ' -f1) == "$hash" ]] || die reader_metadata_or_digest_mismatch
   runuser -u ollama -- "$dest" | cmp -s - "$export_file" || die reader_postcheck_failed
   check_systemd
   [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
-  replacing=0
-  if [[ -n $backup ]]; then printf 'CFIP_READER_DEPLOY=PASS\nCFIP_READER_BACKUP=%s\n' "$backup"; else echo CFIP_READER_DEPLOY=already_current; fi
-  printf 'CFIP_READER_RELEASE=%s\nCFIP_READER_SHA256=%s\n' "$release" "$hash"
+  replacing=0; reader_cleanup_replacing=0
+  reader_cleanup_result=already_current
+  [[ -z $backup ]] || reader_cleanup_result=PASS
+  reader_cleanup_release=$release
+  reader_cleanup_hash=$hash
 )
 lock_sidecar() {
   [[ -r /etc/cfip-sidecar/sidecar.env ]] || die missing_sidecar_config
@@ -125,23 +160,64 @@ lock_sidecar() {
   [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
 }
 deploy() (
+  local index
+  local -a original_hashes
+  deploy_cleanup_stage=''
+  deploy_cleanup_backup=''
+  deploy_cleanup_replacing=0
+  deploy_cleanup_original_metadata=()
+  deploy_cleanup_result=''
   check_files
   check_systemd
   protected "$BACKUPS"
   stage=$(mktemp -d "$APP/.maintenance-XXXXXXXX")
+  deploy_cleanup_stage=$stage
   backup=''
   replacing=0
   cleanup() {
-    rc=$?; trap - EXIT HUP INT TERM
-    if (( replacing )); then
-      for file in "${files[@]}"; do
-        if ! cp -p -- "$backup/$file" "$stage/restore" || ! mv -T -- "$stage/restore" "$APP/$file"; then
-          printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FAILED=%s\n' "$backup" >&2; exit 1
+    rc=$?; cleanup_failed=0; trap - EXIT HUP INT TERM
+    if (( deploy_cleanup_replacing )); then
+      for index in "${!files[@]}"; do
+        file=${files[index]}
+        if ! cp -p -- "$deploy_cleanup_backup/$file" "$deploy_cleanup_stage/restore"; then
+          printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FILE_FAILED=%s\n' "$file" >&2
+          cleanup_failed=1
+          continue
+        fi
+        if ! mv -T -- "$deploy_cleanup_stage/restore" "$APP/$file"; then
+          printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FILE_FAILED=%s\n' "$file" >&2
+          cleanup_failed=1
+          continue
+        fi
+        if ! cmp -s "$APP/$file" "$deploy_cleanup_backup/$file" ||
+          [[ $(stat -c '%u:%g:%a' -- "$APP/$file") != "${deploy_cleanup_original_metadata[index]}" ]]; then
+          printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FILE_FAILED=%s\n' "$file" >&2
+          cleanup_failed=1
         fi
       done
-      printf 'CFIP_ROOT_CHANNEL_ROLLBACK=%s\n' "$backup" >&2
+      if (( cleanup_failed )); then
+        printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FAILED=%s\n' "$deploy_cleanup_backup" >&2
+      else
+        printf 'CFIP_ROOT_CHANNEL_ROLLBACK=%s\n' "$deploy_cleanup_backup" >&2
+      fi
+    elif (( rc != 0 )) && [[ -n $deploy_cleanup_backup ]]; then
+      if ! rm -rf -- "$deploy_cleanup_backup"; then
+        printf 'CFIP_ROOT_CHANNEL_BACKUP_CLEANUP_FAILED=%s\n' "$deploy_cleanup_backup" >&2
+        cleanup_failed=1
+      fi
     fi
-    rm -rf -- "$stage"; exit "$rc"
+    if [[ -n $deploy_cleanup_stage ]] && ! rm -rf -- "$deploy_cleanup_stage"; then
+      printf 'CFIP_ROOT_CHANNEL_STAGE_CLEANUP_FAILED=%s\n' "$deploy_cleanup_stage" >&2
+      cleanup_failed=1
+    fi
+    (( cleanup_failed )) && rc=1
+    if (( rc == 0 )) && [[ -n $deploy_cleanup_result ]]; then
+      printf 'CFIP_ROOT_CHANNEL_DEPLOY=%s\n' "$deploy_cleanup_result"
+      if [[ -n $deploy_cleanup_backup ]]; then
+        printf 'CFIP_ROOT_CHANNEL_BACKUP=%s\nCFIP_ROOT_CHANNEL_RESTARTED=0\n' "$deploy_cleanup_backup"
+      fi
+    fi
+    exit "$rc"
   }
   trap cleanup EXIT
   trap 'exit 1' HUP INT TERM
@@ -161,15 +237,25 @@ deploy() (
   lock_sidecar
   printf 'CFIP_ROOT_CHANNEL_RELEASE=%s\n' "$release"
   if cmp -s "$stage/${files[0]}" "$APP/${files[0]}" && cmp -s "$stage/${files[1]}" "$APP/${files[1]}"; then
-    printf 'CFIP_ROOT_CHANNEL_DEPLOY=already_current\n'; exit 0
+    deploy_cleanup_result=already_current; exit 0
   fi
-  backup=$(mktemp -d "$BACKUPS/deploy-XXXXXXXX")
-  for file in "${files[@]}"; do cp -p -- "$APP/$file" "$backup/$file"; done
-  replacing=1
+  for index in "${!files[@]}"; do
+    file=${files[index]}
+    original_hashes[index]=$(sha256sum "$APP/$file" | cut -d' ' -f1)
+    deploy_cleanup_original_metadata[index]=$(stat -c '%u:%g:%a' -- "$APP/$file")
+  done
+  backup=$(mktemp -d "$BACKUPS/deploy-XXXXXXXX"); deploy_cleanup_backup=$backup
+  for index in "${!files[@]}"; do
+    file=${files[index]}
+    cp -p -- "$APP/$file" "$backup/$file"
+    [[ $(sha256sum "$backup/$file" | cut -d' ' -f1) == "${original_hashes[index]}" &&
+      $(stat -c '%u:%g:%a' -- "$backup/$file") == "${deploy_cleanup_original_metadata[index]}" ]] || die backup_verification_failed
+  done
+  replacing=1; deploy_cleanup_replacing=1
   for file in "${files[@]}"; do mv -T -- "$stage/$file" "$APP/$file"; done
   check_files; syntax "$APP"; check_systemd
-  replacing=0
-  printf 'CFIP_ROOT_CHANNEL_DEPLOY=PASS\nCFIP_ROOT_CHANNEL_BACKUP=%s\nCFIP_ROOT_CHANNEL_RESTARTED=0\n' "$backup"
+  replacing=0; deploy_cleanup_replacing=0
+  deploy_cleanup_result=PASS
 )
 case ${SSH_ORIGINAL_COMMAND:-} in
   'cfip-root-maintenance-v1 status')
@@ -213,7 +299,11 @@ lock_channel() {
 
 # Upgrade only the already registered dispatcher. Keep its SSH key and sudo rule intact.
 upgrade_channel() (
-  local mode current backup='' replacing=0 stage cmd
+  local mode current current_meta backup='' replacing=0 stage cmd
+  upgrade_cleanup_stage=''
+  upgrade_cleanup_backup=''
+  upgrade_cleanup_replacing=0
+  upgrade_cleanup_success=0
   for cmd in runuser sudo flock sha256sum stat cmp mv cp chmod rm cut mktemp cat bash env python3 systemctl; do
     command -v "$cmd" >/dev/null || { printf 'CFIP_READER_CHANNEL_BLOCKED=missing_dependency_%s\n' "$cmd" >&2; exit 1; }
   done
@@ -221,33 +311,54 @@ upgrade_channel() (
   [[ -f $WRAPPER && ! -L $WRAPPER && -x $WRAPPER && $(stat -c %u:%g -- "$WRAPPER") == 0:0 ]] || exit 1
   mode=$(stat -c %a -- "$WRAPPER"); (( (8#$mode & 022) == 0 )) || exit 1
   stage=$(mktemp -d /usr/local/sbin/.cfip-wrapper-XXXXXXXX)
+  upgrade_cleanup_stage=$stage
   cleanup_upgrade() {
-    local rc=$?; trap - EXIT HUP INT TERM
-    if (( replacing )); then
-      if ! cp -p -- "$backup/wrapper" "$stage/restore" || ! mv -T -- "$stage/restore" "$WRAPPER" \
-        || ! cmp -s "$WRAPPER" "$backup/wrapper" \
-        || [[ $(stat -c %u:%g:%a -- "$WRAPPER") != "$(stat -c %u:%g:%a -- "$backup/wrapper")" ]]; then
-        printf 'CFIP_CHANNEL_ROLLBACK_FAILED=%s\n' "$backup" >&2; exit 1
+    local rc=$? cleanup_failed=0; trap - EXIT HUP INT TERM
+    if (( upgrade_cleanup_replacing )); then
+      if ! cp -p -- "$upgrade_cleanup_backup/wrapper" "$upgrade_cleanup_stage/restore" || ! mv -T -- "$upgrade_cleanup_stage/restore" "$WRAPPER" \
+        || ! cmp -s "$WRAPPER" "$upgrade_cleanup_backup/wrapper" \
+        || [[ $(stat -c %u:%g:%a -- "$WRAPPER") != "$(stat -c %u:%g:%a -- "$upgrade_cleanup_backup/wrapper")" ]]; then
+        printf 'CFIP_CHANNEL_ROLLBACK_FAILED=%s\n' "$upgrade_cleanup_backup" >&2
+        cleanup_failed=1
       fi
-      printf 'CFIP_CHANNEL_ROLLBACK=%s\n' "$backup" >&2
+      if (( ! cleanup_failed )); then
+        printf 'CFIP_CHANNEL_ROLLBACK=%s\n' "$upgrade_cleanup_backup" >&2
+      fi
+    elif (( rc != 0 )) && [[ -n $upgrade_cleanup_backup ]]; then
+      if ! rm -rf -- "$upgrade_cleanup_backup"; then
+        printf 'CFIP_CHANNEL_BACKUP_CLEANUP_FAILED=%s\n' "$upgrade_cleanup_backup" >&2
+        cleanup_failed=1
+      fi
     fi
-    rm -rf -- "$stage"; exit "$rc"
+    if [[ -n $upgrade_cleanup_stage ]] && ! rm -rf -- "$upgrade_cleanup_stage"; then
+      printf 'CFIP_CHANNEL_STAGE_CLEANUP_FAILED=%s\n' "$upgrade_cleanup_stage" >&2
+      cleanup_failed=1
+    fi
+    (( cleanup_failed )) && rc=1
+    if (( rc == 0 && upgrade_cleanup_success )); then
+      [[ -z $upgrade_cleanup_backup ]] || printf 'CFIP_CHANNEL_BACKUP=%s\n' "$upgrade_cleanup_backup"
+      echo CFIP_ROOT_CHANNEL_UPGRADE=PASS
+    fi
+    exit "$rc"
   }
   trap cleanup_upgrade EXIT; trap 'exit 1' HUP INT TERM
   wrapper_body >"$stage/new"; bash -n "$stage/new"; chmod 0755 "$stage/new"
   if ! cmp -s "$stage/new" "$WRAPPER"; then
     current=$(sha256sum "$WRAPPER" | cut -d' ' -f1)
-    [[ $current == 650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8 ]] || { echo CFIP_READER_CHANNEL_BLOCKED=unrecognized_wrapper >&2; exit 1; }
-    backup=$(mktemp -d "$BACKUPS/upgrade-XXXXXXXX"); cp -p -- "$WRAPPER" "$backup/wrapper"
-    replacing=1; mv -T -- "$stage/new" "$WRAPPER"
+    [[ $current == "$LEGACY_WRAPPER_SHA256" || $current == "$DEPLOYED_WRAPPER_SHA256" ]] || { echo CFIP_READER_CHANNEL_BLOCKED=unrecognized_wrapper >&2; exit 1; }
+    current_meta=$(stat -c '%u:%g:%a' -- "$WRAPPER")
+    backup=$(mktemp -d "$BACKUPS/upgrade-XXXXXXXX"); upgrade_cleanup_backup=$backup
+    cp -p -- "$WRAPPER" "$backup/wrapper"
+    [[ $(sha256sum "$backup/wrapper" | cut -d' ' -f1) == "$current" &&
+      $(stat -c '%u:%g:%a' -- "$backup/wrapper") == "$current_meta" ]] || { echo CFIP_READER_CHANNEL_BLOCKED=wrapper_backup_verification_failed >&2; exit 1; }
+    replacing=1; upgrade_cleanup_replacing=1; mv -T -- "$stage/new" "$WRAPPER"
   fi
   [[ $(stat -c %u:%g:%a -- "$WRAPPER") == 0:0:755 ]] || { echo CFIP_READER_CHANNEL_BLOCKED=wrapper_metadata_mismatch >&2; exit 1; }
   for op in status self-test; do
     runuser -u ollama -- env SSH_ORIGINAL_COMMAND="cfip-root-maintenance-v1 $op" /usr/bin/sudo -n "$WRAPPER"
   done
-  replacing=0
-  [[ -z $backup ]] || printf 'CFIP_CHANNEL_BACKUP=%s\n' "$backup"
-  echo CFIP_ROOT_CHANNEL_UPGRADE=PASS
+  replacing=0; upgrade_cleanup_replacing=0
+  upgrade_cleanup_success=1
 )
 
 install_channel() (
@@ -255,8 +366,11 @@ install_channel() (
   lock_channel install
   for path in /etc /etc/sudoers.d; do channel_directory "$path" || exit 1; done
   local fresh=0 backup key_result
+  install_cleanup_fresh=0
+  install_cleanup_backup=''
   backup=$(mktemp -d "$BACKUPS/bootstrap-XXXXXXXX")
-  trap 'rm -rf -- "$backup"' EXIT
+  install_cleanup_backup=$backup
+  trap 'rm -rf -- "$install_cleanup_backup"' EXIT
   wrapper_body >"$backup/new-wrapper"; bash -n "$backup/new-wrapper"
   command_line="from=\"192.168.1.140\",restrict,command=\"/usr/bin/sudo -n $WRAPPER\" $MAINT_PUBLIC_KEY"
   # Read and change the user's SSH file as that user, never with root filesystem privileges.
@@ -265,7 +379,7 @@ install_channel() (
     "ollama ALL=(root) NOPASSWD: $WRAPPER \"\"" >"$backup/new-sudoers"
   visudo -cf "$backup/new-sudoers" >/dev/null
   if [[ ! -e $WRAPPER && ! -L $WRAPPER && ! -e $SUDOERS && ! -L $SUDOERS ]]; then
-    fresh=1
+    fresh=1; install_cleanup_fresh=1
   elif [[ -L $WRAPPER || ! -f $WRAPPER || -L $SUDOERS || ! -f $SUDOERS ]] ||
     [[ $(stat -c %u:%g:%a -- "$WRAPPER") != 0:0:755 || $(stat -c %u:%g:%a -- "$SUDOERS") != 0:0:440 ]] ||
     ! cmp -s "$backup/new-wrapper" "$WRAPPER" || ! cmp -s "$backup/new-sudoers" "$SUDOERS"; then
@@ -273,11 +387,11 @@ install_channel() (
   fi
   rollback() {
     rc=$?; trap - EXIT HUP INT TERM
-    if (( rc && fresh )); then
+    if (( rc && install_cleanup_fresh )); then
       rm -f -- "$SUDOERS" "$WRAPPER" || { echo CFIP_ROOT_CHANNEL_BOOTSTRAP_ROLLBACK_FAILED >&2; exit 1; }
-      printf 'CFIP_ROOT_CHANNEL_BOOTSTRAP_ROLLBACK=%s\n' "$backup" >&2
+      printf 'CFIP_ROOT_CHANNEL_BOOTSTRAP_ROLLBACK=%s\n' "$install_cleanup_backup" >&2
     elif (( rc )); then
-      rm -rf -- "$backup"
+      rm -rf -- "$install_cleanup_backup"
     fi
     exit "$rc"
   }
