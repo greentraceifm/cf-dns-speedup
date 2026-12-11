@@ -6,7 +6,7 @@
 
 2026-12-07，`.110` 备用观察安装器返回 `CFIP_RESERVE_INSTALL=PASS`、`CFIP_RESERVE_ENABLED=1`、退出码 0。已有只读入口实测返回 `SERVICE=success`、`SERVICE_STATUS=inactive` 和 timer `active/enabled`。
 
-`.140` 固定调用脚本 SHA256 为 `c176bfec61e16232071d3a2a4b3c6be18dbd37a5523bdff3bba0a0eebcdf7478`，专用密钥留在该主机。2026-12-08 已由 `.110` root 控制台完成一次性注册，安装器返回 `CFIP_ROOT_CHANNEL_KEY=installed`、`CFIP_ROOT_CHANNEL_INSTALL=PASS`、`CFIP_ROOT_CHANNEL_RESTARTED=0`。随后本机通过固定链路实测 `CFIP_ROOT_CHANNEL=active`、`CFIP_ROOT_CHANNEL_UID=0` 和 `CFIP_ROOT_CHANNEL_SELFTEST=PASS`，当前状态为 `ACTIVE`。
+`.140` 当前固定调用脚本 SHA256 为 `66d9cc8803f72b00a576e1426afa0eba2c9f3a1acf3dd60d4f384423066ae276`，专用密钥留在该主机。2026-12-08 已由 `.110` root 控制台完成一次性注册，安装器返回 `CFIP_ROOT_CHANNEL_KEY=installed`、`CFIP_ROOT_CHANNEL_INSTALL=PASS`、`CFIP_ROOT_CHANNEL_RESTARTED=0`。12 月 11 日续验至 12 月 12 日凌晨再次实测 `CFIP_ROOT_CHANNEL=active`、`CFIP_ROOT_CHANNEL_UID=0` 和 `CFIP_ROOT_CHANNEL_SELFTEST=PASS`，并确认 `CFIP_ROOT_CHANNEL_DEPLOY_READER=supported`。
 
 ## 一次性注册
 
@@ -45,6 +45,8 @@
 
 2026-12-10 复核时，线上入口仍使用 `650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8`，可执行 `status`、`self-test`、`deploy-sidecar`。`-Status` 返回 UID 0 表示该固定命令以 root 运行。升级后的入口会另外输出 `CFIP_ROOT_CHANNEL_DEPLOY_READER=supported`。
 
+该段为历史状态。管理员已成功执行 `329a1fb1fe4d0121848bc084ff2c5aee5d54c643` 的 `upgrade-channel`，备份目录为 `/var/backups/cfip-root-maintenance/upgrade-F7DmSif7`。当前线上入口摘要为 `4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293`。维护端执行 `-DeployReader` 返回 `already_current`，读取器批准版本为 `21864781e990ab2c40d56afcc4e48fd4a08e6a21`，摘要为 `684eda232072d3679dc88f43d23bae775289142bb7b9172e42d8ddfffd8b2a59`。后续日常读取器维护可直接复用固定命令。
+
 1. 发布前核对维护包的完整提交、SHA256 和对应 Linux 回归结果。批准清单 `sidecar/approved-reader-release.txt` 的三行依次是读取器源文件所在提交、目标文件 SHA256 与文件名、允许替换的上一版 SHA256。入口内还固定校验清单摘要 `7da66a1af8722f399e0433264ec72d4ec567e2ed61ffb01e30f710f7b153ea67`；清单内容发生未经审核的变化时会在下载后立即拒绝，不会取得 Sidecar 锁或改写文件。发布清单属于生产发布权限，应按代码发布流程审核。
 2. 首次扩展由 `.110` 已有管理员控制台对核验过摘要的 bootstrap 执行 `bash /root/cfip-110-root-maintenance-bootstrap.sh upgrade-channel`。这一步只替换分派脚本，保留 SSH 授权与 sudoers，执行 `status`、`self-test`。保存输出的备份路径和 `CFIP_ROOT_CHANNEL_UPGRADE=PASS`。在 `.140` 安装同一审核提交的 `tools/cfip-110-maintenance-on-openclaw.sh`，保留 `ubuntu:ubuntu`、模式 `0700` 和前一版备份。维护端再执行 `-Status` 和 `-SelfTest`。
 3. 在自然任务结束后选空闲窗口发布。先确认 timer 为 `active/enabled`、Sidecar 空闲、上次自然采集成功，并避开北京时间 03:30 启动窗口及实际运行时段。维护端执行 `tools/Invoke-Cfip110RootMaintenance.ps1 -DeployReader`。命令在 `.110` 内部校验依赖与批准清单，共用 Sidecar 的运行锁，只原子替换 `/usr/local/libexec/cfip-sidecar/read-cfip-reserve-export`。遇到未知旧摘要、锁竞争或缺失导出，按错误返回处理。
@@ -52,3 +54,21 @@
 5. 替换后如后验失败，程序从 `CFIP_READER_ROLLBACK` 指出的备份恢复旧文件并核对字节、属主与模式。若出现 `ROLLBACK_FAILED`，暂停发布，由原管理员使用保留的备份恢复对应文件，再核对摘要和固定入口状态。恢复旧 wrapper 时使用 `CFIP_CHANNEL_BACKUP` 对应目录的 `wrapper`。已经验证过的 SSH 入口保留原授权。
 
 固定入口升级一次后，后续同一读取器按第 1、3、4 步发布。VM36 的备用导入开关和真实路径候选资格分别验收。
+
+## 续验及版本边界
+
+2026-12-12 凌晨从 VM36 经既有生产身份读取，正式 TSV 为 14 列、3 行，备用 TSV 为 15 列、0 行，两路退出码均为 0。VM36 已启用 `CFIP_AUTO_SYNC_RESERVE_ENABLED=1`，备份 `/root/openwrt-backup/cfip-reserve-import-XXnhBMkN`，下一次 04:35 自然周期按既有门控导入观察数据。
+
+VM36 使用 Dropbear SSH。在通过 `--stdin` 下发的维护脚本里读取远端导出时，为 SSH 显式附加 `</dev/null`，使其与脚本输入隔离。该客户端会忽略 OpenSSH 的 `-n`，应使用重定向。执行例子如下。
+
+```sh
+timeout 15 ssh -i /root/.ssh/cfip-sidecar-export \
+  -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  ollama@192.168.1.110 read-cfip-reserve-export </dev/null
+```
+
+提交 `c7a7bd3792ca74027fe54e0850e71016ab5ebffd` 的备份与清理加固通过 Linux CI `48830054248`，生成入口摘要 `ed4a6ea9ad42f354a176f65b0c7fc8748d038e49b4bcb3d22598574428fd3587`。该版本尚未部署。现有 dispatcher 的固定白名单没有自升级动作，后续 dispatcher 升级仍须使用已获准的管理员执行入口运行经摘要核验的 `upgrade-channel`。本轮控制台接管因浏览器 URL 允许性校验失败而停止，当前线上入口继续提供已核验的四项能力。
+
+发布命令出现清理错误并返回非零时，先通过状态及目标摘要确认是否已安装新版本，结合保留备份判断恢复或重试。已有加固代码在清理失败时抑制 PASS，回滚后验证内容和元数据，实际线上保障以线上版本为准。
+
+本轮 Notion 续验记录已同步到原页面 `430e3468-562d-81eb-aa78-f6cbc23ed5f6`，唯一标记为 `CFIP-CLOSURE-20261211-C7A7BD3-RESERVE-IMPORT`，返回 `append_outcome=verified` 且写后分页回读找到标记。生产版本、测试版本及待验收项同时记录于 `docs/cfip-runtime-and-stable-pool-2026-12-11.zh-CN.md` 和本机、OpenClaw 对应记忆文件。
