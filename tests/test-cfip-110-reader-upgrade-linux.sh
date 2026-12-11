@@ -126,7 +126,7 @@ run_fixture() {
   command -v flock >/dev/null || fail 'native flock is required'
   command -v runuser >/dev/null || fail 'runuser is required'
   useradd --system --no-create-home --shell /usr/sbin/nologin ollama
-  cp -a /fixture/remote /tmp/cfip-remote
+  cp -R /fixture/remote /tmp/cfip-remote
   export MOCK_SYSTEMCTL_LOG=/tmp/cfip-systemctl.log
   export MOCK_CURL_LOG=/tmp/cfip-curl.log
   : >"$MOCK_SYSTEMCTL_LOG"
