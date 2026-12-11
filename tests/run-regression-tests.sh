@@ -60,6 +60,7 @@ PASSWALL_RUNTIME_JSON="$TMP_DIR/runtime-missing.json"
 PASSWALL_RUNTIME_JSON_FALLBACK="$TMP_DIR/etc/passwall/acl/default/global.json"
 PASSWALL_STABLE_REPAIR_REPORT_FILE="$TMP_DIR/passwall-stable-repair.latest.tsv"
 PASSWALL_STABLE_REPAIR_STATE_FILE="$TMP_DIR/passwall-stable-repair.state.tsv"
+PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE="$TMP_DIR/passwall-stable-repair.real-diagnostics.latest.tsv"
 CHAMPION_POOL_FILE="$TMP_DIR/champion-pool.tsv"
 CHAMPION_LIFECYCLE_AUDIT_FILE="$TMP_DIR/champion-lifecycle-audit.tsv"
 EXTERNAL_OBSERVATION_POOL_FILE="$TMP_DIR/external-observation-pool.tsv"
@@ -97,6 +98,7 @@ CFST_PASSWALL_CANDIDATE_EXTERNAL_OBSERVATION=1
 CFST_PASSWALL_CANDIDATE_EXTERNAL_LIMIT=5
 CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS=1
 CFST_PASSWALL_REAL_PASS_RECENT_ROWS=200
+CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS=21600
 CFST_GUARD_REPAIR_APPLY=0
 CFST_GUARD_REPAIR_STABLE_MIRROR=1
 CFST_OBSERVE_GUARD_REPAIR_REPORT=1
@@ -401,6 +403,9 @@ awk -F '\t' '$1 == "104.17.10.1" {found=1} END {exit found ? 1 : 0}' "$CANDIDATE
   || fail "candidate cultivation should skip already validated current DNS IP"
 pass "candidate cultivation validates high-throughput challengers without duplicating current DNS"
 
+# Replay this historical fixture at its observation time with the production age limit.
+fixture_epoch=$(date -d '2026-07-05 15:05:01' +%s)
+date() { if [[ $* == '+%s' ]]; then echo "$fixture_epoch"; else command date "$@"; fi; }
 cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
 2026-07-05 09:05:00	sectionA	auto3	auto3.example.test	443	5242880	3.0	1700000	1.62	200	degraded	104.17.10.1
@@ -418,14 +423,15 @@ ip	best_min_speed	best_avg_speed	recent_min_speed	fail_count	first_seen	last_see
 104.26.40.1	16.00	16.00	16.00	0	2026-07-05 00:00:00	2026-07-05 00:00:00	new	challenger	-8.00	0	competitive	challenger	no_observation	0	0	0	0
 EOF
 CF_RECORD_NAMES="auto.example.test auto1.example.test auto2.example.test auto3.example.test auto4.example.test"
+sed -i 's/2026-07-05 00:00:00/2026-07-05 09:10:00/g' "$CHAMPION_POOL_FILE"
 CFST_GUARD_REPAIR_CURRENT_FILE="$TMP_DIR/passwall-stable-current.tsv"
 cat > "$CFST_GUARD_REPAIR_CURRENT_FILE" <<'EOF'
 name	ip
-auto.example.test	104.17.10.1
-auto1.example.test	104.17.10.2
-auto2.example.test	104.17.10.3
+auto.example.test	104.17.90.1
+auto1.example.test	104.17.90.2
+auto2.example.test	104.17.90.3
 auto3.example.test	104.17.10.1
-auto4.example.test	104.17.10.2
+auto4.example.test	104.17.90.4
 EOF
 passwall_current_tcp_node() { echo sectionA; }
 passwall_current_address() { echo auto3.example.test; }
@@ -436,13 +442,180 @@ awk -F '\t' '$1 == "auto3.example.test" && $2 == "104.17.10.1" && $3 == "104.17.
   || fail "passwall stable repair should plan one-slot stable DNS replacement after consecutive degradation"
 pass "passwall stable repair plans bounded replacement from stable pool"
 
+(
+  fixture_epoch=$(command date -d '2026-12-11 09:06:00' +%s)
+  history_source=$PASSWALL_NODE_HISTORY_FILE pool_source=$CHAMPION_POOL_FILE
+  PASSWALL_NODE_HISTORY_FILE="$TMP_DIR/degradation-trigger.tsv"
+  CHAMPION_POOL_FILE="$TMP_DIR/degradation-champions.tsv"
+  awk -F '\t' -v OFS='\t' 'NR > 1 {$7="2026-12-11 09:05:00"} {print}' "$pool_source" > "$CHAMPION_POOL_FILE"
+  awk -F '\t' -v OFS='\t' 'NR == 1 {print} $2 == "testNode" {$1="2026-12-11 09:05:00"; print}' "$history_source" > "$TMP_DIR/fresh-alternatives.tsv"
+  check_trigger_plan() {
+    local expected=$1 stamp report
+    shift
+    cp "$TMP_DIR/fresh-alternatives.tsv" "$PASSWALL_NODE_HISTORY_FILE"
+    for stamp in "$@"; do
+      printf '%s\tsectionA\tauto3\tauto3.example.test\t443\t5242880\t3.0\t1700000\t1.62\t200\tdegraded\t104.17.10.1\n' "$stamp" >> "$PASSWALL_NODE_HISTORY_FILE"
+    done
+    report=$(passwall_stable_repair_plan_rows)
+    awk -F '\t' -v action="$expected" 'NR == 2 && $4 == action {ok=1} END {exit !ok}' <<<"$report" || fail "trigger [$*] expected $expected, got $report"
+  }
+  check_trigger_plan skip_not_degraded '2026-07-05 09:05:00' '2026-07-05 15:05:00'
+  [[ $(passwall_node_degraded_count) == 2 ]] || fail 'historical degradation reporting changed'
+  check_trigger_plan update '2026-12-10 21:05:07' '2026-12-11 09:05:43'
+  check_trigger_plan skip_not_degraded '2026-12-10 15:05:00' '2026-12-11 09:05:00'
+  check_trigger_plan skip_not_degraded '2026-12-11 08:59:00' '2026-12-11 09:05:00'
+  check_trigger_plan skip_not_degraded '2026-12-11 09:05:00' '2026-12-11 09:05:43'
+  check_trigger_plan skip_not_degraded '2026-12-10 15:05:00' '2026-12-10 21:05:00'
+  check_trigger_plan skip_not_degraded '2026-12-10 21:05:00' '2026-12-11 09:06:01'
+  check_trigger_plan skip_not_degraded '2026-12-10 21:05:00' 'bad-time' '2026-12-11 09:05:00'
+  fixture_epoch=$(command date -d '2026-12-11 21:06:00' +%s)
+  check_trigger_plan skip_not_degraded '2026-12-11 09:05:00' '2026-12-11 21:05:00'
+)
+pass "stable repair requires a fresh degradation streak across adjacent observation windows, including overnight"
+
 cat >> "$CHAMPION_POOL_FILE" <<'EOF'
-104.17.10.5	10.00	10.10	9.90	0	2026-07-01 00:00:00	2026-07-05 00:00:00	observation	stable	40.00	0	stable	stable	ok	10	5	0	1
+104.17.10.5	10.00	10.10	9.90	0	2026-07-01 00:00:00	2026-07-05 09:10:00	observation	stable	40.00	0	stable	stable	ok	10	5	0	1
 EOF
 stable_repair_candidate_rows > "$TMP_DIR/stable-repair-candidates.real-gate.tsv"
 awk -F '\t' '$1 == "104.17.10.5" {bad=1} $1 == "104.17.10.2" {good=1} END {exit (!bad && good) ? 0 : 1}' "$TMP_DIR/stable-repair-candidates.real-gate.tsv" \
   || fail "passwall stable repair should require a real-path pass before using a stable candidate"
 pass "passwall stable repair requires real-path qualification"
+
+sed -i 's/^auto1.example.test\t.*/auto1.example.test\t104.17.10.5/' "$CFST_GUARD_REPAIR_CURRENT_FILE"
+printf '%s\tsectionA\toccupied-candidate\tauto.example.test\t443\t20971520\t2.0\t10485760\t10.00\t200\tok\t104.17.10.5\n' \
+  "$(date -d "@$((fixture_epoch - 1800))" '+%F %T')" >> "$PASSWALL_NODE_HISTORY_FILE"
+stable_repair_candidate_rows auto3.example.test "$CFST_GUARD_REPAIR_CURRENT_FILE" > "$TMP_DIR/stable-repair-candidates.occupied.tsv"
+awk -F '\t' '$1 == "104.17.10.5" {bad=1} END {exit bad ? 1 : 0}' "$TMP_DIR/stable-repair-candidates.occupied.tsv" \
+  || fail "passwall stable repair should exclude IPs already used by another DNS slot"
+gate_counts="$(passwall_stable_repair_gate_summary auto3.example.test "$CFST_GUARD_REPAIR_CURRENT_FILE")"
+[[ "$gate_counts" == *"occupied_other_slots=1"* ]] \
+  || fail "stable repair diagnostics should report occupied-slot exclusions: $gate_counts"
+pass "passwall stable repair excludes candidates already occupying other DNS slots"
+(
+  PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE="$TMP_DIR/audit-must-not-publish.tsv"
+  passwall_stable_repair_evaluate audit auto3.example.test "$CFST_GUARD_REPAIR_CURRENT_FILE" > "$TMP_DIR/audit.tsv"
+  grep -Fxq "$gate_counts" "$TMP_DIR/audit.tsv" && grep -q '^resolved_ip' "$TMP_DIR/audit.tsv" &&
+    [[ ! -e $PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE ]] || fail 'pool audit must report the live gates without publishing history'
+)
+sed -i 's/^auto1.example.test\t.*/auto1.example.test\t104.17.90.2/' "$CFST_GUARD_REPAIR_CURRENT_FILE"
+(
+  # Use private snapshots so each refusal exercises the normal planner independently.
+  slots_source=$CFST_GUARD_REPAIR_CURRENT_FILE
+  CFST_GUARD_REPAIR_CURRENT_FILE="$TMP_DIR/slot-case.tsv"
+  CHAMPION_POOL_FILE="$TMP_DIR/pool-case.tsv"
+  PASSWALL_NODE_HISTORY_FILE="$TMP_DIR/history-case.tsv"
+  cp "$TMP_DIR/passwall-node-observation-history.tsv" "$PASSWALL_NODE_HISTORY_FILE"
+  cp "$slots_source" "$CFST_GUARD_REPAIR_CURRENT_FILE"
+  target=auto3.example.test
+  assert_gate() {
+    local report
+    report=$(passwall_stable_repair_plan_rows)
+    awk -F '\t' -v action="$1" -v evidence="$2" 'NF == 5 && $4 == action && index($5,evidence) {ok=1} END {exit !ok}' <<<"$report" || fail "$report"
+  }
+  for count in 0 1 2 3; do
+    head -n "$((count+2))" "$TMP_DIR/champion-pool.tsv" > "$CHAMPION_POOL_FILE"
+    if (( count < 3 )); then assert_gate blocked_insufficient_stable_pool "stable_candidates=$count min_required=3"; else assert_gate update passwall_degraded_use_stable_pool; fi
+  done
+  # Keep the third eligible champion behind the freshness gate, even with a fresh real pass.
+  for stamp in '2026-07-05 09:05:00' '2026-07-05 15:06:00' '2026-02-30 10:00:00' ''; do
+    awk -F '\t' -v OFS='\t' -v stamp="$stamp" 'NR <= 5 {if (NR == 5) $7=stamp; print}' "$TMP_DIR/champion-pool.tsv" > "$CHAMPION_POOL_FILE"
+    assert_gate blocked_insufficient_stable_pool 'champion_time_rejected=1;'
+  done
+  head -n 4 "$TMP_DIR/champion-pool.tsv" > "$CHAMPION_POOL_FILE"
+  tail -n 1 "$CHAMPION_POOL_FILE" > "$TMP_DIR/repeat-row"
+  cat "$TMP_DIR/repeat-row" >> "$CHAMPION_POOL_FILE"
+  assert_gate blocked_insufficient_stable_pool 'stable_candidates=2 min_required=3'
+  awk -F '\t' -v OFS='\t' '{$18=0; print}' "$TMP_DIR/repeat-row" >> "$CHAMPION_POOL_FILE"
+  assert_gate blocked_insufficient_stable_pool 'stable_candidates=1 min_required=3'
+  cp "$TMP_DIR/champion-pool.tsv" "$CHAMPION_POOL_FILE"
+  # Move the target to a qualified IP which is otherwise a valid spare.
+  sed 's/^auto3.example.test\t.*/auto3.example.test\t104.17.10.2/' "$slots_source" > "$CFST_GUARD_REPAIR_CURRENT_FILE"
+  assert_gate update passwall_degraded_use_stable_pool
+  counts=$(passwall_stable_repair_gate_summary "$target" "$CFST_GUARD_REPAIR_CURRENT_FILE")
+  [[ ";$counts;" == *';current_ip=1;'* && ";$counts;" == *';final=3;'* ]] || fail "$counts"
+  for bad in missing unavailable 300.1.2.3 104.017.10.1; do
+    sed "s/^auto1.example.test.*/auto1.example.test\t$bad/" "$slots_source" > "$CFST_GUARD_REPAIR_CURRENT_FILE"
+    assert_gate blocked_unknown_occupancy 'occupancy_known=0;'
+  done
+  head -n -1 "$slots_source" > "$CFST_GUARD_REPAIR_CURRENT_FILE"
+  assert_gate blocked_unknown_occupancy 'occupancy_known=0;'
+  cp "$slots_source" "$CFST_GUARD_REPAIR_CURRENT_FILE"
+  tail -1 "$slots_source" >> "$CFST_GUARD_REPAIR_CURRENT_FILE"
+  assert_gate blocked_unknown_occupancy 'occupancy_known=0;'
+  if command -v jq >/dev/null; then
+    (
+      unset CFST_GUARD_REPAIR_CURRENT_FILE
+      CF_RECORD_NAMES=$target CF_ZONE_ID=fixture
+      cf_api() { [[ $1 == GET ]] || return 1; printf '%s\n' "$reply"; }
+      record='{"name":"auto3.example.test","type":"A","content":"104.17.10.1"}'
+      reply="{\"success\":true,\"result\":[$record]}"
+      [[ $(passwall_stable_repair_current_rows) == "$target"$'\t104.17.10.1' ]] || fail 'single A record not recognized'
+      for reply in "{\"success\":true,\"result\":[$record,$record]}" "{\"success\":true,\"result\":[$record],\"result_info\":{\"total_count\":2}}" '{"success":false}' '{}'; do
+        assert_gate blocked_unknown_occupancy 'occupancy_known=0;'
+      done
+    )
+  else
+    echo 'skip - real jq DNS response fixtures (jq unavailable)'
+  fi
+  cp "$slots_source" "$CFST_GUARD_REPAIR_CURRENT_FILE"
+  : > "$PASSWALL_NODE_HISTORY_FILE"
+  counts=$(passwall_stable_repair_gate_summary "$target" "$CFST_GUARD_REPAIR_CURRENT_FILE")
+  [[ ";$counts;" == *';real_no_history=1;'* && ";$counts;" == *';real_qualified=0;'* && ";$counts;" == *';final=0;'* ]] || fail "$counts"
+  [[ $(tr ';' '\n' <<<"$counts" | grep -c '^real_qualified=') == 1 ]] || fail "repeated metric: $counts"
+  head -n 2 "$TMP_DIR/passwall-node-observation-history.tsv" > "$PASSWALL_NODE_HISTORY_FILE"
+  fixture_epoch=$(command date -d '2026-07-05 09:06:00' +%s)
+  tail -n 1 "$PASSWALL_NODE_HISTORY_FILE" > "$TMP_DIR/repeat-sample"
+  cat "$TMP_DIR/repeat-sample" >> "$PASSWALL_NODE_HISTORY_FILE"
+  assert_gate skip_not_degraded 'consecutive_degraded=1'
+)
+pass "stable gate counts distinct free spares, checks champion age and slot completeness, and refreshes diagnostics"
+mv "$CHAMPION_POOL_FILE" "$TMP_DIR/champion-pool.before-missing-test.tsv"
+gate_counts="$(passwall_stable_repair_gate_summary auto3.example.test "$CFST_GUARD_REPAIR_CURRENT_FILE")"
+[[ "$gate_counts" == *"pool_rows=0"* ]] \
+  || fail "stable repair diagnostics should explain a missing champion pool: $gate_counts"
+mv "$TMP_DIR/champion-pool.before-missing-test.tsv" "$CHAMPION_POOL_FILE"
+pass "passwall stable repair diagnostics handle a missing champion pool"
+
+recent_pass="$(date -d "@$((fixture_epoch - 1800))" '+%F %T')"
+older_pass="$(date -d "@$((fixture_epoch - 7200))" '+%F %T')"
+stale_pass="$(date -d "@$((fixture_epoch - 172800))" '+%F %T')"
+future_pass="$(date -d "@$((fixture_epoch + 3600))" '+%F %T')"
+cp "$PASSWALL_NODE_HISTORY_FILE" "$TMP_DIR/passwall-node-history.before-freshness.tsv"
+cat > "$PASSWALL_NODE_HISTORY_FILE" <<EOF
+observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
+$recent_pass	sectionA	recent	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.20
+$older_pass	sectionA	older	auto.example.test	443	20971520	2.0	10485760	10.00	200	degraded	104.17.10.20
+$stale_pass	sectionA	stale	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.21
+$future_pass	sectionA	future	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.22
+2026-02-30 12:00:00	sectionA	invalid	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.23
+$recent_pass	sectionA	http-fail	auto.example.test	443	20971520	2.0	10485760	10.00	500	ok	104.17.10.24
+$recent_pass	sectionA	status-fail	auto.example.test	443	20971520	2.0	10485760	10.00	200	degraded	104.17.10.25
+$recent_pass	sectionA	speed-fail	auto.example.test	443	20971520	2.0	1048576	1.00	200	ok	104.17.10.26
+$recent_pass	sectionA	failed-tie	auto.example.test	443	20971520	2.0	10485760	10.00	500	ok	104.17.10.27
+$recent_pass	sectionA	passed-tie	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.27
+EOF
+CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS=3600
+passwall_real_pass_diagnostics > "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE"
+awk -F '\t' '$1 == "104.17.10.20" && $8 == "qualified" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should choose the newest valid timestamp, not the last file row"
+awk -F '\t' '$1 == "104.17.10.21" && $8 == "stale_timestamp" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should reject stale observations"
+awk -F '\t' '$1 == "104.17.10.22" && $8 == "future_timestamp" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should reject future observations"
+awk -F '\t' '$1 == "104.17.10.23" && $8 == "invalid_timestamp" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should reject invalid timestamps"
+awk -F '\t' '$1 == "104.17.10.24" && $8 == "http_not_200" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should explain HTTP failures"
+awk -F '\t' '$1 == "104.17.10.25" && $8 == "status_not_ok" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should explain status failures"
+awk -F '\t' '$1 == "104.17.10.26" && $8 == "speed_below_min" {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" \
+  || fail "real-path diagnostics should explain speed failures"
+qualified_count="$(passwall_real_qualified_ips | wc -l | tr -d ' ')"
+awk -F '\t' '$1 == "104.17.10.27" && $8 == "conflicting_observation" {ok=1} END {exit !ok}' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" || fail 'conflicting samples must not qualify by file order'
+[ "$qualified_count" = "1" ] || fail "real-path qualification should expose only one fresh qualified IP, got $qualified_count"
+pass "real-path freshness and gate diagnostics reject stale, future, malformed, and failed samples"
+CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS=21600
+cp "$TMP_DIR/passwall-node-history.before-freshness.tsv" "$PASSWALL_NODE_HISTORY_FILE"
 
 cat > "$PASSWALL_STABLE_REPAIR_STATE_FILE" <<EOF
 applied_at_epoch	applied_at	name	old_ip	new_ip
@@ -459,7 +632,7 @@ pass "passwall stable repair cooldown prevents immediate flapping"
 
 cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
-2026-07-05 09:00:00	testNode	auto4	auto4.example.test	443	20971520	2.4	8738133	8.33	200	ok	104.17.10.2
+2026-07-05 09:06:00	testNode	auto4	auto4.example.test	443	20971520	2.4	8738133	8.33	200	ok	104.17.10.2
 2026-07-05 09:05:00	sectionA	auto2	auto2.example.test	443	5242880	3.0	1700000	1.62	200	degraded	104.17.10.3
 EOF
 stable_repair_candidate_rows > "$TMP_DIR/stable-repair-candidates.low-ip.tsv"
@@ -491,6 +664,7 @@ passwall_stable_repair_plan_rows > "$PASSWALL_STABLE_REPAIR_REPORT_FILE"
 awk -F '\t' '$4 == "skip_not_degraded" && $5 ~ /current_section=sectionA/ && $5 ~ /consecutive_degraded=0/ {found=1} END {exit found ? 0 : 1}' "$PASSWALL_STABLE_REPAIR_REPORT_FILE" \
   || fail "passwall stable repair should explain skip_not_degraded with current section and degraded count"
 pass "passwall stable repair explains why it does not act"
+unset -f date
 
 CFST_DNS_HEALTH_RETRIES=2
 CFST_DNS_HEALTH_RETRY_SLEEP=0
@@ -520,6 +694,9 @@ print_dns_health > "$TMP_DIR/dns-health.tsv"
 grep -q '^auto.example.test router_dns 104.17.10.1$' "$TMP_DIR/dns-health.tsv" \
   || fail "DNS health should report parsed router DNS IP"
 pass "DNS health retries and parses router nslookup output"
+CF_RECORD_NAMES="auto.example.test auto1.example.test auto2.example.test auto3.example.test auto4.example.test"
+fixture_epoch=$(date -d '2026-07-07 11:00:01' +%s)
+date() { if [[ $* == '+%s' ]]; then echo "$fixture_epoch"; else command date "$@"; fi; }
 
 cp "$OBSERVATION_HISTORY_FILE" "$TMP_DIR/observation-history.before-champion-refresh.tsv"
 cat > "$OBSERVATION_HISTORY_FILE" <<'EOF'
@@ -557,6 +734,7 @@ awk -F '\t' '$1 == "104.17.10.6" {found=1} END {exit found ? 1 : 0}' "$TMP_DIR/s
 grep -q 'champion-refresh)' "$SCRIPT" || fail "champion-refresh command is missing"
 mv "$TMP_DIR/observation-history.before-champion-refresh.tsv" "$OBSERVATION_HISTORY_FILE"
 pass "champion refresh separates direct stability from real-path repair qualification"
+unset -f date
 
 cat > "$OBSERVATION_HISTORY_FILE" <<'EOF'
 observed_at	ip	previous_latency_ms	previous_speed_mbps	min_speed_mbps	avg_speed_mbps	ok_rounds
@@ -823,7 +1001,7 @@ passwall_node_degraded_count_result="$(passwall_node_degraded_count)"
 print_passwall_node_degradation > "$TMP_DIR/passwall-runtime-degradation.tsv"
 awk -F '\t' 'NR == 2 && $1 == "runtime_fallback" && $2 == "104.17.10.9" && $3 == "1.53" && $5 == "2" && $7 == "needs_maintenance" {found=1} END {exit found ? 0 : 1}' "$TMP_DIR/passwall-runtime-degradation.tsv" \
   || fail "runtime fallback degradation report should flag repeated low throughput"
-passwall_stable_repair_degraded_count_result="$(passwall_stable_repair_degraded_count)"
+passwall_stable_repair_degraded_count_result="$(date() { command date -d '2026-07-05 15:06:00' +%s; }; passwall_stable_repair_degraded_count)"
 [ "$passwall_stable_repair_degraded_count_result" = "2" ] || fail "stable repair should count only the active runtime fallback history"
 pass "runtime fallback degradation history is isolated and actionable"
 current_passwall_node="slowNode"
@@ -835,10 +1013,11 @@ release_lock() { :; }
 CFST_EXTERNAL_CANDIDATES=1
 CFST_EXTERNAL_OBSERVATION_POOL=1
 CFST_ISP_PROFILE=cf
-printf '104.17.30.1\n' > "$APP_DIR/external-candidates.runtime.txt"
+printf '104.17.30.0/24\n' > "$APP_DIR/external-candidates.runtime.txt"
 cat > "$STABILITY_RESULT_FILE" <<'EOF'
 ip	latency_ms	cfst_speed_mbps	min_speed_mbps	avg_speed_mbps	ok_rounds	source
 104.17.30.1	100.00	9.00	8.50	8.70	2	new
+104.17.31.1	100.00	9.00	8.50	8.70	2	outside-cidr
 EOF
 rm -f "$EXTERNAL_OBSERVATION_POOL_FILE"
 update_external_observation_pool
@@ -846,6 +1025,9 @@ update_external_observation_pool
 update_external_observation_pool
 awk -F '\t' '$1 == "104.17.30.1" && $5 == "3" && $6 == "0" && $7 == "3" && $12 == "eligible_manual_review" {found=1} END {exit found ? 0 : 1}' "$EXTERNAL_OBSERVATION_POOL_FILE" \
   || fail "external observation should count a two-round successful run as one promotion pass"
+if awk -F '\t' '$1 == "104.17.31.1" {found=1} END {exit found ? 0 : 1}' "$EXTERNAL_OBSERVATION_POOL_FILE"; then
+  fail "external observation should exclude IPs outside configured CIDR ranges"
+fi
 pass "external observation separates per-run rounds from cross-run promotion"
 
 CFST_PASSWALL_CANDIDATE_APPLY=0

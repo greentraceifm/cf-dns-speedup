@@ -26,6 +26,7 @@ PASSWALL_RUNTIME_JSON="${CFST_PASSWALL_RUNTIME_JSON:-/tmp/etc/passwall/acl/defau
 PASSWALL_RUNTIME_JSON_FALLBACK="${CFST_PASSWALL_RUNTIME_JSON_FALLBACK:-/tmp/etc/passwall/acl/default/global.json}"
 PASSWALL_STABLE_REPAIR_REPORT_FILE="${PASSWALL_STABLE_REPAIR_REPORT_FILE:-$APP_DIR/passwall-stable-repair.latest.tsv}"
 PASSWALL_STABLE_REPAIR_STATE_FILE="${PASSWALL_STABLE_REPAIR_STATE_FILE:-$APP_DIR/passwall-stable-repair.state.tsv}"
+PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE="${PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE:-$APP_DIR/passwall-stable-repair.real-diagnostics.latest.tsv}"
 PASSWALL_PATH_AUDIT_REPORT_FILE="${PASSWALL_PATH_AUDIT_REPORT_FILE:-$APP_DIR/passwall-path-audit.latest.tsv}"
 EMERGENCY_RESERVE_SOURCE_FILE="${CFST_EMERGENCY_RESERVE_SOURCE_FILE:-$APP_DIR/reserve-candidates.latest.tsv}"
 EMERGENCY_RESERVE_HISTORY_FILE="${CFST_EMERGENCY_RESERVE_HISTORY_FILE:-$APP_DIR/emergency-reserve-history.tsv}"
@@ -221,6 +222,7 @@ load_config() {
   CFST_PASSWALL_STABLE_REPAIR_QUARANTINE_SECONDS="${CFST_PASSWALL_STABLE_REPAIR_QUARANTINE_SECONDS:-86400}"
   CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS="${CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS:-1}"
   CFST_PASSWALL_REAL_PASS_RECENT_ROWS="${CFST_PASSWALL_REAL_PASS_RECENT_ROWS:-200}"
+  CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}"
   CFST_PASSWALL_LOW_IP_RECENT_ROWS="${CFST_PASSWALL_LOW_IP_RECENT_ROWS:-24}"
   CFST_PASSWALL_CANDIDATE_VALIDATE="${CFST_PASSWALL_CANDIDATE_VALIDATE:-1}"
   CFST_PASSWALL_CANDIDATE_APPLY="${CFST_PASSWALL_CANDIDATE_APPLY:-0}"
@@ -317,6 +319,7 @@ normalize_external_candidate_config() {
   CFST_EXTERNAL_OBSERVATION_EVICT_FAILS="$(awk -v v="$CFST_EXTERNAL_OBSERVATION_EVICT_FAILS" 'BEGIN {v+=0; if (v < 1) v=3; print int(v)}')"
   CFST_PASSWALL_CANDIDATE_EXTERNAL_LIMIT="$(awk -v v="$CFST_PASSWALL_CANDIDATE_EXTERNAL_LIMIT" 'BEGIN {v+=0; if (v < 0) v=0; print int(v)}')"
   CFST_PASSWALL_REAL_PASS_RECENT_ROWS="$(awk -v v="$CFST_PASSWALL_REAL_PASS_RECENT_ROWS" 'BEGIN {v+=0; if (v < 1) v=200; print int(v)}')"
+  CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS="$(awk -v v="$CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS" 'BEGIN {v+=0; if (v < 1) v=21600; print int(v)}')"
   case "$CFST_EXTERNAL_CANDIDATE_MODE" in
     append) ;;
     *) CFST_EXTERNAL_CANDIDATE_MODE="append" ;;
@@ -1254,26 +1257,20 @@ passwall_restart_for_node_benchmark() {
 }
 
 passwall_measure_current_node() {
-  local section="$1"
-  local body meta metric http total bytes speed mbps url
+  local metric http total bytes speed mbps url expected
   url="${CFST_PASSWALL_NODE_TEST_URL:-https://speed.cloudflare.com/__down?bytes=20971520}"
-  body="/tmp/passwall-node-${section}.$$.body"
-  meta="/tmp/passwall-node-${section}.$$.meta"
-  rm -f "$body" "$meta"
-  curl -s -L --socks5-hostname "${CFST_PASSWALL_SOCKS_HOST:-127.0.0.1:1070}" -k \
-    -w '%{stderr}METRIC:%{http_code}:%{time_total}' \
+  metric="$(curl -q -s -L --proto '=https' --proto-redir '=https' \
+    --socks5-hostname "${CFST_PASSWALL_SOCKS_HOST:-127.0.0.1:1070}" \
+    -o /dev/null -w '%{http_code}\t%{time_total}\t%{size_download}' \
     --connect-timeout "${CFST_PASSWALL_NODE_CONNECT_TIMEOUT:-12}" \
-    --max-time "${CFST_PASSWALL_NODE_TIMEOUT:-70}" \
-    "$url" >"$body" 2>"$meta" || true
-  metric="$(grep -ao 'METRIC:[0-9][0-9][0-9]:[0-9.]*' "$meta" 2>/dev/null | tail -n 1 || true)"
-  http="$(printf '%s' "$metric" | cut -d: -f2)"
-  total="$(printf '%s' "$metric" | cut -d: -f3)"
-  bytes="$(wc -c <"$body" 2>/dev/null || echo 0)"
-  [ -n "$http" ] || http=000
-  [ -n "$total" ] || total=0
-  speed="$(awk -v b="$bytes" -v t="$total" 'BEGIN{if(t>0){printf "%d", b/t}else{printf "0"}}')"
+    --max-time "${CFST_PASSWALL_NODE_TIMEOUT:-70}" -- "$url")" || metric=$'000\t0\t0'
+  IFS=$'\t' read -r http total bytes <<< "$metric"
+  expected=0
+  if [[ $url =~ [?\&]bytes=([0-9]+)($|\&) ]]; then expected=${BASH_REMATCH[1]}; fi
+  speed="$(awk -v h="${http:-000}" -v b="${bytes:-0}" -v t="${total:-0}" -v expected="$expected" 'BEGIN {
+    printf "%.0f", (h == "200" && t > 0 && b > 0 && (expected == 0 || b == expected)) ? b/t : 0
+  }')"
   mbps="$(awk -v s="$speed" 'BEGIN{printf "%.2f", s/1048576}')"
-  rm -f "$body" "$meta"
   printf '%s\t%s\t%s\t%s\t%s\n' "$bytes" "$total" "$speed" "$mbps" "$http"
 }
 
@@ -1286,9 +1283,9 @@ passwall_resolve_ipv4() {
   esac
   command -v nslookup >/dev/null 2>&1 || return 0
   nslookup "$name" 2>/dev/null | awk '
-    /^Address [0-9]+: / && $3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {ip=$3}
-    /^Address: / && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {ip=$2}
-    END {if (ip != "") print ip}
+    /^Name:[[:space:]]/ {answer=1; next}
+    answer && /^Address([[:space:]][0-9]+)?:[[:space:]]/ && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {seen[$NF]=1; ip=$NF}
+    END {for (item in seen) count++; if (count == 1) print ip}
   '
 }
 
@@ -1333,7 +1330,7 @@ passwall_node_report_row() {
 }
 
 passwall_node_check_command() {
-  local section metrics status speed_mbps topology_status runtime_address using_runtime
+  local section metrics status topology_status runtime_address using_runtime
   mkdir -p "$APP_DIR"
   section="$(passwall_current_tcp_node)"
   using_runtime=0
@@ -1351,8 +1348,7 @@ passwall_node_check_command() {
   else
     passwall_node_report_row "$section" "$metrics" | tee -a "$PASSWALL_NODE_REPORT_FILE"
   fi
-  speed_mbps="$(printf '%s\n' "$metrics" | awk -F '\t' '{print $4+0}')"
-  status="$(awk -v speed="$speed_mbps" -v min="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" 'BEGIN { if (speed >= min) print "ok"; else print "degraded" }')"
+  status="$(awk -F '\t' -v min="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" '{print ($5 == "200" && $3+0 > 0 && $4+0 >= min) ? "ok" : "degraded"}' <<< "$metrics")"
   passwall_print_node_topology > "$PASSWALL_NODE_TOPOLOGY_FILE"
   topology_status="$(passwall_topology_status)"
   echo "status=$status"
@@ -2453,17 +2449,26 @@ update_external_observation_pool() {
   [ -s "$EXTERNAL_OBSERVATION_POOL_FILE" ] && cp "$EXTERNAL_OBSERVATION_POOL_FILE" "$old" || printf 'ip\tbest_min_speed\tbest_avg_speed\trecent_min_speed\tpass_count\tfail_count\tconsecutive_passes\tconsecutive_fails\tfirst_seen\tlast_seen\tsource\tstatus\n' > "$old"
 
   awk -F '\t' '
+    function valid_ipv4(ip, parts, count, i) {
+      count = split(ip, parts, /\./)
+      if (count != 4) return 0
+      for (i = 1; i <= 4; i++) {
+        if (parts[i] !~ /^[0-9]+$/ || parts[i] + 0 > 255) return 0
+      }
+      return 1
+    }
     function ip2num(ip, parts) {
-      split(ip, parts, ".")
+      split(ip, parts, "[.]")
       return (parts[1] * 16777216) + (parts[2] * 65536) + (parts[3] * 256) + parts[4]
     }
-    function in_cidr(ip, cidr, bits, arr, mask) {
-      if (cidr !~ /\//) return ip == cidr
-      split(cidr, arr, "/")
+    function in_cidr(ip, cidr, bits, arr, width) {
+      if (!valid_ipv4(ip)) return 0
+      if (cidr !~ /\//) return valid_ipv4(cidr) && ip == cidr
+      if (split(cidr, arr, /\//) != 2 || !valid_ipv4(arr[1]) || arr[2] !~ /^[0-9]+$/) return 0
       bits = arr[2] + 0
       if (bits < 0 || bits > 32) return 0
-      mask = bits == 0 ? 0 : 4294967296 - (2 ^ (32 - bits))
-      return and(ip2num(ip), mask) == and(ip2num(arr[1]), mask)
+      width = 2 ^ (32 - bits)
+      return int(ip2num(ip) / width) == int(ip2num(arr[1]) / width)
     }
     FNR == NR {
       if ($1 != "") external[++external_count]=$1
@@ -3195,18 +3200,46 @@ passwall_stable_repair_degraded_count() {
     echo 0
     return 0
   }
-  local section address
+  local section address now
   section="$(passwall_current_history_section)"
   address="$(passwall_current_address)"
+  now="$(date +%s 2>/dev/null || echo 0)"
   awk -F '\t' \
     -v section="$section" \
     -v address="$address" \
+    -v now="$now" -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
     -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" '
-    NR > 1 && $2 != "" && ((section != "" && $2 == section) || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {
-      if ($11 == "degraded" || ($9 + 0) < min_speed) count++
-      else count=0
+    # Identify the observation period by its scheduled start in router local time.
+    function period(t, d, hm, hour) {
+      split(strftime("%Y %m %d",t),d," ")
+      hm=strftime("%H%M",t)+0
+      if (hm < 905) { d[3]--; hour=21 }
+      else if (hm < 1505) hour=9
+      else if (hm < 2105) hour=15
+      else hour=21
+      return mktime(d[1] " " d[2] " " d[3] " " hour " 05 00 -1")
     }
-    END {print count + 0}
+    NR > 1 && $2 != "" && section != "" && address != "" && ($2 == section || section == "runtime_fallback") && $4 == address {
+      stamp=$1; gsub(/[-:]/," ",stamp)
+      t=mktime(stamp " -1")
+      if (t <= 0 || t > now || strftime("%Y-%m-%d %H:%M:%S",t) != $1) {
+        delete low; latest=0; next
+      }
+      p=period(t)
+      if ($9 !~ /^[0-9]+([.][0-9]+)?$/ || ($11 != "ok" && $11 != "degraded") || ($11 == "ok" && $9+0 >= min_speed)) {
+        low[p]=0
+      } else if (t-p <= 1800) {
+        # A delayed/manual low outside the half-hour collection window cannot fill a missed run.
+        if (!(p in low)) low[p]=1
+        if (t > latest) latest=t
+      }
+    }
+    END {
+      if (latest > 0 && now-latest <= max_age) {
+        for (p=period(now); p>0 && low[p]; p=period(p-1)) count++
+      }
+      print count+0
+    }
   ' "$PASSWALL_NODE_HISTORY_FILE"
 }
 
@@ -3262,82 +3295,195 @@ passwall_recent_low_resolved_ips() {
   ' | awk '!seen[$1]++'
 }
 
-passwall_real_qualified_ips() {
-  [ -s "$PASSWALL_NODE_HISTORY_FILE" ] || return 0
-  local recent_rows
+passwall_real_pass_diagnostics() {
+  local recent_rows now max_age
   recent_rows="${CFST_PASSWALL_REAL_PASS_RECENT_ROWS:-200}"
+  now="${1:-$(date +%s 2>/dev/null || echo 0)}"
+  max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}"
+  printf 'resolved_ip\tlatest_observed_at\tlatest_observed_epoch\tage_seconds\tspeed_MBps\thttp\tstatus\treason\n'
+  [ -s "$PASSWALL_NODE_HISTORY_FILE" ] || return 0
   tail -n "$recent_rows" "$PASSWALL_NODE_HISTORY_FILE" 2>/dev/null | awk -F '\t' \
+    -v now="$now" \
+    -v max_age="$max_age" \
     -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" '
-    $12 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
-      ip=$12
-      if (!(ip in seen)) order[++n]=ip
-      seen[ip]=1
-      speed[ip]=$9+0
-      http[ip]=$10
-      status[ip]=$11
+    function parse_epoch(value, parts, count, epoch) {
+      if (value !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return 0
+      count=split(value, parts, /[- :]/)
+      if (count != 6) return 0
+      epoch=mktime(parts[1] " " parts[2] " " parts[3] " " parts[4] " " parts[5] " " parts[6])
+      if (epoch <= 0 || strftime("%Y-%m-%d %H:%M:%S", epoch) != value) return 0
+      return epoch
     }
-    END {
-      for (i=1; i<=n; i++) {
-        ip=order[i]
-        if (http[ip] == "200" && status[ip] == "ok" && speed[ip] >= min_speed) print ip
+    $12 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {next}
+    {
+      ip=$12
+      row_epoch=parse_epoch($1)
+      seen[ip]=1
+      if (row_epoch <= 0) invalid_nr[ip]=NR
+      if (!(ip in latest_nr) || row_epoch > latest_epoch[ip]) {
+        conflict[ip]=0
+        latest_nr[ip]=NR
+        latest_epoch[ip]=row_epoch
+        latest_observed[ip]=$1
+        latest_speed[ip]=$9
+        latest_http[ip]=$10
+        latest_status[ip]=$11
+      } else if (row_epoch == latest_epoch[ip]) {
+        latest_nr[ip]=NR
+        if (latest_speed[ip] != $9 || latest_http[ip] != $10 || latest_status[ip] != $11) conflict[ip]=1
       }
     }
-  '
+    END {
+      OFS="\t"
+      for (ip in seen) {
+        epoch=latest_epoch[ip]+0
+        observed=latest_observed[ip]
+        age="unknown"
+        reason="invalid_timestamp"
+        if (invalid_nr[ip] > latest_nr[ip]) {
+          reason="invalid_timestamp"
+        } else if (epoch <= 0) {
+          reason="invalid_timestamp"
+        } else if ((now+0) <= 0) {
+          reason="clock_unavailable"
+        } else if (epoch > (now+0)) {
+          reason="future_timestamp"
+        } else {
+          age=(now+0)-epoch
+          if (age > (max_age+0)) reason="stale_timestamp"
+          else if (conflict[ip]) reason="conflicting_observation"
+          else if (latest_http[ip] != "200") reason="http_not_200"
+          else if (latest_status[ip] != "ok") reason="status_not_ok"
+          else if (latest_speed[ip] !~ /^[0-9]+([.][0-9]+)?$/ || (latest_speed[ip]+0) < (min_speed+0)) reason="speed_below_min"
+          else reason="qualified"
+        }
+        print ip, observed, epoch, age, latest_speed[ip], latest_http[ip], latest_status[ip], reason
+      }
+    }
+  ' | sort -t "$(printf '\t')" -k1,1
+}
+
+passwall_real_qualified_ips() {
+  passwall_real_pass_diagnostics | awk -F '\t' 'NR > 1 && $8 == "qualified" {print $1}'
+}
+
+passwall_stable_repair_current_rows() {
+  if [[ -n ${CFST_GUARD_REPAIR_CURRENT_FILE:-} ]]; then
+    cat -- "$CFST_GUARD_REPAIR_CURRENT_FILE"
+    return
+  fi
+  local name ip response
+  for name in $CF_RECORD_NAMES; do
+    # A second A record makes the slot ambiguous, even when its first IP looks valid.
+    if ! response=$(cf_api GET "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$name&per_page=2") ||
+       ! ip=$(jq -er --arg name "$name" 'select(.success == true and (.result | length) == 1 and
+         (.result_info.total_count // 1) == 1) | .result[0] | select(.name == $name and .type == "A") | .content' <<<"$response"); then
+      ip=unavailable
+    fi
+    printf '%s\t%s\n' "$name" "$ip"
+  done
+}
+
+passwall_stable_repair_gate_summary() {
+  passwall_stable_repair_evaluate summary "$1" "$2"
 }
 
 stable_repair_candidate_rows() {
-  [ -s "$CHAMPION_POOL_FILE" ] || return 0
-  local blocked_file qualified_file
-  blocked_file="$APP_DIR/passwall-stable-repair.blocked.tmp"
-  qualified_file="$APP_DIR/passwall-stable-repair.real-qualified.tmp"
-  {
-    passwall_stable_repair_quarantine_ips
-    passwall_recent_low_resolved_ips
-  } > "$blocked_file"
-  passwall_real_qualified_ips > "$qualified_file"
-  awk -F '\t' \
-    -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" \
-    -v blocked_file="$blocked_file" \
-    -v qualified_file="$qualified_file" \
-    -v require_real="${CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS:-1}" '
-    BEGIN {
-      while ((getline blocked_ip < blocked_file) > 0) {
-        gsub(/\r/, "", blocked_ip)
-        if (blocked_ip != "") blocked[blocked_ip]=1
-      }
-      close(blocked_file)
-      while ((getline qualified_ip < qualified_file) > 0) {
-        gsub(/\r/, "", qualified_ip)
-        if (qualified_ip != "") qualified[qualified_ip]=1
-      }
-      close(qualified_file)
-    }
-    NR == 1 {next}
-    $1 != "" && !($1 in blocked) && (require_real != "1" || ($1 in qualified)) && $9 == "stable" && $18 == "1" && ($4 + 0) >= min_speed {
-      ip[++n]=$1
-      stable_score[n]=$10+0
-      recent[n]=$4+0
-      best[n]=$2+0
-    }
-    END {
-      for (i=1; i<=n; i++) {
-        pick=i
-        for (j=i+1; j<=n; j++) {
-          if (stable_score[j] > stable_score[pick] || (stable_score[j] == stable_score[pick] && recent[j] > recent[pick]) || (stable_score[j] == stable_score[pick] && recent[j] == recent[pick] && best[j] > best[pick])) pick=j
-        }
-        tmp=ip[i]; ip[i]=ip[pick]; ip[pick]=tmp
-        tmp=stable_score[i]; stable_score[i]=stable_score[pick]; stable_score[pick]=tmp
-        tmp=recent[i]; recent[i]=recent[pick]; recent[pick]=tmp
-        tmp=best[i]; best[i]=best[pick]; best[pick]=tmp
-      }
-      for (i=1; i<=n; i++) print ip[i] "\t" stable_score[i] "\t" recent[i] "\t" best[i]
-    }
-  ' "$CHAMPION_POOL_FILE"
-  rm -f "$blocked_file" "$qualified_file"
+  passwall_stable_repair_evaluate rows "${1:-$(passwall_current_record_name)}" "${2:-}" "${3:-}"
 }
 
+passwall_stable_repair_evaluate() (
+  local mode="$1" target="$2" slots="$3" summary_out="${4:-}" pool="$CHAMPION_POOL_FILE" work now
+  work=$(mktemp -d "$APP_DIR/.stable-gate.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  now=$(date +%s) || return 1
+  if [[ -z $slots ]]; then
+    slots="$work/slots"
+    passwall_stable_repair_current_rows > "$slots" || : > "$slots"
+  fi
+  [[ -r $slots ]] || slots=/dev/null
+  [[ -e $pool ]] || pool=/dev/null
+  passwall_stable_repair_quarantine_ips > "$work/blocked" || return 1
+  passwall_recent_low_resolved_ips >> "$work/blocked" || return 1
+  passwall_real_pass_diagnostics "$now" > "$work/diagnostics" || return 1
+  awk -F '\t' -v target="$target" -v names="${CF_RECORD_NAMES:-}" -v now="$now" \
+    -v summary="$work/summary" -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
+    -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" \
+    -v require_real="${CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS:-1}" '
+    function ipv4(ip, a,i) {
+      if (split(ip,a,/[.]/) != 4) return 0
+      for (i=1;i<=4;i++) if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0 > 255) return 0
+      return 1
+    }
+    BEGIN {
+      OFS="\t"
+      n=split(names, configured, " ")
+      for (i=1;i<=n;i++) expected[configured[i]]=1
+    }
+    FILENAME == ARGV[1] {blocked[$1]=1; next}
+    FILENAME == ARGV[2] {
+      if (FNR > 1) {real[$1]=$8; reasons[$8]++; history++}
+      next
+    }
+    FILENAME == ARGV[3] {
+      if (FNR == 1 && $1 == "name" && $2 == "ip") next
+      if (!($1 in expected) || ++record_count[$1] != 1 || NF != 2 || !ipv4($2)) bad_slots=1
+      slot[$1]=$2
+      if ($1 != target) occupied[$2]=1
+      next
+    }
+    FNR > 1 && $1 != "" {
+      pool_rows++
+      if ($1 in rows) {
+        duplicate_rows++
+        if (rows[$1] != $0) conflict[$1]=1
+      } else rows[$1]=$0
+    }
+    END {
+      known=(target in expected) && !bad_slots
+      for (name in expected) if (record_count[name] != 1) known=0
+      for (ip in rows) {
+        if (!ipv4(ip) || (ip in conflict) || (ip in blocked)) continue
+        unblocked++
+        if (!known) continue
+        if (ip == slot[target]) {current++; continue}
+        if (ip in occupied) {other++; continue}
+        unoccupied++
+        split(rows[ip], f, FS)
+        stamp=f[7]; gsub(/[-:]/," ",stamp); epoch=mktime(stamp)
+        if (epoch <= 0 || strftime("%Y-%m-%d %H:%M:%S",epoch) != f[7] || epoch > now || now-epoch > max_age) {expired++; continue}
+        if (require_real == "1" && real[ip] != "qualified") continue
+        after_real++
+        if (f[9] != "stable") continue
+        stable++
+        if (f[18] != "1") continue
+        ready++
+        if (f[4] !~ /^[0-9]+([.][0-9]+)?$/ || f[4]+0 < min_speed+0) continue
+        final++
+        print ip, f[10]+0, f[4]+0, f[2]+0
+      }
+      printf "pool_rows=%d;duplicate_rows=%d;unblocked=%d;occupancy_known=%d", pool_rows, duplicate_rows, unblocked, known > summary
+      printf ";current_ip=%d;occupied_other_slots=%d;unoccupied=%d;champion_time_rejected=%d", current, other, unoccupied, expired > summary
+      printf ";after_real_gate=%d;stable=%d;promotion_ready=%d;speed_ok=%d;final=%d", after_real, stable, ready, final, final > summary
+      printf ";real_history_ips=%d;real_qualified=%d", history,reasons["qualified"] > summary
+      if (!history) printf ";real_no_history=1" > summary
+      for (r in reasons) if (r != "qualified") printf ";real_%s=%d", r,reasons[r] > summary
+      print "" > summary
+    }
+  ' "$work/blocked" "$work/diagnostics" "$slots" "$pool" > "$work/rows" || return 1
+  if [[ $mode == audit ]]; then
+    cat "$work/summary" "$work/diagnostics"
+    return
+  fi
+  mv -f -- "$work/diagnostics" "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" || return 1
+  if [[ -n $summary_out ]]; then cp -- "$work/summary" "$summary_out" || return 1; fi
+  if [[ $mode == summary ]]; then cat "$work/summary"; else
+    LC_ALL=C sort -t $'\t' -k2,2nr -k3,3nr -k4,4nr -k1,1 "$work/rows"
+  fi
+)
+
 passwall_stable_repair_plan_rows() {
-  local target_name current_file current_ip candidate_file candidate stable_count
+  local target_name current_file current_ip candidate_file candidate stable_count summary_file gate_counts
   printf 'name\tcurrent_ip\tdesired_ip\taction\treason\n'
   target_name="$(passwall_current_record_name)"
   [ -n "$target_name" ] || {
@@ -3367,28 +3513,36 @@ EOF
 
   current_file="$APP_DIR/passwall-stable-repair.current.tsv"
   candidate_file="$APP_DIR/passwall-stable-repair.candidates.tsv"
-  guard_repair_current_rows > "$current_file"
-  current_ip="$(awk -F '\t' -v name="$target_name" '$1 == name {print $2; found=1} END{if(!found) print "missing"}' "$current_file")"
-  stable_repair_candidate_rows > "$candidate_file"
+  summary_file="$APP_DIR/passwall-stable-repair.gates.tmp"
+  passwall_stable_repair_current_rows > "$current_file" || : > "$current_file"
+  if ! stable_repair_candidate_rows "$target_name" "$current_file" "$summary_file" > "$candidate_file"; then
+    printf '%s\tunknown\tunknown\tblocked_gate_error\tcandidate_evaluation_failed\n' "$target_name"
+    rm -f "$current_file" "$candidate_file" "$summary_file"
+    return 0
+  fi
+  gate_counts=$(cat "$summary_file")
+  if [[ ";$gate_counts;" != *';occupancy_known=1;'* ]]; then
+    printf '%s\tunknown\tunknown\tblocked_unknown_occupancy\tgate_counts=%s\n' "$target_name" "$gate_counts"
+    rm -f "$current_file" "$candidate_file" "$summary_file"
+    return 0
+  fi
+  current_ip=$(awk -F '\t' -v name="$target_name" '$1 == name {print $2}' "$current_file")
   stable_count="$(wc -l < "$candidate_file" 2>/dev/null | tr -d ' ')"
   [ -n "$stable_count" ] || stable_count=0
   if [ "$stable_count" -lt "${CFST_PASSWALL_STABLE_REPAIR_MIN_STABLE:-3}" ]; then
-    printf '%s\t%s\t%s\tblocked_insufficient_stable_pool\tstable_candidates=%s min_required=%s\n' \
-      "$target_name" "$current_ip" "$current_ip" "$stable_count" "${CFST_PASSWALL_STABLE_REPAIR_MIN_STABLE:-3}"
-    rm -f "$current_file" "$candidate_file"
+    printf '%s\t%s\t%s\tblocked_insufficient_stable_pool\tstable_candidates=%s min_required=%s gate_counts=%s\n' \
+      "$target_name" "$current_ip" "$current_ip" "$stable_count" "${CFST_PASSWALL_STABLE_REPAIR_MIN_STABLE:-3}" "$gate_counts"
+    rm -f "$current_file" "$candidate_file" "$summary_file"
     return 0
   fi
 
-  candidate="$(awk -F '\t' -v current="$current_ip" '$1 != current {print $1; found=1; exit} END{if(!found) exit 1}' "$candidate_file" 2>/dev/null || true)"
-  [ -n "$candidate" ] || candidate="$(awk -F '\t' 'NR == 1 {print $1}' "$candidate_file")"
+  candidate="$(awk -F '\t' 'NR == 1 {print $1; exit}' "$candidate_file")"
   if [ -z "$candidate" ]; then
     printf '%s\t%s\t%s\tblocked_no_stable_candidate\tstable_pool_empty\n' "$target_name" "$current_ip" "$current_ip"
-  elif [ "$candidate" = "$current_ip" ]; then
-    printf '%s\t%s\t%s\tok\tcurrent_already_best_stable\n' "$target_name" "$current_ip" "$candidate"
   else
     printf '%s\t%s\t%s\tupdate\tpasswall_degraded_use_stable_pool\n' "$target_name" "$current_ip" "$candidate"
   fi
-  rm -f "$current_file" "$candidate_file"
+  rm -f "$current_file" "$candidate_file" "$summary_file"
 }
 
 passwall_stable_repair_update_count() {
@@ -3422,7 +3576,16 @@ passwall_stable_repair_command() {
   printf 'apply=%s\n' "${CFST_PASSWALL_STABLE_REPAIR_APPLY:-0}"
   printf 'degraded_count_required=%s\n' "${CFST_PASSWALL_STABLE_REPAIR_DEGRADED_COUNT:-2}"
   printf 'min_stable_candidates=%s\n' "${CFST_PASSWALL_STABLE_REPAIR_MIN_STABLE:-3}"
+  printf 'real_pass_max_age_seconds=%s\n' "${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}"
   passwall_stable_repair_plan_rows | tee "$PASSWALL_STABLE_REPAIR_REPORT_FILE"
+  local gate_counts
+  gate_counts="$(awk -F '\t' 'NR > 1 && $5 ~ /gate_counts=/ {sub(/^.*gate_counts=/, "", $5); print $5; exit}' "$PASSWALL_STABLE_REPAIR_REPORT_FILE")"
+  printf 'gate_counts=%s\n' "${gate_counts:-not_blocked_by_pool_size}"
+  if awk -F '\t' 'NR > 1 && ($4 == "update" || $5 ~ /gate_counts=/) {ran=1} END {exit !ran}' "$PASSWALL_STABLE_REPAIR_REPORT_FILE"; then
+    printf 'real_pass_diagnostics=%s\n' "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE"
+  else
+    printf 'real_pass_diagnostics=not_evaluated\n'
+  fi
   local updates
   updates="$(passwall_stable_repair_update_count)"
   printf 'updates=%s\n' "$updates"
@@ -4635,6 +4798,18 @@ main() {
   esac
   need_cmd curl
   case "${1:-run}" in
+    passwall-stable-pool-audit)
+      need_cmd awk
+      need_cmd jq
+      passwall_stable_repair_evaluate audit "$(passwall_current_record_name)" "${CFST_GUARD_REPAIR_CURRENT_FILE:-}"
+      return
+      ;;
+    passwall-node-check)
+      need_cmd awk
+      need_cmd jq
+      passwall_node_check_command
+      return
+      ;;
     external-candidate-check)
       need_cmd awk
       need_cmd sed
@@ -4674,7 +4849,6 @@ main() {
     observation-report) observation_report_command ;;
     guard-repair) guard_repair_command ;;
     emergency-refresh) emergency_refresh_command ;;
-    passwall-node-check) passwall_node_check_command ;;
     passwall-node-topology) passwall_node_topology_command ;;
     passwall-node-degradation) passwall_node_degradation_command ;;
     passwall-node-benchmark) passwall_node_benchmark_command ;;

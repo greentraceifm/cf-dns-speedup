@@ -2,13 +2,15 @@
 param(
     [Parameter(ParameterSetName='Status')][switch]$Status,
     [Parameter(Mandatory, ParameterSetName='SelfTest')][switch]$SelfTest,
-    [Parameter(Mandatory, ParameterSetName='Deploy')][switch]$DeploySidecar
+    [Parameter(Mandatory, ParameterSetName='Deploy')][switch]$DeploySidecar,
+    [Parameter(Mandatory, ParameterSetName='Reader')][switch]$DeployReader
 )
 
 $operation = switch ($PSCmdlet.ParameterSetName) {
     'Status'   { '--status' }
     'SelfTest' { '--self-test' }
     'Deploy'   { '--deploy-sidecar' }
+    'Reader'   { '--deploy-reader' }
 }
 $identity = Join-Path $env:USERPROFILE '.ssh\openclaw_ubuntu_20261003'
 $knownHosts = Join-Path $env:USERPROFILE '.ssh\known_hosts'

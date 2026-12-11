@@ -43,4 +43,24 @@ CFST_PASSWALL_PATH_AUDIT_MIN_BYTES=20000000
 passwall_path_audit_command >/dev/null
 awk -F '\t' 'NR==2 && $3=="200" && $8=="failed" {ok=1} END{exit ok?0:1}' "$PASSWALL_PATH_AUDIT_REPORT_FILE" \
   || { echo "short successful response was incorrectly accepted as a complete throughput sample" >&2; exit 1; }
+CFST_PASSWALL_NODE_TEST_URL='https://example.test/download?bytes=5242880'
+curl() {
+  local arg
+  for arg in "$@"; do [[ $arg != -k ]] || return 60; done
+  printf '200\t0.500000\t%s' "$sample_bytes"
+  return "$sample_rc"
+}
+sample_bytes=5242880 sample_rc=0
+[[ $(passwall_measure_current_node current) == $'5242880\t0.500000\t10485760\t10.00\t200' ]]
+sample_bytes=1048576
+[[ $(passwall_measure_current_node current) == $'1048576\t0.500000\t0\t0.00\t200' ]]
+sample_rc=18
+[[ $(passwall_measure_current_node current) == $'0\t0\t0\t0.00\t000' ]]
+nslookup() { printf '%s\n' 'Server: local' 'Address: 192.168.1.254' "$answer"; }
+answer=''
+[[ -z $(passwall_resolve_ipv4 auto.example.test) ]]
+answer=$'Name: auto.example.test\nAddress: 104.17.1.1'
+[[ $(passwall_resolve_ipv4 auto.example.test) == '104.17.1.1' ]]
+answer+=$'\nAddress: 104.17.1.2'
+[[ -z $(passwall_resolve_ipv4 auto.example.test) ]]
 echo "PassWall path audit test passed"

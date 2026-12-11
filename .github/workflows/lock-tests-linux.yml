@@ -76,3 +76,11 @@ jobs:
           bash -n tools/cfip-110-maintenance-on-openclaw.sh
           bash tools/cfip-110-root-maintenance-bootstrap.sh --self-test
           bash tests/test-cfip-110-root-maintenance-static.sh
+
+      - name: Test isolated .110 reader and channel upgrade
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash -n tests/test-cfip-110-reader-upgrade-linux.sh
+          bash tests/test-cfip-110-reader-upgrade-linux.sh
+          bash tests/test-cfip-110-sudo-linux.sh

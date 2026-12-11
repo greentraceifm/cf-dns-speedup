@@ -40,3 +40,15 @@
 3. 重跑 `-Status` 和 `-SelfTest`。替换备份见 `/var/backups/cfip-root-maintenance/deploy-*`。替换后检查失败时恢复原文件；若出现 `ROLLBACK_FAILED`，保留输出中的备份目录供管理员恢复。
 
 如遇 `Permission denied (publickey)`，检查是否已完成一次性注册、公钥与 `.140` 身份是否匹配。主机密钥异常时，在控制台核验指纹。操作窗口内服务或锁忙时，等待任务结束。现有只读审计和 VM36 定时导入继续使用原入口。
+
+## 备用读取器发布
+
+2026-12-10 复核时，线上入口仍使用 `650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8`，可执行 `status`、`self-test`、`deploy-sidecar`。`-Status` 返回 UID 0 表示该固定命令以 root 运行。升级后的入口会另外输出 `CFIP_ROOT_CHANNEL_DEPLOY_READER=supported`。
+
+1. 发布前核对维护包的完整提交、SHA256 和对应 Linux 回归结果。批准清单 `sidecar/approved-reader-release.txt` 的三行依次是读取器源文件所在提交、目标文件 SHA256 与文件名、允许替换的上一版 SHA256。入口内还固定校验清单摘要 `7da66a1af8722f399e0433264ec72d4ec567e2ed61ffb01e30f710f7b153ea67`；清单内容发生未经审核的变化时会在下载后立即拒绝，不会取得 Sidecar 锁或改写文件。发布清单属于生产发布权限，应按代码发布流程审核。
+2. 首次扩展由 `.110` 已有管理员控制台对核验过摘要的 bootstrap 执行 `bash /root/cfip-110-root-maintenance-bootstrap.sh upgrade-channel`。这一步只替换分派脚本，保留 SSH 授权与 sudoers，执行 `status`、`self-test`。保存输出的备份路径和 `CFIP_ROOT_CHANNEL_UPGRADE=PASS`。在 `.140` 安装同一审核提交的 `tools/cfip-110-maintenance-on-openclaw.sh`，保留 `ubuntu:ubuntu`、模式 `0700` 和前一版备份。维护端再执行 `-Status` 和 `-SelfTest`。
+3. 在自然任务结束后选空闲窗口发布。先确认 timer 为 `active/enabled`、Sidecar 空闲、上次自然采集成功，并避开北京时间 03:30 启动窗口及实际运行时段。维护端执行 `tools/Invoke-Cfip110RootMaintenance.ps1 -DeployReader`。命令在 `.110` 内部校验依赖与批准清单，共用 Sidecar 的运行锁，只原子替换 `/usr/local/libexec/cfip-sidecar/read-cfip-reserve-export`。遇到未知旧摘要、锁竞争或缺失导出，按错误返回处理。
+4. 首次替换应返回 `CFIP_READER_DEPLOY=PASS`、备份目录和批准 SHA256。重复部署应返回 `already_current`。检查固定入口状态，以及 VM36 用既有导出身份读取正式和备用 TSV 的退出码、表头和摘要。备用表可只有 15 列表头，零行记为 `no_candidates`。自然报告时间及 `.110` 文件时间用于核对其新鲜度。
+5. 替换后如后验失败，程序从 `CFIP_READER_ROLLBACK` 指出的备份恢复旧文件并核对字节、属主与模式。若出现 `ROLLBACK_FAILED`，暂停发布，由原管理员使用保留的备份恢复对应文件，再核对摘要和固定入口状态。恢复旧 wrapper 时使用 `CFIP_CHANNEL_BACKUP` 对应目录的 `wrapper`。已经验证过的 SSH 入口保留原授权。
+
+固定入口升级一次后，后续同一读取器按第 1、3、4 步发布。VM36 的备用导入开关和真实路径候选资格分别验收。

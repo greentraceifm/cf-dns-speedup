@@ -23,6 +23,7 @@ APP=/opt/cfip-sidecar
 RUN=/run/cfip-sidecar
 BACKUPS=/var/backups/cfip-root-maintenance
 REPO=https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup
+READER_MANIFEST_SHA256=7da66a1af8722f399e0433264ec72d4ec567e2ed61ffb01e30f710f7b153ea67
 files=(cfip-sidecar.sh export-reserve-candidates.py)
 
 die() { printf 'CFIP_ROOT_CHANNEL_ERROR=%s\n' "$1" >&2; exit 1; }
@@ -53,6 +54,75 @@ fetch() {
   curl -q --fail --silent --show-error --proto '=https' --connect-timeout 5 --max-time 25 \
     --max-filesize "$3" --output "$2" "$REPO/$1"
   [[ -s $2 && $(stat -c %s "$2") -le $3 ]] || die invalid_download_size
+}
+deploy_reader() (
+  local dir=/usr/local/libexec/cfip-sidecar name=read-cfip-reserve-export
+  local export_dir=/var/lib/cfip-sidecar-export
+  local export_file=$export_dir/reserve-candidates.latest.tsv
+  local dest=$dir/$name stage backup='' replacing=0 rc hash release path current previous cmd
+  local -a manifest
+  for cmd in curl flock runuser systemctl sha256sum stat cmp mv cp chmod rm grep cut mktemp sh awk cat head tr wc; do
+    command -v "$cmd" >/dev/null || die "missing_dependency_$cmd"
+  done
+  for path in /usr /usr/local /usr/local/libexec "$dir" /var /var/backups "$BACKUPS" /run "$RUN" /var/lib "$export_dir" /etc /etc/cfip-sidecar; do
+    [[ -d $path ]] || die missing_directory; protected "$path"
+  done
+  [[ -f /etc/cfip-sidecar/sidecar.env ]] || die missing_sidecar_config
+  protected /etc/cfip-sidecar/sidecar.env
+  [[ -f $BACKUPS/upgrade.lock && ! -L $BACKUPS/upgrade.lock ]] || die unsafe_upgrade_lock
+  protected "$BACKUPS/upgrade.lock"
+  exec 8<"$BACKUPS/upgrade.lock"; flock -sn 8 || die upgrade_busy
+  [[ -f $dest && -x $dest ]] || die missing_reader; protected "$dest"
+  check_systemd
+  stage=$(mktemp -d "$dir/.reader-XXXXXXXX")
+  cleanup_reader() {
+    rc=$?; trap - EXIT HUP INT TERM
+    if (( replacing )); then
+      if ! cp -p -- "$backup/$name" "$stage/restore" || ! mv -T -- "$stage/restore" "$dest" || ! cmp -s "$dest" "$backup/$name" \
+        || [[ $(stat -c %u:%g:%a -- "$dest") != "$(stat -c %u:%g:%a -- "$backup/$name")" ]]; then
+        printf 'CFIP_READER_ROLLBACK_FAILED=%s\n' "$backup" >&2; exit 1
+      fi
+      printf 'CFIP_READER_ROLLBACK=%s\n' "$backup" >&2
+    fi
+    rm -rf -- "$stage"; exit "$rc"
+  }
+  trap cleanup_reader EXIT; trap 'exit 1' HUP INT TERM
+  fetch main/sidecar/approved-reader-release.txt "$stage/manifest" 256
+  [[ $(sha256sum "$stage/manifest" | cut -d' ' -f1) == "$READER_MANIFEST_SHA256" ]] || die reader_manifest_digest_mismatch
+  mapfile -t manifest <"$stage/manifest"
+  [[ ${#manifest[@]} == 3 && ${manifest[0]} =~ ^[0-9a-f]{40}$ && ${manifest[2]} =~ ^previous_sha256=[0-9a-f]{64}$ ]] || die invalid_reader_manifest
+  previous=${manifest[2]#previous_sha256=}
+  release=${manifest[0]}; hash=${manifest[1]%% *}
+  [[ $hash =~ ^[0-9a-f]{64}$ && ${manifest[1]} == "$hash  $name.sh" ]] || die invalid_reader_manifest
+  fetch "$release/sidecar/$name.sh" "$stage/new" 32768
+  [[ $(sha256sum "$stage/new" | cut -d' ' -f1) == "$hash" ]] || die reader_digest_mismatch
+  sh -n "$stage/new"; chmod 0755 "$stage/new"
+  lock_sidecar
+  [[ -f $export_file ]] || die missing_reserve_export; protected "$export_file"
+  current=$(sha256sum "$dest" | cut -d' ' -f1)
+  if [[ $current != "$hash" ]]; then
+    [[ $current == "$previous" ]] || die unrecognized_reader
+    backup=$(mktemp -d "$BACKUPS/reader-XXXXXXXX"); cp -p -- "$dest" "$backup/$name"
+    replacing=1; mv -T -- "$stage/new" "$dest"
+  fi
+  protected "$dest"
+  [[ $(stat -c %a -- "$dest") == 755 && $(sha256sum "$dest" | cut -d' ' -f1) == "$hash" ]] || die reader_metadata_or_digest_mismatch
+  runuser -u ollama -- "$dest" | cmp -s - "$export_file" || die reader_postcheck_failed
+  check_systemd
+  [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
+  replacing=0
+  if [[ -n $backup ]]; then printf 'CFIP_READER_DEPLOY=PASS\nCFIP_READER_BACKUP=%s\n' "$backup"; else echo CFIP_READER_DEPLOY=already_current; fi
+  printf 'CFIP_READER_RELEASE=%s\nCFIP_READER_SHA256=%s\n' "$release" "$hash"
+)
+lock_sidecar() {
+  [[ -r /etc/cfip-sidecar/sidecar.env ]] || die missing_sidecar_config
+  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?SIDECAR_RUN_DIR=' /etc/cfip-sidecar/sidecar.env; then
+    grep -Eq '^SIDECAR_RUN_DIR=/run/cfip-sidecar$' /etc/cfip-sidecar/sidecar.env || die unsupported_run_dir
+    [[ $(grep -Ec '^[[:space:]]*(export[[:space:]]+)?SIDECAR_RUN_DIR=' /etc/cfip-sidecar/sidecar.env) == 1 ]] || die ambiguous_run_dir
+  fi
+  protected "$RUN"; [[ ! -L $RUN/sidecar.lock && ( ! -e $RUN/sidecar.lock || -f $RUN/sidecar.lock ) ]] || die unsafe_lock
+  exec 9>>"$RUN/sidecar.lock"; flock -n 9 || die sidecar_busy
+  [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
 }
 deploy() (
   check_files
@@ -88,14 +158,7 @@ deploy() (
   done
   syntax "$stage"
   # Use the same inode as the observation job. Refuse unknown local overrides.
-  [[ -r /etc/cfip-sidecar/sidecar.env ]] || die missing_sidecar_config
-  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?SIDECAR_RUN_DIR=' /etc/cfip-sidecar/sidecar.env; then
-    grep -Eq '^SIDECAR_RUN_DIR=/run/cfip-sidecar$' /etc/cfip-sidecar/sidecar.env || die unsupported_run_dir
-    [[ $(grep -Ec '^[[:space:]]*(export[[:space:]]+)?SIDECAR_RUN_DIR=' /etc/cfip-sidecar/sidecar.env) == 1 ]] || die ambiguous_run_dir
-  fi
-  protected "$RUN"; [[ ! -L $RUN/sidecar.lock ]] || die unsafe_lock
-  exec 9>>"$RUN/sidecar.lock"; flock -n 9 || die sidecar_busy
-  [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
+  lock_sidecar
   printf 'CFIP_ROOT_CHANNEL_RELEASE=%s\n' "$release"
   if cmp -s "$stage/${files[0]}" "$APP/${files[0]}" && cmp -s "$stage/${files[1]}" "$APP/${files[1]}"; then
     printf 'CFIP_ROOT_CHANNEL_DEPLOY=already_current\n'; exit 0
@@ -111,22 +174,89 @@ deploy() (
 case ${SSH_ORIGINAL_COMMAND:-} in
   'cfip-root-maintenance-v1 status')
     check_files; printf 'CFIP_ROOT_CHANNEL=active\nCFIP_ROOT_CHANNEL_UID=%s\n' "$(id -u)"
+    printf 'CFIP_ROOT_CHANNEL_DEPLOY_READER=supported\n'
     sha256sum "$0" "$APP/${files[0]}" "$APP/${files[1]}"
     systemctl show -p ActiveState -p Result -p ExecMainStatus cfip-sidecar.service
     systemctl show -p ActiveState -p UnitFileState cfip-sidecar.timer ;;
   'cfip-root-maintenance-v1 self-test')
     check_files; check_systemd; syntax "$APP"; printf 'CFIP_ROOT_CHANNEL_SELFTEST=PASS\n' ;;
   'cfip-root-maintenance-v1 deploy-sidecar') deploy </dev/null ;;
+  'cfip-root-maintenance-v1 deploy-reader') deploy_reader </dev/null ;;
   *) die unsupported_command ;;
 esac
 WRAPPER_BODY
 }
 
+channel_directory() {
+  local p=$1 mode
+  [[ -d $p && ! -L $p && $(stat -c %u:%g -- "$p") == 0:0 ]] || return 1
+  mode=$(stat -c %a -- "$p"); (( (8#$mode & 022) == 0 ))
+}
+
+lock_channel() {
+  local operation=$1 p mode lock_file=$BACKUPS/upgrade.lock
+  [[ $(id -u) == 0 && $(hostname -s) == ollama-server ]] || { echo CFIP_READER_CHANNEL_BLOCKED=wrong_host_or_user >&2; exit 1; }
+  for p in /usr /usr/local /usr/local/sbin /var /var/backups; do
+    channel_directory "$p" || { echo CFIP_READER_CHANNEL_BLOCKED=unsafe_directory >&2; exit 1; }
+  done
+  if [[ $operation == install && ! -e $BACKUPS && ! -L $BACKUPS ]]; then
+    mkdir -m 0700 -- "$BACKUPS" || [[ -d $BACKUPS ]]
+  fi
+  channel_directory "$BACKUPS" || { echo CFIP_READER_CHANNEL_BLOCKED=unsafe_directory >&2; exit 1; }
+  [[ ! -L $lock_file && ( ! -e $lock_file || -f $lock_file ) ]] || { echo CFIP_READER_CHANNEL_BLOCKED=unsafe_upgrade_lock >&2; exit 1; }
+  if [[ -e $lock_file ]]; then
+    [[ $(stat -c %u:%g -- "$lock_file") == 0:0 ]] || { echo CFIP_READER_CHANNEL_BLOCKED=unsafe_upgrade_lock_owner >&2; exit 1; }
+    mode=$(stat -c %a -- "$lock_file"); (( (8#$mode & 022) == 0 )) || { echo CFIP_READER_CHANNEL_BLOCKED=unsafe_upgrade_lock_permissions >&2; exit 1; }
+  fi
+  exec 8>>"$lock_file"; flock -n 8 || { echo CFIP_READER_CHANNEL_BLOCKED=upgrade_busy >&2; exit 1; }
+}
+
+# Upgrade only the already registered dispatcher. Keep its SSH key and sudo rule intact.
+upgrade_channel() (
+  local mode current backup='' replacing=0 stage cmd
+  for cmd in runuser sudo flock sha256sum stat cmp mv cp chmod rm cut mktemp cat bash env python3 systemctl; do
+    command -v "$cmd" >/dev/null || { printf 'CFIP_READER_CHANNEL_BLOCKED=missing_dependency_%s\n' "$cmd" >&2; exit 1; }
+  done
+  lock_channel upgrade
+  [[ -f $WRAPPER && ! -L $WRAPPER && -x $WRAPPER && $(stat -c %u:%g -- "$WRAPPER") == 0:0 ]] || exit 1
+  mode=$(stat -c %a -- "$WRAPPER"); (( (8#$mode & 022) == 0 )) || exit 1
+  stage=$(mktemp -d /usr/local/sbin/.cfip-wrapper-XXXXXXXX)
+  cleanup_upgrade() {
+    local rc=$?; trap - EXIT HUP INT TERM
+    if (( replacing )); then
+      if ! cp -p -- "$backup/wrapper" "$stage/restore" || ! mv -T -- "$stage/restore" "$WRAPPER" \
+        || ! cmp -s "$WRAPPER" "$backup/wrapper" \
+        || [[ $(stat -c %u:%g:%a -- "$WRAPPER") != "$(stat -c %u:%g:%a -- "$backup/wrapper")" ]]; then
+        printf 'CFIP_CHANNEL_ROLLBACK_FAILED=%s\n' "$backup" >&2; exit 1
+      fi
+      printf 'CFIP_CHANNEL_ROLLBACK=%s\n' "$backup" >&2
+    fi
+    rm -rf -- "$stage"; exit "$rc"
+  }
+  trap cleanup_upgrade EXIT; trap 'exit 1' HUP INT TERM
+  wrapper_body >"$stage/new"; bash -n "$stage/new"; chmod 0755 "$stage/new"
+  if ! cmp -s "$stage/new" "$WRAPPER"; then
+    current=$(sha256sum "$WRAPPER" | cut -d' ' -f1)
+    [[ $current == 650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8 ]] || { echo CFIP_READER_CHANNEL_BLOCKED=unrecognized_wrapper >&2; exit 1; }
+    backup=$(mktemp -d "$BACKUPS/upgrade-XXXXXXXX"); cp -p -- "$WRAPPER" "$backup/wrapper"
+    replacing=1; mv -T -- "$stage/new" "$WRAPPER"
+  fi
+  [[ $(stat -c %u:%g:%a -- "$WRAPPER") == 0:0:755 ]] || { echo CFIP_READER_CHANNEL_BLOCKED=wrapper_metadata_mismatch >&2; exit 1; }
+  for op in status self-test; do
+    runuser -u ollama -- env SSH_ORIGINAL_COMMAND="cfip-root-maintenance-v1 $op" /usr/bin/sudo -n "$WRAPPER"
+  done
+  replacing=0
+  [[ -z $backup ]] || printf 'CFIP_CHANNEL_BACKUP=%s\n' "$backup"
+  echo CFIP_ROOT_CHANNEL_UPGRADE=PASS
+)
+
 install_channel() (
-  [[ $(id -u) == 0 ]] || { echo CFIP_ROOT_CHANNEL_BLOCKED=root_required >&2; exit 1; }
-  for cmd in runuser visudo ssh-keygen curl flock python3 systemctl; do command -v "$cmd" >/dev/null; done
-  install -d -o root -g root -m 0700 "$BACKUPS"
+  for cmd in runuser visudo sudo ssh-keygen curl flock python3 systemctl; do command -v "$cmd" >/dev/null; done
+  lock_channel install
+  for path in /etc /etc/sudoers.d; do channel_directory "$path" || exit 1; done
+  local fresh=0 backup key_result
   backup=$(mktemp -d "$BACKUPS/bootstrap-XXXXXXXX")
+  trap 'rm -rf -- "$backup"' EXIT
   wrapper_body >"$backup/new-wrapper"; bash -n "$backup/new-wrapper"
   command_line="from=\"192.168.1.140\",restrict,command=\"/usr/bin/sudo -n $WRAPPER\" $MAINT_PUBLIC_KEY"
   # Read and change the user's SSH file as that user, never with root filesystem privileges.
@@ -134,30 +264,35 @@ install_channel() (
   printf '%s\n' "Defaults!$WRAPPER env_keep += \"SSH_ORIGINAL_COMMAND\"" "Defaults!$WRAPPER !use_pty" \
     "ollama ALL=(root) NOPASSWD: $WRAPPER \"\"" >"$backup/new-sudoers"
   visudo -cf "$backup/new-sudoers" >/dev/null
-  for path in "$WRAPPER" "$SUDOERS"; do
-    [[ ! -L $path ]] || exit 1
-    [[ ! -e $path ]] || cp -p -- "$path" "$backup/$(basename "$(dirname "$path")")-old"
-  done
+  if [[ ! -e $WRAPPER && ! -L $WRAPPER && ! -e $SUDOERS && ! -L $SUDOERS ]]; then
+    fresh=1
+  elif [[ -L $WRAPPER || ! -f $WRAPPER || -L $SUDOERS || ! -f $SUDOERS ]] ||
+    [[ $(stat -c %u:%g:%a -- "$WRAPPER") != 0:0:755 || $(stat -c %u:%g:%a -- "$SUDOERS") != 0:0:440 ]] ||
+    ! cmp -s "$backup/new-wrapper" "$WRAPPER" || ! cmp -s "$backup/new-sudoers" "$SUDOERS"; then
+    echo CFIP_ROOT_CHANNEL_BLOCKED=unrecognized_installation >&2; exit 1
+  fi
   rollback() {
     rc=$?; trap - EXIT HUP INT TERM
-    if (( rc )); then
-      for path in "$WRAPPER" "$SUDOERS"; do
-        old="$backup/$(basename "$(dirname "$path")")-old"
-        if [[ -f $old ]]; then cp -p -- "$old" "$path"; else rm -f -- "$path"; fi
-      done
+    if (( rc && fresh )); then
+      rm -f -- "$SUDOERS" "$WRAPPER" || { echo CFIP_ROOT_CHANNEL_BOOTSTRAP_ROLLBACK_FAILED >&2; exit 1; }
       printf 'CFIP_ROOT_CHANNEL_BOOTSTRAP_ROLLBACK=%s\n' "$backup" >&2
+    elif (( rc )); then
+      rm -rf -- "$backup"
     fi
     exit "$rc"
   }
   trap rollback EXIT; trap 'exit 1' HUP INT TERM
-  install -o root -g root -m 0755 "$backup/new-wrapper" "$WRAPPER"
-  install -o root -g root -m 0440 "$backup/new-sudoers" "$SUDOERS"; visudo -c >/dev/null
+  if (( fresh )); then
+    install -o root -g root -m 0755 "$backup/new-wrapper" "$WRAPPER"
+    install -o root -g root -m 0440 "$backup/new-sudoers" "$SUDOERS"
+  fi
+  visudo -c >/dev/null
   for op in status self-test; do
     runuser -u ollama -- env SSH_ORIGINAL_COMMAND="cfip-root-maintenance-v1 $op" \
       /usr/bin/sudo -n "$WRAPPER" >/dev/null
   done
   # Last mutation is atomic. On a refusal the original SSH file stays in place.
-  runuser -u ollama -- python3 -I - "$AUTH" "$command_line" <<'PY'
+  key_result=$(runuser -u ollama -- python3 -I - "$AUTH" "$command_line" <<'PY'
 import os, pathlib, stat, sys, tempfile
 path = pathlib.Path(sys.argv[1]); key = sys.argv[2].encode('ascii')
 if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.getuid():
@@ -183,11 +318,19 @@ finally:
     pathlib.Path(tmp).unlink(missing_ok=True)
 print('CFIP_ROOT_CHANNEL_KEY=installed')
 PY
+  )
   trap - EXIT HUP INT TERM
-  printf 'CFIP_ROOT_CHANNEL_INSTALL=PASS\nCFIP_ROOT_CHANNEL_BACKUP=%s\nCFIP_ROOT_CHANNEL_RESTARTED=0\n' "$backup"
+  printf '%s\n' "$key_result"
+  if [[ $fresh == 0 && $key_result == CFIP_ROOT_CHANNEL_KEY=already_present ]]; then
+    rm -rf -- "$backup"
+  else
+    printf 'CFIP_ROOT_CHANNEL_BACKUP=%s\n' "$backup"
+  fi
+  printf 'CFIP_ROOT_CHANNEL_INSTALL=PASS\nCFIP_ROOT_CHANNEL_RESTARTED=0\n'
 )
 case ${1:-} in
   --self-test) wrapper_body | bash -n; printf 'CFIP_ROOT_CHANNEL_BOOTSTRAP_SELFTEST=PASS\n' ;;
+  upgrade-channel) upgrade_channel ;;
   install) install_channel ;;
   *) exit 64 ;;
 esac

@@ -3,6 +3,23 @@ set -Eeuo pipefail
 umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 bootstrap=$ROOT/tools/cfip-110-root-maintenance-bootstrap.sh
+if [[ ${1:-} == --reader-only ]]; then
+  # Reconstruct the release manifest independently of the bootstrap and repository history.
+  manifest_sha=$(printf '%s\n' \
+    21864781e990ab2c40d56afcc4e48fd4a08e6a21 \
+    '684eda232072d3679dc88f43d23bae775289142bb7b9172e42d8ddfffd8b2a59  read-cfip-reserve-export.sh' \
+    previous_sha256=373ccbca200c675f03ab10f29331f4bd05587bd9a25a08dba5853c8185a130e8 | sha256sum | cut -d' ' -f1)
+  grep -Fxq "READER_MANIFEST_SHA256=$manifest_sha" "$bootstrap"
+  grep -Fq '[[ $current == 650d5a5f1a8ab5ff11db5a085a692ab136d0bd0f27bc9a8deadcdb9c9c6f0fc8 ]]' "$bootstrap"
+  bash -n "$bootstrap"
+  bash "$bootstrap" --self-test
+  wrapper=$(sed -n '/^  cat <<.WRAPPER_BODY.$/,/^WRAPPER_BODY$/{ /^  cat <<.WRAPPER_BODY.$/d; /^WRAPPER_BODY$/d; p; }' "$bootstrap")
+  rc=0; SSH_ORIGINAL_COMMAND='cfip-root-maintenance-v1 deploy-reader /tmp/file' bash -c "$wrapper" 2>/dev/null || rc=$?
+  [[ $rc == 1 ]]
+  rc=0; bash -c "$wrapper" wrapper extra 2>/dev/null || rc=$?
+  [[ $rc == 126 ]]
+  echo 'cfip-110-root-maintenance reader-only: PASS'; exit 0
+fi
 caller=$ROOT/tools/cfip-110-maintenance-on-openclaw.sh
 test -x "$bootstrap" && test -x "$caller"
 bash -n "$bootstrap"; bash -n "$caller"

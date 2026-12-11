@@ -28,8 +28,12 @@ case "${1:-}" in
     [ "$#" -eq 1 ] || exit 64
     command='cfip-root-maintenance-v1 deploy-sidecar'
     ;;
+  --deploy-reader)
+    [ "$#" -eq 1 ] || exit 64
+    command='cfip-root-maintenance-v1 deploy-reader'
+    ;;
   *)
-    printf 'Usage: %s --status | --self-test | --deploy-sidecar\n' "$0" >&2
+    printf 'Usage: %s --status | --self-test | --deploy-sidecar | --deploy-reader\n' "$0" >&2
     exit 64
     ;;
 esac

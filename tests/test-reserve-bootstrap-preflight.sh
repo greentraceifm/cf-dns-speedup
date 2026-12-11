@@ -5,6 +5,10 @@ set -Eeuo pipefail
 # script keeps its real absolute paths and its authorized_keys allowlist.
 if [[ ${1:-} != fixture ]]; then
   root=$(cd "$(dirname "$0")/.." && pwd)
+  if [[ -n ${MSYSTEM:-} ]] && command -v cygpath >/dev/null 2>&1; then
+    root=$(cygpath -am "$root")
+    export MSYS_NO_PATHCONV=1
+  fi
   exec docker run --rm --network none --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
     -v "$root/tools/cfip-reserve-sidecar-bootstrap.sh:/package.sh:ro" \
     -v "$root/tests/test-reserve-bootstrap-preflight.sh:/fixture.sh:ro" \

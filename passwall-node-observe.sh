@@ -41,9 +41,9 @@ resolve_ipv4() {
   esac
   command -v nslookup >/dev/null 2>&1 || return 0
   nslookup "$name" 2>/dev/null | awk '
-    /^Address [0-9]+: / && $3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {ip=$3}
-    /^Address: / && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {ip=$2}
-    END {if (ip != "") print ip}
+    /^Name:[[:space:]]/ {answer=1; next}
+    answer && /^Address([[:space:]][0-9]+)?:[[:space:]]/ && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {seen[$NF]=1; ip=$NF}
+    END {for (item in seen) count++; if (count == 1) print ip}
   '
 }
 
@@ -102,9 +102,11 @@ CFST_PASSWALL_NODE_TIMEOUT="${CFST_PASSWALL_NODE_TIMEOUT:-35}" \
 PASSWALL_NODE_REPORT_FILE="$REPORT_FILE" \
 PASSWALL_NODE_TOPOLOGY_FILE="$TOPOLOGY_FILE" \
   /usr/bin/env bash ./cf-dns-speedup.sh passwall-node-check >/tmp/passwall-node-observe.out 2>/tmp/passwall-node-observe.err || {
-    log "passwall-node-check failed"
-    cat /tmp/passwall-node-observe.err >> "$LOG_FILE" 2>/dev/null || true
-    exit 0
+    rc=$?
+    reason=check_failed
+    if grep -Fq 'passwall current tcp_node is empty' /tmp/passwall-node-observe.out; then reason=no_active_node_mapping; fi
+    log "passwall-node-check failed: rc=$rc reason=$reason"
+    exit "$rc"
   }
 
 if [ ! -s "$REPORT_FILE" ]; then
