@@ -528,6 +528,9 @@ remote_manifest.mkdir(parents=True)
 )
 PY
 
+# The fixture contains only repository blobs. CI creates it as a non-root user,
+# and the isolated container deliberately has no DAC_OVERRIDE capability.
+chmod -R a+rX "$tmp"
 docker_args=(
   run --rm --network none --hostname ollama-server
   --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID
