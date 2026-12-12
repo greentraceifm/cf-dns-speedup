@@ -130,9 +130,21 @@ drill_exec_child() {
 drill_timeout() ( drill_exec_child timeout -s KILL "$@"; )
 
 slot_ip() {
-  local reply
-  reply=$(drill_timeout 4 nslookup -type=A "$1" "$2" 2>/dev/null) || return 1
+  local reply rc=0
+  reply=$(drill_timeout 4 nslookup -type=A "$1" "$2" 2>&1) || rc=$?
+  if (( rc != 0 )); then
+    if [[ -z $reply && ( $rc == 124 || $rc == 137 ) ]] ||
+       [[ $reply == ';; connection timed out; no servers could be reached' ]]; then
+      return 75
+    fi
+    case "$reply" in
+      *NXDOMAIN*) return 3 ;;
+      *SERVFAIL*) return 2 ;;
+      *) return 1 ;;
+    esac
+  fi
   awk -v expected="$1" '
+    /NXDOMAIN|SERVFAIL|REFUSED|timed out/ {bad=1}
     $1=="Name:" {
       sub(/[.]$/, "", $2)
       if (NF!=2 || tolower($2)!=expected || ++names!=1) bad=1
@@ -146,6 +158,22 @@ slot_ip() {
     }
     END {if (bad || names!=1 || count!=1) exit 1; print ip}
   ' <<<"$reply"
+}
+
+drill_lookup_slot() {
+  local attempt rc reason
+  for attempt in 1 2; do
+    drill_require_time 4
+    if resolved_slot=$(slot_ip "$1" "$2"); then return 0; else rc=$?; fi
+    case $rc in
+      75) reason=timeout ;;
+      3) reason=NXDOMAIN ;;
+      2) reason=SERVFAIL ;;
+      *) reason=invalid_or_failed ;;
+    esac
+    printf 'slot=%s resolver=%s attempt=%d reason=%s\n' "${1%%.*}" "$2" "$attempt" "$reason" >&2
+    [[ $rc == 75 && $attempt == 1 ]] || return 1
+  done
 }
 
 drill_stat() {
@@ -531,15 +559,14 @@ drill_transfer_diagnostic() {
 }
 
 drill_finish() {
-  local slot resolver answer digest
+  local slot resolver resolved_slot digest
   drill_cleanup || die "private file cleanup failed"
   drill_require_time 3
   drill_runtime_intact || die "live process or private listener drift after cleanup"
   for slot in auto auto1 auto2 auto3 auto4; do
     for resolver in 127.0.0.1 192.168.1.1 1.1.1.1; do
-      drill_require_time 4
-      answer=$(slot_ip "$slot.greentraceifm.top" "$resolver") || die "slot resolver failed"
-      [[ ${before_slot[$slot]} == "$answer" ]] || die "slot changed during rehearsal"
+      drill_lookup_slot "$slot.greentraceifm.top" "$resolver" || die "slot resolver failed"
+      [[ ${before_slot[$slot]} == "$resolved_slot" ]] || die "slot changed during rehearsal slot=$slot resolver=$resolver"
     done
   done
   drill_require_time 3
@@ -587,14 +614,13 @@ listeners=$(test_listener_count) && [[ $listeners == 0 ]] || die "cannot confirm
 declare -A occupied before_slot
 for slot in auto auto1 auto2 auto3 auto4; do
   name=$slot.greentraceifm.top
-  drill_require_time 4
-  ip=$(slot_ip "$name" 127.0.0.1)
+  drill_lookup_slot "$name" 127.0.0.1 || die "local slot resolver failed"
+  ip=$resolved_slot
   is_cloudflare_ipv4 "$ip" && [[ $ip != "$candidate" && ! ${occupied[$ip]+x} ]] ||
     die "unexpected slot or candidate already occupied"
   for resolver in 192.168.1.1 1.1.1.1; do
-    drill_require_time 4
-    answer=$(slot_ip "$name" "$resolver") || die "slot resolver failed"
-    [[ $answer == "$ip" ]] || die "slot resolver disagreement"
+    drill_lookup_slot "$name" "$resolver" || die "slot resolver failed"
+    [[ $resolved_slot == "$ip" ]] || die "slot resolver disagreement slot=$slot resolver=$resolver"
   done
   occupied[$ip]=1
   before_slot[$slot]=$ip

@@ -121,6 +121,39 @@ done
   done
   answer=$good lookup_rc=1
   if slot_ip "$name" 127.0.0.1; then fail dns_nonzero_status; fi
+  lookup_rc=0
+  for answer in "$good"$'\nSERVFAIL' "$good"$'\nNXDOMAIN' "$good"$'\nREFUSED'; do
+    if slot_ip "$name" 127.0.0.1; then fail mixed_negative; fi
+  done
+  drill_timeout() { printf '%s' "$answer"; return "$lookup_rc"; }
+  for lookup_rc in 124 137; do
+    answer=''
+    rc=0
+    slot_ip "$name" 127.0.0.1 || rc=$?
+    [[ $rc == 75 ]] || fail empty_timeout
+    answer=$good
+    rc=0
+    slot_ip "$name" 127.0.0.1 || rc=$?
+    [[ $rc == 1 ]] || fail timeout_with_answer
+  done
+  attempts=0
+  drill_require_time() { [[ $1 == 4 ]] || fail lookup_budget; attempts=$((attempts+1)); }
+  slot_ip() {
+    if (( attempts == 1 )); then return "$first_rc"; fi
+    printf '192.0.2.2\n'
+    return "$second_rc"
+  }
+  first_rc=75 second_rc=0
+  drill_lookup_slot "$name" 127.0.0.1 2>/dev/null || fail retry_timeout
+  [[ $attempts == 2 && $resolved_slot == 192.0.2.2 ]] || fail retry_result
+  attempts=0 second_rc=75
+  if drill_lookup_slot "$name" 127.0.0.1 2>/dev/null; then fail repeated_timeout; fi
+  [[ $attempts == 2 ]] || fail unbounded_retry
+  for first_rc in 1 2 3; do
+    attempts=0 second_rc=0
+    if drill_lookup_slot "$name" 127.0.0.1 2>/dev/null; then fail retried_error; fi
+    [[ $attempts == 1 ]] || fail negative_retry
+  done
 )
 
 (
