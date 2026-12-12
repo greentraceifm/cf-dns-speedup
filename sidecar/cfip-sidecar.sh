@@ -148,6 +148,7 @@ export_candidates() {
       --limit "$SIDECAR_EXPORT_LIMIT"
   )" || die "candidate export failed; previous export was preserved"
   log "candidate export complete: $result; destination=$EXPORT_FILE"
+  awk -F '\t' 'NR > 1 {print "candidate export row: epoch=" $2 " rank=" NR-1 " candidate=" $4}' "$EXPORT_FILE"
 }
 
 export_reserve_candidates() {
@@ -490,7 +491,7 @@ validate_candidate() {
       "$observed_at" "$candidate" "$direct_speed" "$speed1" "$speed2" "$min_speed" "$avg_speed" \
       "$http1" "$http2" "$bytes1" "$bytes2" "$reserve_status" >>"$RESERVE_VALIDATION_REPORT"
   fi
-  log "proxy validation: candidate=$candidate min=${min_speed}MB/s avg=${avg_speed}MB/s status=$status"
+  log "proxy validation: candidate=$candidate min=${min_speed}MB/s avg=${avg_speed}MB/s status=$status http1=$http1 http2=$http2 bytes1=$bytes1 bytes2=$bytes2"
 }
 
 validate_diagnostic_scenario() {
