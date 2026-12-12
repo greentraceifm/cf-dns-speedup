@@ -513,7 +513,8 @@ pass "passwall stable repair excludes candidates already occupying other DNS slo
 (
   PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE="$TMP_DIR/audit-must-not-publish.tsv"
   passwall_stable_repair_evaluate audit auto3.example.test "$CFST_GUARD_REPAIR_CURRENT_FILE" > "$TMP_DIR/audit.tsv"
-  grep -Fxq "$gate_counts" "$TMP_DIR/audit.tsv" && grep -q '^resolved_ip' "$TMP_DIR/audit.tsv" &&
+  readiness=';real_header_legacy=0;real_header_verified_format=1;real_path_id_valid=1;real_profile_format_valid=1'
+  [[ $(head -n 1 "$TMP_DIR/audit.tsv") == "$gate_counts$readiness" ]] && grep -q '^resolved_ip' "$TMP_DIR/audit.tsv" &&
     [[ ! -e $PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE ]] || fail 'pool audit must report the live gates without publishing history'
 )
 sed -i 's/^auto1.example.test\t.*/auto1.example.test\t104.17.90.2/' "$CFST_GUARD_REPAIR_CURRENT_FILE"
