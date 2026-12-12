@@ -201,30 +201,110 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
     AUDIT = ["SERVICE=success", "SERVICE_STATUS=inactive", "REPORT_PRESENT=1", "REPORT_ROWS=5",
              "EXPORT_PRESENT=1", "EXPORT_ROWS=3"]
 
-    def test_live_cycle_consistent_read_only_and_no_raw_output(self):
+    @staticmethod
+    def live_dns(addresses=FIVE):
+        return ["VM36_SNAPSHOT=1797106195 1797106199"] + [
+            f"DNS {slot}.greentraceifm.top | 127.0.0.1={ip} | 192.168.1.1={ip} | 1.1.1.1={ip}"
+            for slot, ip in zip(supply.SLOT_FIELDS[1:], addresses)]
+
+    def test_live_slots_reject_missing_conflicting_duplicate_or_invalid_evidence(self):
+        good = self.live_dns()
+        for invalid in (good[:-1], good + good[1:2], good[:1] + good[1:][::-1],
+                        self.live_dns([*FIVE[:4], FIVE[0]]), self.live_dns([*FIVE[:4], "127.0.0.1"]),
+                        self.live_dns([*FIVE[:4], "8.8.8.8"]),
+                        self.live_dns([*FIVE[:4], "QUERY_ERROR"]),
+                        [*good[:-1], good[-1].replace("1.1.1.1=" + FIVE[-1], "1.1.1.1=" + A)],
+                        ["VM36_SNAPSHOT=1797106195 1797106190", *good[1:]],
+                        ["VM36_SNAPSHOT=1797106099 1797106190", *good[1:]]):
+            with self.subTest(invalid=invalid), patch.object(
+                    sidecar_cycle, "_read", side_effect=[["VM36_KEY_AUTH=PASS"], invalid]), self.assertRaises(ValueError):
+                sidecar_cycle.read_live_slots()
+        with patch.object(sidecar_cycle, "_read", return_value=[]) as read, self.assertRaises(ValueError):
+            sidecar_cycle.read_live_slots()
+        read.assert_called_once_with(sidecar_cycle.VM36 + " --check")
+
+    def run_live(self, slots, dns, *, fail=False):
         class Clock(datetime):
             @classmethod
             def now(cls, tz):
                 return cls(2026, 12, 13, 4, 10, tzinfo=tz)
 
-        slots = self.tsv("slots.tsv", supply.SLOT_FIELDS, snapshots(6))
         argv = ["tool", str(OBS), "--slots", str(slots), "--live-cycle"]
         marker = "NEVER_PRINT_RAW"
-        reads = [self.SERVICE, [marker, *self.journal().splitlines()], self.AUDIT + [marker], self.SERVICE]
+        reads = [self.SERVICE, [marker, *self.journal().splitlines()], self.AUDIT + [marker], self.SERVICE,
+                 ["VM36_KEY_AUTH=PASS"], dns]
         out = io.StringIO()
         with patch.object(sidecar_cycle, "_read", side_effect=reads) as read, \
                 patch.object(supply, "datetime", Clock), patch.object(sys, "argv", argv), \
-                contextlib.redirect_stdout(out):
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            if fail:
+                with self.assertRaises(SystemExit):
+                    supply.main()
+                self.assertEqual(out.getvalue(), "")
+                return
             supply.main()
         self.assertNotIn(marker, out.getvalue())
-        plan = json.loads(out.getvalue())
+        commands = [item.args[0] for item in read.call_args_list]
+        self.assertEqual(commands[:-1], [sidecar_cycle.STATUS, sidecar_cycle.SIDECAR +
+                                         "journalctl --no-pager -o cat -u cfip-sidecar.service "
+                                         "_SYSTEMD_INVOCATION_ID=" + "a" * 32, sidecar_cycle.AUDIT,
+                                         sidecar_cycle.STATUS, sidecar_cycle.VM36 + " --check"])
+        self.assertTrue(commands[-1].endswith(sidecar_cycle.VM36 + " --stdin"))
+        return json.loads(out.getvalue())
+
+    def test_live_cycle_consistent_read_only_and_no_raw_output(self):
+        slots = self.tsv("slots.tsv", supply.SLOT_FIELDS, snapshots(6))
+        plan = self.run_live(slots, self.live_dns())
         self.assertEqual(plan["mode"], "shadow")
         self.assertEqual(ips(plan)[-1], "104.17.2.4")
         self.assertEqual(plan["sidecar_audit"]["invocation"], "a" * 32)
-        commands = [item.args[0] for item in read.call_args_list]
-        self.assertEqual(commands, [sidecar_cycle.STATUS, sidecar_cycle.SIDECAR +
-                                    "journalctl --no-pager -o cat -u cfip-sidecar.service "
-                                    "_SYSTEMD_INVOCATION_ID=" + "a" * 32, sidecar_cycle.AUDIT, sidecar_cycle.STATUS])
+        self.assertEqual(plan["vm36_snapshot"]["slots"]["auto4"], FIVE[-1])
+
+    def test_live_cycle_uses_current_occupancy_with_or_without_prior_snapshot(self):
+        dns = self.live_dns(["104.17.2.4", *FIVE[1:]])
+        self.assertEqual(ips(self.run_live(SLOTS, dns))[-1], "104.17.2.5")
+        history = snapshots(6)
+        history[-1]["auto3"] = "104.17.2.5"
+        prior = self.tsv("before-sync.tsv", supply.SLOT_FIELDS, history)
+        self.assertIsNone(ips(self.run_live(prior, dns))[-1])
+        for stamp in ("VM36_SNAPSHOT=1797106100 1797106109", "VM36_SNAPSHOT=1797106200 1797106201"):
+            self.run_live(prior, [stamp, *dns[1:]], fail=True)
+
+    def test_rebuild_live_history_preserves_both_occupancy_sets_and_original_picks(self):
+        history = snapshots(6)
+        history[-1]["auto3"] = "104.17.2.5"
+        before = self.tsv("before.tsv", supply.SLOT_FIELDS, history)
+        plan = self.run_live(before, self.live_dns(["104.17.2.4", *FIVE[1:]]))
+        saved = self.tmp / "decision.json"
+        saved.write_text(json.dumps(plan), encoding="utf-8")
+        self.assertIsNone(ips(plan)[-1])
+        for source in (SLOTS, before):
+            args = [OBS, "--slots", source, "--prior-live", saved, "--queue-day", day(5)]
+            rebuilt = json.loads(self.cli(*args))
+            self.assertEqual(rebuilt, {k: plan[k] for k in rebuilt})
+        later = self.tsv("later.tsv", supply.SLOT_FIELDS, snapshots(5) + [snapshots(7)[6]])
+        next_plan = json.loads(self.cli(OBS, "--slots", later, "--prior-live", saved, "--queue-day", day(6)))
+        self.assertTrue(set(ips(next_plan)).isdisjoint({"104.17.2.4", "104.17.2.5"}))
+
+    def test_prior_live_missing_rows_conflicts_and_altered_picks_fail_closed(self):
+        plan = self.run_live(SLOTS, self.live_dns())
+        saved = self.tmp / "decision.json"
+        snap = plan["vm36_snapshot"]
+        for invalid in ({"queue": []}, {"sidecar_samples": plan["sidecar_samples"][:-1]},
+                        {"vm36_snapshot": {**snap, "epoch": snap["started"] - 1}},
+                        {"vm36_snapshot": {**snap, "prior_ips": FIVE[:4]}},
+                        {"decision_day": day(6)}, {"sidecar_audit": {}}):
+            changed = {**plan, **invalid}
+            changed["evidence_sha256"] = supply.evidence_digest(changed)
+            saved.write_text(json.dumps(changed), encoding="utf-8")
+            run = subprocess.run([sys.executable, "-B", TOOL, OBS, "--slots", SLOTS, "--prior-live", saved],
+                                 text=True, capture_output=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertEqual(run.stdout, "")
+        plan["sidecar_samples"][0]["avg_MiBps"] = "4.61"
+        saved.write_text(json.dumps(plan), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "evidence changed"):
+            supply.restore_live_decision(saved, {}, {})
 
     def test_live_cycle_rejects_unstable_or_unsuccessful_service_and_missing_audit(self):
         for before, audit, after in [

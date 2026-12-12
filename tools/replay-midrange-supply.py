@@ -1,6 +1,7 @@
 """Replay Sidecar cycles and plan fixed-budget VM36 shadow queues. Offline unless --live-cycle is set."""
 import argparse
 import csv
+import hashlib
 import json
 import re
 import sys
@@ -99,7 +100,7 @@ def read_cycles(path):
     return cycles
 
 
-def read_journal(stream, count, available, slots, *, audit=None):
+def read_journal(stream, count, available, slots, *, audit=None, evidence=None):
     """Read one UTC Sidecar service invocation, using the independent audit row count."""
     if not 1 <= count <= 100:
         raise ValueError("invalid audit report row count")
@@ -156,6 +157,8 @@ def read_journal(stream, count, available, slots, *, audit=None):
             fields = dict(zip(OBS_FIELDS[-4:], row.groups()[3:]))
             samples[ip] = Sample(ip, minimum, average, False, "unknown", (row[4], row[5]) != ("200", "200"),
                                  transfer(fields), available)
+            if evidence is not None:
+                evidence.append(dict(ip=str(ip), min_MiBps=row[2], avg_MiBps=row[3], **fields))
             first_sample = first_sample or instant
             last_sample = instant
         elif message.startswith("candidate export complete:"):
@@ -249,6 +252,52 @@ def read_slots(path):
             raise ValueError(f"expected one complete, distinct five-slot snapshot on {day}")
         snapshots[day] = slots
     return snapshots
+
+
+def evidence_digest(report):
+    data = [report[key] for key in ("decision_day", "sidecar_audit", "sidecar_samples", "vm36_snapshot")]
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def restore_live_decision(path, cycles, slots):
+    """Restore sanitized inputs, never a saved queue's picks or qualification."""
+    from sidecar_cycle import project_ip
+    if path.stat().st_size > 128 * 1024:
+        raise ValueError("oversized prior shadow decision")
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
+        if saved.get("evidence_sha256") != evidence_digest(saved):
+            raise ValueError("prior decision evidence changed")
+        day = date.fromisoformat(saved["decision_day"])
+        audit, snapshot = saved["sidecar_audit"], saved["vm36_snapshot"]
+        current = {project_ip(snapshot["slots"][key]) for key in SLOT_FIELDS[1:]}
+        previous = {project_ip(ip) for ip in snapshot["prior_ips"]}
+        if (saved["mode"] != "shadow" or day in cycles or len(current) != 5 or
+                not re.fullmatch("[0-9a-f]{32}", audit["invocation"]) or
+                len(previous) not in (0, 5) or len(previous) != len(snapshot["prior_ips"]) or
+                (day in slots and slots[day] not in (previous, current)) or
+                not 0 < audit["exit"] - audit["start"] <= 4500 or
+                not audit["exit"] <= snapshot["started"] <= snapshot["epoch"] <= snapshot["started"] + 90 or
+                any(datetime.fromtimestamp(t, BEIJING).date() != day for t in (audit["start"], snapshot["epoch"]))):
+            raise ValueError("inconsistent prior shadow decision")
+        samples = {}
+        for row in saved["sidecar_samples"]:
+            ip = project_ip(row["ip"])
+            minimum, average = speed(row["min_MiBps"]), speed(row["avg_MiBps"])
+            quality = transfer(row)
+            if (ip in samples or minimum > average or any(row[k] == "unknown" for k in OBS_FIELDS[-4:])
+                    or any(row[k] not in ("200", "000") for k in ("http1", "http2"))):
+                raise ValueError("inconsistent prior Sidecar sample")
+            failed = (row["http1"], row["http2"]) != ("200", "200")
+            samples[ip] = Sample(ip, minimum, average, False, "unknown", failed, quality, day)
+        _, top = formal_top(day, sorted(samples.values(), key=Sample.rank))
+        if not (1 <= len(samples) == audit["report_rows"] <= 100 and len(top) == audit["export_rows"]):
+            raise ValueError("incomplete prior Sidecar evidence")
+        slots[day] = previous | current
+        cycles[day] = [replace(s, formal="1" if s.ip in top else "0") for s in samples.values()]
+        return day, saved
+    except (AttributeError, KeyError, TypeError, OverflowError, InvalidOperation) as exc:
+        raise ValueError("invalid prior shadow decision") from exc
 
 
 @dataclass(frozen=True)
@@ -501,10 +550,15 @@ ranks and both export events. ROWS is REPORT_ROWS from that cycle's independent
 audit. Include the Beijing pre-sync snapshot for the measurement day. Repeat
 for later cycles. Older journal formats require historical TSV inputs.
 
---live-cycle fetches only the latest completed .110 invocation through the
-fixed Windows/OpenClaw maintenance route. It requires today's Beijing slot
-snapshot and a same-day cycle. It credits availability at today's decision
-only. No raw journal is printed or saved. Use --journal for delayed inputs.
+--live-cycle reads the latest completed .110 invocation and VM36's current
+three-resolver slot snapshot through the fixed Windows/OpenClaw route.
+Supply earlier slot snapshots. Today's optional snapshot excludes previously
+occupied addresses as well. Only today's cycle and decision are accepted.
+No raw journal is printed or saved. Use --journal for delayed inputs.
+Retain each trusted JSON result and pass it with --prior-live FILE at later
+decisions, along with the same historical inputs and receipts. The planner
+rebuilds each earlier queue from the measurements and both occupancy sets.
+Missing inputs that change an issued decision stop the replay.
 
 One discovery takes a previously unplanned IP from a newly available cycle.
 Two retests draw from seeds already known before today, including IPs absent
@@ -553,13 +607,15 @@ def main():
                         help="completed Sidecar cycle, audited row count and first visible Beijing day")
     parser.add_argument("--live-cycle", action="store_true",
                         help="read the current Beijing day's .110 cycle and print today's shadow queue")
+    parser.add_argument("--prior-live", action="append", type=Path,
+                        help="replay a previous --live-cycle JSON decision, repeat once per day")
     parser.add_argument("--results", type=Path, help="optional sanitized shadow probe results TSV")
     parser.add_argument("--drill", nargs=2, action="append", metavar=("FILE", "AVAILABLE_DAY"),
                         help="completed isolated drill and its first visible decision date")
     parser.add_argument("--queue-day", type=date.fromisoformat, help="Beijing decision date YYYY-MM-DD")
     args = parser.parse_args()
-    if (args.queue_day or args.results or args.drill or args.journal) and not args.slots:
-        parser.error("--queue-day, --results, --journal and --drill require --slots")
+    if (args.queue_day or args.results or args.drill or args.journal or args.prior_live) and not args.slots:
+        parser.error("--queue-day, --results, --journal, --prior-live and --drill require --slots")
     if args.live_cycle:
         today = datetime.now(BEIJING).date()
         if not args.slots or args.queue_day not in (None, today):
@@ -569,13 +625,22 @@ def main():
         cycles = read_cycles(args.observations)
         if args.slots:
             slots = read_slots(args.slots)
+            prior = {}
+            for path in args.prior_live or ():
+                day, saved = restore_live_decision(path, cycles, slots)
+                if args.queue_day and day > args.queue_day:
+                    raise ValueError("prior decision is later than requested queue")
+                prior[str(day)] = saved
             if args.live_cycle:
-                from sidecar_cycle import read_latest
-                if today not in slots:
-                    raise ValueError("missing today's five-slot snapshot")
+                from sidecar_cycle import project_ip, read_latest, read_live_slots
                 audit, journal = read_latest()
-                day, samples = read_journal(journal, audit.report_rows, today, slots, audit=audit)
-                if day != today or datetime.now(BEIJING).date() != today:
+                # Journal eligibility is independent of occupancy. Combine both
+                # snapshots only at today's decision, never in earlier queues.
+                evidence = []
+                day, samples = read_journal(journal, audit.report_rows, today, {today: set()},
+                                            audit=audit, evidence=evidence)
+                if (day != today or datetime.now(BEIJING).date() != today or
+                        datetime.fromtimestamp(audit.start, BEIJING).date() != today):
                     raise ValueError("latest invocation is not for today's Beijing decision")
                 if day in cycles:
                     raise ValueError(f"duplicate observation cycle on {day}")
@@ -593,10 +658,30 @@ def main():
             results = read_results(args.results) if args.results else {}
             add_drills(results, [(Path(path), date.fromisoformat(available))
                                  for path, available in args.drill or ()])
-            for report in shadow_queues(cycles, slots, results, args.queue_day):
+            if args.live_cycle:
+                for samples in cycles.values():
+                    for sample in samples:
+                        project_ip(sample.ip)
+                previous = [str(project_ip(ip)) for ip in sorted(slots.get(today, ()))]
+                started, finished, current = read_live_slots()
+                now = datetime.now(BEIJING)
+                if (started < audit.exit or now.date() != today or
+                        not 0 <= int(now.timestamp()) - finished <= 90):
+                    raise ValueError("stale or inconsistent live slot snapshot")
+                slots.setdefault(today, set()).update(current.values())
+            reports = list(shadow_queues(cycles, slots, results, args.queue_day))
+            for report in reports:
+                saved = prior.get(report["decision_day"])
+                if saved and any(saved.get(key) != value for key, value in report.items()):
+                    raise ValueError("prior decision does not match replayed inputs")
+            for report in reports:
                 if args.queue_day is None or report["decision_day"] == str(args.queue_day):
                     if args.live_cycle:
                         report["sidecar_audit"] = vars(audit)
+                        report["sidecar_samples"] = evidence
+                        report["vm36_snapshot"] = {"started": started, "epoch": finished, "prior_ips": previous,
+                                                   "slots": {k: str(v) for k, v in current.items()}}
+                        report["evidence_sha256"] = evidence_digest(report)
                     print(json.dumps(report))
         else:
             replay(cycles)

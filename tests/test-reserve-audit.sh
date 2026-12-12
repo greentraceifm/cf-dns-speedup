@@ -20,7 +20,6 @@ extract_block() {
 }
 extract_block 'RESERVE AUDIT' > audit.sh
 extract_block 'VM36 SUMMARY' > summary.sh
-extract_block 'DNS LOOKUP' > dns.sh
 extract_block 'HTTP AUDIT' > http.sh
 
 now=1797026400 # 2026-12-12 06:00:00 BJT
@@ -255,7 +254,7 @@ nslookup() {
     [ "$mode" != error ]
 }
 sleep() { [ "$1" = 1 ]; }
-. ./dns.sh
+. "$root/tools/audit-vm36-slots.sh"
 dns_check() {
     sample=$2
     mode=${3:-success}
@@ -287,6 +286,27 @@ dns_check INVALID_ANSWER 'Address: 192.0.2.1'
 for ip in 256.1.1.1 1.2.3.04 1.2.3 1.2.3.4.5 ::1 1.1.1.1:53 '1.2.3.4 PRIVATE' 'PRIVATE'; do
     dns_check INVALID_ANSWER "Name: auto.example.test\nAddress: $ip"
 done
+
+# A failed lock check or a sync committed during DNS resolution invalidates
+# the entire snapshot, even if a partial answer would look usable.
+(
+    sync_snapshot() {
+        [ "$mode" != busy ] || return 1
+        if [ -f changed ]; then echo after; else echo before; fi
+    }
+    audit_dns_slots() {
+        if [ "$mode" = changed ]; then : > changed; fi
+        echo DNS_OK
+    }
+    mode=success
+    [ "$(audit_queue_slots)" = "VM36_SNAPSHOT=$now $now
+DNS_OK" ] || exit 1
+    for mode in busy changed; do
+        if audit_queue_slots > output; then exit 1; fi
+        [ ! -s output ] || exit 1
+    done
+)
+passed=$((passed+3))
 
 curl() {
     printf '%s\n' "$*" >> http_calls

@@ -331,66 +331,8 @@ for port in 1070 1041 11400 15353; do
         printf 'LISTEN_%s=no\n' "$port"
     fi
 done
-# BEGIN DNS LOOKUP
-lookup_a() {
-    # BusyBox ash would otherwise return the status of awk, masking lookup errors.
-    if ! reply=$(nslookup -type=A "$1" "$2" 2>/dev/null); then
-        echo QUERY_ERROR
-        return
-    fi
-    printf '%s\n' "$reply" | awk -v wanted="$1" '
-        function ipv4(ip,    a,i) {
-            if (split(ip,a,/[.]/)!=4) return 0
-            for (i=1;i<=4;i++) if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255) return 0
-            return 1
-        }
-        NF==0 {next}
-        !names && $1=="Server:" && NF==2 && !server {server=1; next}
-        !names && /^(Non-authoritative|Authoritative) answer:$/ {next}
-        $1=="Name:" {
-            names++
-            sub(/[.]$/,"",$2)
-            if (NF!=2 || tolower($2)!=tolower(wanted)) wrong=1
-            next
-        }
-        /^Address([[:space:]]+[0-9]+)?:[[:space:]]+/ {
-            if (!names && server && !resolver++) next
-            sub(/^Address([[:space:]]+[0-9]+)?:[[:space:]]+/,"")
-            if (!names || NF!=1 || !ipv4($1)) bad=1
-            ip=$1
-            addresses++
-            next
-        }
-        {bad=1}
-        END {
-            if (names>1 || addresses>1) print "AMBIGUOUS"
-            else if (wrong) print "NAME_MISMATCH"
-            else if (bad) print "INVALID_ANSWER"
-            else if (names!=1 || addresses!=1) print "NO_ANSWER"
-            else print ip
-        }'
-}
-dns_answer() {
-    attempt=1
-    while :; do
-        answer=$(lookup_a "$1" "$2") || { echo QUERY_ERROR; return; }
-        case "$answer" in
-            NO_ANSWER|QUERY_ERROR) [ "$attempt" -lt 3 ] || break ;;
-            *) break ;;
-        esac
-        sleep 1
-        attempt=$((attempt+1))
-    done
-    printf '%s\n' "$answer"
-}
-# END DNS LOOKUP
-for name in auto.greentraceifm.top auto1.greentraceifm.top auto2.greentraceifm.top auto3.greentraceifm.top auto4.greentraceifm.top; do
-    printf 'DNS %s' "$name"
-    for server in 127.0.0.1 192.168.1.1 1.1.1.1; do
-        printf ' | %s=%s' "$server" "$(dns_answer "$name" "$server")"
-    done
-    printf '\n'
-done
+# INCLUDE audit-vm36-slots.sh
+audit_dns_slots
 # BEGIN HTTP AUDIT
 http_status() {
     route=$1
@@ -420,6 +362,8 @@ done
 # END HTTP AUDIT
 '@
 
+$slotAudit = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'audit-vm36-slots.sh'), $utf8)
+$remoteAudit = $remoteAudit.Replace('# INCLUDE audit-vm36-slots.sh', $slotAudit)
 $payload = [Convert]::ToBase64String($utf8.GetBytes($remoteAudit.Replace("`r", "")))
 $remoteCommand = "printf '%s' '$payload' | base64 -d | $vm36Tool --stdin"
 Write-Output '=== VM36 read-only runtime audit ==='

@@ -1,7 +1,10 @@
-"""Read one completed Sidecar invocation via the fixed Windows -> OpenClaw route."""
+"""Read Sidecar cycle and VM36 occupancy via the fixed Windows -> OpenClaw route."""
+import base64
 import re
+import runpy
 import subprocess
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from pathlib import Path
 
 
@@ -11,6 +14,16 @@ SIDECAR = ("ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKe
 STATUS = (SIDECAR + "systemctl show cfip-sidecar.service -p InvocationID -p ExecMainStartTimestamp "
           "-p ExecMainExitTimestamp -p ExecMainStatus -p Result -p ActiveState --timestamp=unix")
 AUDIT = "/home/ubuntu/.openclaw/tools/cfip-maintenance-readonly.sh"
+VM36 = "/home/ubuntu/.openclaw/tools/cfip-vm36-ssh.sh"
+# Use the exact production exporter policy without duplicating its CIDRs.
+NETWORKS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "sidecar/export-candidates.py"))["CLOUDFLARE_V4"]
+
+
+def project_ip(value):
+    ip = IPv4Address(value)
+    if not any(ip in network for network in NETWORKS):
+        raise ValueError("address outside Sidecar IPv4 ranges")
+    return ip
 
 
 @dataclass(frozen=True)
@@ -33,10 +46,33 @@ def _read(command):
     try:
         data = subprocess.check_output(args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
     except (OSError, subprocess.SubprocessError):
-        raise ValueError("fixed Sidecar read failed or timed out") from None
+        raise ValueError("fixed maintenance read failed or timed out") from None
     if len(data) > 1024 * 1024:
-        raise ValueError("oversized Sidecar response")
+        raise ValueError("oversized maintenance response")
     return data.decode("utf-8", errors="replace").splitlines()
+
+
+def read_live_slots():
+    if _read(VM36 + " --check") != ["VM36_KEY_AUTH=PASS"]:
+        raise ValueError("VM36 maintenance check failed")
+    helper = Path(__file__).with_name("audit-vm36-slots.sh").read_text(encoding="ascii")
+    wire = "set -eu\nexport LC_ALL=C\n" + helper + "\naudit_queue_slots\n"
+    encoded = base64.b64encode(wire.encode("ascii")).decode("ascii")
+    lines = _read(f"printf '%s' '{encoded}' | base64 -d | {VM36} --stdin")
+    stamp = re.fullmatch(r"VM36_SNAPSHOT=([0-9]{10}) ([0-9]{10})", lines[0]) if len(lines) == 6 else None
+    if not stamp or not 0 <= int(stamp[2]) - int(stamp[1]) <= 90:
+        raise ValueError("missing or inconsistent VM36 snapshot")
+    slots = {}
+    for slot, line in zip(("auto", "auto1", "auto2", "auto3", "auto4"), lines[1:]):
+        match = re.fullmatch(rf"DNS {slot}\.greentraceifm\.top \| 127\.0\.0\.1=([0-9.]+)"
+                             r" \| 192\.168\.1\.1=\1 \| 1\.1\.1\.1=\1", line)
+        if not match:
+            raise ValueError(f"missing or conflicting DNS for {slot}")
+        ip = project_ip(match[1])
+        if ip in slots.values():
+            raise ValueError("invalid or duplicate VM36 slot")
+        slots[slot] = ip
+    return int(stamp[1]), int(stamp[2]), slots
 
 
 def _fields(lines, patterns):
