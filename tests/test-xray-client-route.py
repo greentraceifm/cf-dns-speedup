@@ -77,7 +77,7 @@ def start_xray(stack, directory, name, config, ip, port):
     while time.monotonic() < deadline and proc.poll() is None:
         try:
             with socket.create_connection((ip, port), timeout=0.25):
-                return stop
+                return proc.pid, stop
         except OSError:
             time.sleep(0.05)
     raise RuntimeError(f"{name} listener failed")
@@ -88,6 +88,28 @@ def read_exact(stream, length):
     if len(value) != length:
         raise ConnectionError("early end of stream")
     return value
+
+
+def established_flows(pid):
+    inodes = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+
+    def endpoint(raw):
+        address, port = raw.split(":")
+        return socket.inet_ntoa(bytes.fromhex(address)[::-1]), int(port, 16)
+
+    flows = set()
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        row = line.split()
+        if row[3] == "01" and row[9] in inodes:
+            flows.add((endpoint(row[1]), endpoint(row[2])))
+    return flows
 
 
 def download(port, origin_port, expected_peer, request, first_block=None):
@@ -128,6 +150,36 @@ def download(port, origin_port, expected_peer, request, first_block=None):
             raise AssertionError("wrong body length or digest")
 
 
+def verify_pair(pid, ports, peers, origin):
+    requests = [uuid.uuid4().hex for _ in ports]
+    release = threading.Event()
+    for request in requests:
+        origin.body_gates[request] = release
+
+    def check_while_both_transfers_are_live():
+        flows = established_flows(pid)
+        for port, peer in zip(ports, peers):
+            ingress = [src for local, src in flows if local == ("127.0.0.1", port)]
+            egress = [local for local, remote in flows if remote == (peer, UPSTREAM_PORT)]
+            # With a shared upstream the same two sockets match either request.
+            if len(ingress) != 1 or len(egress) != peers.count(peer):
+                raise AssertionError("unexpected kernel sockets for the two live transfers")
+        release.set()
+
+    overlap = threading.Barrier(2, action=check_while_both_transfers_are_live, timeout=8)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        try:
+            downloads = [pool.submit(download, port, origin.server_port, peer, request, overlap.wait)
+                         for port, peer, request in zip(ports, peers, requests)]
+            for future in downloads:
+                future.result()
+        finally:
+            release.set()
+    for request, peer in zip(requests, peers):
+        if origin.received(request) != [peer]:
+            raise AssertionError("unexpected origin arrivals during paired download")
+
+
 def run():
     if os.getuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("run unprivileged with Docker --network none")
@@ -158,7 +210,7 @@ def run():
                     "finalRules": [{"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"],
                                     "port": origin_port}, {"action": "block"}]}}],
             }
-            stop = start_xray(stack, d, name, server, ip, UPSTREAM_PORT)
+            _, stop = start_xray(stack, d, name, server, ip, UPSTREAM_PORT)
             if name == "candidate":
                 stop_candidate = stop
                 candidate_config = server
@@ -176,21 +228,8 @@ def run():
             "outbounds": outbounds,
             "routing": {"rules": [{"type": "field", "inboundTag": ["lab-only"], "outboundTag": "candidate"}]},
         }
-        start_xray(stack, d, "client", client, "127.0.0.1", ports[0])
-        requests = [uuid.uuid4().hex for _ in ports]
-        release = threading.Event()
-        for request in requests:
-            origin.body_gates[request] = release
-        # The origin withholds both tails until both clients have read a body block.
-        overlap = threading.Barrier(2, action=release.set, timeout=8)
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            downloads = [pool.submit(download, port, origin_port, peer, request, overlap.wait)
-                         for port, peer, request in zip(ports, (NORMAL, CANDIDATE), requests)]
-            for future in downloads:
-                future.result()
-        for request, peer in zip(requests, (NORMAL, CANDIDATE)):
-            if origin.received(request) != [peer]:
-                raise AssertionError("unexpected origin arrivals during paired download")
+        pid, _ = start_xray(stack, d, "client", client, "127.0.0.1", ports[0])
+        verify_pair(pid, ports, (NORMAL, CANDIDATE), origin)
 
         ongoing, outage, recovered = (uuid.uuid4().hex for _ in range(3))
         started, finish = threading.Event(), threading.Event()
@@ -214,8 +253,17 @@ def run():
         download(ports[1], origin_port, CANDIDATE, recovered)
         if origin.received(outage) or origin.received(ongoing) != [NORMAL] or origin.received(recovered) != [CANDIDATE]:
             raise AssertionError("unexpected origin arrivals during outage or recovery")
+        shared_ports = [21071, 29081]
+        shared = {
+            **client,
+            "inbounds": [dict(entry, port=port) for entry, port in zip(client["inbounds"], shared_ports)],
+            "outbounds": [dict(outbounds[0], tag=entry["tag"]) for entry in outbounds],
+        }
+        shared_pid, _ = start_xray(stack, d, "shared-upstream", shared, "127.0.0.1", shared_ports[0])
+        verify_pair(shared_pid, shared_ports, (NORMAL, NORMAL), origin)
         print("lab_routing=pass concurrent_full_downloads=2 candidate_outage_isolated=1 "
-              "ordinary_across_outage_bytes=20971520 candidate_recovered_bytes=20971520 production_samples=0")
+              "ordinary_across_outage_bytes=20971520 candidate_recovered_bytes=20971520 "
+              "shared_peer_matches_per_request=2 shared_peer_attribution=unknown production_samples=0")
 
 
 if __name__ == "__main__":
