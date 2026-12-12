@@ -175,8 +175,8 @@ def read_results(path):
     return results
 
 
-def add_drill(results, path, available):
-    """Import one completed VM36 isolated drill for shadow scheduling only."""
+def read_drill(path, available):
+    """Validate a complete, restored VM36 drill before aggregating any day."""
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     if len(lines) != 7:
         raise ValueError("expected six samples and one VM36 drill receipt")
@@ -231,17 +231,41 @@ def add_drill(results, path, available):
             rates.append(rate)
     day = datetime.fromtimestamp(times[0], BEIJING).date()
     end = datetime.fromtimestamp(int(ends[-1]), BEIJING)
-    if (end.date() != day or ends[-1] - times[0] > group_limit or available <= day
-            or ip in results.get(day, {})):
-        raise ValueError("invalid VM36 drill window, visibility or duplicate result")
+    if end.date() != day or ends[-1] - times[0] > group_limit or available <= day:
+        raise ValueError("invalid VM36 drill window or visibility")
     # Extra time for the two ordinary downloads does not extend comparison
     # windows. A slow diagnostic alone cannot earn a shadow follow-up day.
     comparable = (ends[4] - times[1] <= 300 and
                   ends[2] - times[1] <= 120 and ends[4] - times[3] <= 120)
-    minimum = min(rates)
-    results.setdefault(day, {})[ip] = Result(
-        available, comparable and MINIMUM <= minimum < EXCELLENT,
-        review_minimum=minimum if comparable and minimum >= EXCELLENT else None)
+    return day, incumbent, ip, times[0], ends[-1], min(rates) if comparable else Decimal(0)
+
+
+def add_drills(results, drills):
+    """Group disjoint receipts visible at the same decision; never award two days."""
+    grouped = defaultdict(list)
+    for path, available in drills:
+        day, incumbent, ip, start, end, minimum = read_drill(path, available)
+        if ip in results.get(day, {}):
+            raise ValueError("duplicate result for VM36 drill")
+        grouped[day, ip].append((start, end, incumbent, available, minimum))
+    pending = {}
+    for (day, ip), samples in grouped.items():
+        samples.sort()
+        _, _, incumbent, available, _ = samples[0]
+        previous_end = 0
+        for start, end, control, visible, _ in samples:
+            if start < previous_end or incumbent != control or available != visible:
+                raise ValueError("overlapping VM36 drills or conflicting control/visibility")
+            previous_end = end
+        minimum = min(sample[-1] for sample in samples)
+        pending[day, ip] = Result(available, MINIMUM <= minimum < EXCELLENT,
+                                  minimum if minimum >= EXCELLENT else None)
+    for (day, ip), result in pending.items():
+        results.setdefault(day, {})[ip] = result
+
+
+def add_drill(results, path, available):
+    add_drills(results, [(path, available)])
 
 
 @dataclass
@@ -404,6 +428,9 @@ ineligible Sidecar observations invalidate it. This advisory earns no
 verified days and grants no production eligibility.
 Supply the first later decision date. The transfer day comes from the samples.
 The receipt is a trusted operator input, never proof of a production path.
+Supply all completed same-day repeats together. For the same IP they must
+be disjoint with the same control and visibility date. The lowest round
+sets the day's result; an out-of-window pair invalidates the day.
 """
 
 
@@ -424,8 +451,8 @@ def main():
         if args.slots:
             slots = read_slots(args.slots)
             results = read_results(args.results) if args.results else {}
-            for path, available in args.drill or ():
-                add_drill(results, Path(path), date.fromisoformat(available))
+            add_drills(results, [(Path(path), date.fromisoformat(available))
+                                 for path, available in args.drill or ()])
             for report in shadow_queues(cycles, slots, results, args.queue_day):
                 if args.queue_day is None or report["decision_day"] == str(args.queue_day):
                     print(json.dumps(report))

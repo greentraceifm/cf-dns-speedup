@@ -20,6 +20,7 @@ SLOTS = ROOT / "tests/fixtures/midrange-slots-before-sync-20261208-12.tsv"
 DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-sanitized.txt"
 SLOW_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1630-sanitized.txt"
 DISCOVERY_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1744-sanitized.txt"
+EVENING_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1802-sanitized.txt"
 DRILL_IP = "104.17.142.200"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
@@ -164,6 +165,40 @@ class MidrangeReplay(unittest.TestCase):
         self.assertEqual(plans[-1]["planned_bytes"], 4 * FULL)
         self.assertEqual(plans[-1]["three_verified_days"], [])
         self.assertEqual(plans[-1]["isolated_pending_review"], [])
+
+    def test_evening_drill_vetoes_earlier_midrange_credit_in_either_order(self):
+        with SLOTS.open(encoding="utf-8-sig", newline="") as f:
+            slots = list(csv.DictReader(f, delimiter="\t"))
+        slots.append({**slots[-1], "beijing_day": day(5), "auto3": "104.21.37.100"})
+        simulated = self.tsv("simulated.tsv", supply.SLOT_FIELDS, slots)
+        for pair in ((DISCOVERY_DRILL, EVENING_DRILL), (EVENING_DRILL, DISCOVERY_DRILL)):
+            args = [OBS, "--slots", simulated]
+            for path in (DRILL, SLOW_DRILL, *pair):
+                args.extend(["--drill", path, day(5)])
+            report = json.loads(self.cli(*args, "--queue-day", day(5)))
+            self.assertEqual(ips(report)[0], DRILL_IP)
+            self.assertNotIn("162.159.131.3", ips(report))
+            self.assertEqual(report["queue"][0]["verified_probe_days"], [day(4)])
+            self.assertEqual(report["three_verified_days"], [])
+            self.assertEqual(report["isolated_pending_review"], [])
+
+    def test_same_day_drills_must_be_distinct_and_visible_together(self):
+        later = date.fromisoformat(day(5))
+        for clock, visible in ((None, later), ("15:18:25", later),
+                               ("19:00:00", later + timedelta(days=1))):
+            path = self.synthetic_drill([5] * 6, clock=clock) if clock else DRILL
+            with self.assertRaises(ValueError):
+                supply.add_drills({}, [(DRILL, later), (path, visible)])
+        other = self.synthetic_drill([5] * 6, clock="19:00:00")
+        other.write_text(other.read_text().replace("162.159.237.251", "162.159.237.250"))
+        with self.assertRaises(ValueError):
+            supply.add_drills({}, [(DRILL, later), (other, later)])
+        for seconds, passed in ((5, True), (3, True), (7, False)):
+            other = self.synthetic_drill([seconds] * 6, clock="19:00:00")
+            results = {}
+            supply.add_drills(results, [(DRILL, later), (other, later)])
+            self.assertEqual(results[START + timedelta(days=4)],
+                             {supply.IPv4Address(DRILL_IP): supply.Result(later, passed)})
 
     def test_newer_slow_drill_supersedes_late_fast_receipt_in_either_input_order(self):
         ip = "104.26.14.168"
