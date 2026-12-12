@@ -10,8 +10,10 @@ drill_limits --measure-isolated
 [[ ${ports[*]} == '1070 19170 19171 19171 19170 1070' ]] || fail paired_order
 drill_limits --measure-current
 [[ ${ports[*]} == 1070 && $timing == ' timing=current_only_v1' ]] || fail current_only
+drill_limits --measure-contrast
+[[ ${ports[*]} == '1070 19171 19171 1070' && $account == 1 && $timing == ' timing=contrast_v1' ]] || fail contrast_order
 drill_limits ""
-[[ ${#ports[@]} == 0 ]] || fail parse_only_download
+[[ ${#ports[@]} == 0 && $account == 0 ]] || fail parse_only_download
 drill_limits --measure-low-speed
 [[ $leg_seconds == 90 && $group_seconds == 600 && $timing == ' timing=low_speed_v1' ]] || fail slow_limits
 if drill_limits --measure-unknown; then fail unknown_mode; fi
@@ -130,29 +132,84 @@ tcp 0 0 192.0.2.9:1003 192.0.2.2:443 ESTABLISHED 101/xray"
   table="$table
 ${new/1002/1003}"
   if drill_delta_frame "$before" 202 0; then fail two_new_dials; fi
+  prior=$before curl_pid=202
+  if drill_flow_pair; then fail two_byte_flows; fi
+  table=$full
+  [[ $(drill_flow_pair) == "$frame" ]] || fail byte_pair
+  table=${full/4000/4001}
+  if drill_flow_pair; then fail wrong_byte_caller; fi
+  table=$base
+  if drill_flow_pair; then fail old_byte_flow; fi
   table="${full/1002 192.0.2.1:443 ESTABLISHED/1002 192.0.2.1:443 SYN_SENT}"
   if drill_delta_frame "$before" 202 0; then fail unfinished_dial; fi
   drill_counter_match '30 10' '32 11' || fail expected_opens
   for counts in '32 12' '33 11' '31 11' '32 10' '' 'bad'; do
     if drill_counter_match '30 10' "$counts"; then fail unexpected_opens; fi
   done
-  opens='30 10' counts='32 11' linked=2 observed=$frame delta=1 local_port=4000 measure=--measure-current
+  opens='30 10' counts='32 11' linked=2 observed=$frame delta=1 local_port=4000 account=1
   drill_opens() { printf '%s\n' "$counts"; }
   evidence=' corroborated_peer=192.0.2.1:443 socket_delta=1'
   [[ $(drill_current_result) == "$evidence active_delta=2 passive_delta=1 matching_frames=2 continuous=1" ]] || fail current_result
-  measure=--measure-isolated
+  account=0
   [[ $(drill_current_result) == "$evidence" ]] || fail paired_result
   for change in 'linked=1' 'local_port=4001' 'delta=0' 'counts=33 11'; do
     ( export "$change"; [[ -z $(drill_current_result) ]] ) || fail "ambiguous $change"
   done
   opens=""
   [[ -z $(drill_current_result) ]] || fail paired_missing_counters
-  measure=--measure-current
+  account=1
   [[ $(drill_current_result) == " opens=unavailable" ]] || fail current_missing_counters
 )
 
 (
-  measure=--measure-current
+  byte_edge=192.0.2.1 local_port=4000
+  byte_pair='127.0.0.1:4000 192.0.2.9:1002'
+  fixture_reply='ipv4 2 tcp 6 300 ESTABLISHED src=192.0.2.9 dst=192.0.2.1 sport=1002 dport=443 packets=100 bytes=6000 src=192.0.2.1 dst=192.0.2.9 sport=443 dport=1002 packets=600 bytes=22000000 [ASSURED]'
+  drill_timeout() {
+    [[ $1 == 3 && $2 == awk && ${!#} == /proc/net/nf_conntrack ]] || return 1
+    awk "${@:3:$#-3}" <<<"$table"
+  }
+  table="$fixture_reply"
+  [[ $(drill_reply_bytes "$byte_pair") == 22000000 ]] || fail reply_bytes
+  ( byte_edge=192.0.2.2; if drill_reply_bytes "$byte_pair"; then fail wrong_edge; fi )
+  for table in "" "${fixture_reply/sport=1002/sport=1001}" "${fixture_reply/dst=192.0.2.9/dst=192.0.2.8}" \
+      "${fixture_reply/dport=1002/dport=1001}" "$fixture_reply"$'\n'"$fixture_reply" "${fixture_reply/22000000/0x3}"; do
+    if drill_reply_bytes "$byte_pair"; then fail invalid_reply; fi
+  done
+  byte_valid=1 byte_frames=2 last_reply=18000000 table=$fixture_reply
+  [[ $(drill_byte_result) == ' byte_check=consistent byte_frames=2 edge_reply_bytes=22000000' ]] || fail corroboration
+  for change in 'byte_valid=0' 'byte_frames=1' 'last_reply=23000000' 'local_port=4001'; do
+    ( export "$change"; [[ $(drill_byte_result) == ' byte_check=unknown '* ]] ) || fail "byte evidence $change"
+  done
+  for size in 20971519 26214401; do
+    table=${fixture_reply/22000000/$size}
+    [[ $(drill_byte_result) == ' byte_check=unknown '* ]] || fail body_size
+  done
+  tmp=$(mktemp -d)
+  trap 'rm -f -- "$tmp/body"; rmdir -- "$tmp"' EXIT
+  drill_require_time() { :; }
+  drill_flow_pair() { printf '%s\n' "$byte_pair"; }
+  byte_frames=0 last_size=0 last_reply=0
+  printf 'a' >"$tmp/body"
+  table=${fixture_reply/22000000/100}
+  drill_note_bytes "$byte_pair"
+  drill_note_bytes
+  [[ $byte_frames == 1 ]] || fail duplicate_progress
+  printf 'abc' >"$tmp/body"
+  table=${fixture_reply/22000000/200}
+  drill_note_bytes
+  [[ $byte_frames == 2 ]] || fail byte_progress
+  table=${fixture_reply/22000000/120}
+  if drill_note_bytes; then fail reply_decreased; fi
+  drill_reset_body
+  [[ ! -s $tmp/body ]] || fail stale_body
+  byte_frames=0 last_size=0 last_reply=0
+  drill_note_bytes "$byte_pair"
+  [[ $byte_frames == 0 && $last_reply == 0 ]] || fail previous_body_used_before_first_byte
+)
+
+(
+  drill_limits --measure-contrast
   waited=0
   drill_require_time() { [[ $1 == 4 ]]; }
   sleep() { ((waited+=1)); }
@@ -161,10 +218,17 @@ ${new/1002/1003}"
   drill_baseline
   [[ $waited == 2 && $delta == 1 && $prior == 'old client edge' ]] || fail stable_baseline
   drill_delta_frame() { printf 'old client edge%s\n' "$waited"; }
-  if ( drill_baseline ) 2>/dev/null; then fail changing_baseline; fi
-  measure=--measure-isolated
+  if msg=$(drill_baseline 2>&1); then fail changing_baseline; fi
+  [[ $msg == *'leg=1 skipped completed_legs=0 verified_bytes=0' ]] || fail busy_first_leg
+  completed_legs=3
+  if msg=$(drill_baseline 2>&1); then fail busy_last_leg; fi
+  [[ $msg == *'leg=4 skipped completed_legs=3 verified_bytes=62914560' ]] || fail busy_partial
+  drill_delta_frame() { if (( waited < 8 )); then return 1; fi; printf 'old client edge\n'; }
+  ( drill_baseline; [[ $waited == 9 && $delta == 1 ]] ) || fail late_quiet_window
+  drill_limits --measure-isolated
+  [[ $completed_legs == 0 ]] || fail reset_leg_count
   drill_baseline
-  [[ $waited == 2 && $delta == 1 ]] || fail delayed_pair
+  [[ $waited == 2 && $delta == 0 ]] || fail delayed_pair
 )
 
 if [[ $OSTYPE != linux* ]]; then

@@ -14,11 +14,19 @@ drill_limits() {
   group_start=""
   timing=""
   ports=()
+  account=0
+  completed_legs=0
   case "$1" in
     "") ;;
     --measure-current)
       ports=(1070)
+      account=1
       timing=" timing=current_only_v1"
+      ;;
+    --measure-contrast)
+      ports=(1070 19171 19171 1070)
+      account=1
+      timing=" timing=contrast_v1"
       ;;
     --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
     --measure-low-speed)
@@ -374,13 +382,13 @@ drill_delta_frame() {
 drill_baseline() {
   local attempt before anchor snapshot
   delta=0
-  # A current-only diagnostic can wait briefly without spending download
-  # bytes. Paired measurements keep the original timing between legs.
-  for attempt in 1 2 3 4 5; do
+  # Wait for two matching snapshots before spending bytes on a diagnostic.
+  # Six-leg replays keep their original timing and total budget.
+  for ((attempt=1; attempt<=10; attempt++)); do
     drill_require_time 4
     if opens=$(drill_opens) && prior=$(drill_delta_frame "" 0 1) &&
        before=$(drill_opens) && [[ $before == "$opens" ]]; then
-      if [[ $measure != --measure-current ]]; then delta=1; return; fi
+      if (( !account )); then delta=1; return; fi
       if [[ -n ${anchor+x} && $anchor == "$opens" && $snapshot == "$prior" ]]; then
         delta=1
         return
@@ -390,10 +398,10 @@ drill_baseline() {
     else
       unset anchor
     fi
-    if [[ $measure != --measure-current ]]; then return 0; fi
-    if (( attempt < 5 )); then sleep 1; fi
+    if (( !account )); then return 0; fi
+    if (( attempt < 10 )); then sleep 1; fi
   done
-  die "ordinary baseline busy; no download started"
+  die "ordinary baseline busy; leg=$((completed_legs+1)) skipped completed_legs=$completed_legs verified_bytes=$((completed_legs*20971520))"
 }
 
 drill_note_frame() {
@@ -405,10 +413,76 @@ drill_note_frame() {
   fi
 }
 
+# Independent byte check for the ordinary leg. Ignore unrelated traffic
+# outside the measured edge, but reject a second new dial to the same edge.
+# Keep the aggregate TCP-open veto in drill_current_result independent.
+drill_flow_pair() {
+  { printf '%s\n' "$prior"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
+    awk -v owner="$pid/" -v client="$curl_pid/" -v edge="$incumbent:443" '
+    $1=="old" && !header {old[$2 SUBSEP $3]=1; next}
+    $1=="Proto" && /PID\/Program/ {header++; next}
+    $1~/^tcp/ {
+      if(!header || NF!=7)bad=1
+      l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
+      if($6=="ESTABLISHED" && index($7,client)==1 && r=="127.0.0.1:1070"){caller=l; nc++}
+      if((l SUBSEP r) in old || $6=="TIME_WAIT")next
+      if(r==edge && $7=="-")bad=1
+      if(index($7,owner)!=1)next
+      if(l=="127.0.0.1:1070" && $6=="ESTABLISHED"){inlet=r; ni++}
+      if(r==edge){dial=l; n++; if($6!="ESTABLISHED")bad=1}
+    }
+    END {
+      if(header!=1 || bad || nc!=1 || ni!=1 || n!=1 || caller!=inlet ||
+         caller!~/^127[.]0[.]0[.]1:[0-9]+$/ || dial!~/^[0-9.]+:[0-9]+$/)exit 1
+      print caller,dial
+    }'
+}
+
+drill_reply_bytes() {
+  local dial=${1#* }
+  drill_timeout 3 awk -v host="${dial%:*}" -v port="${dial##*:}" -v edge="$byte_edge" '
+    $1=="ipv4" && $3=="tcp" && $7=="src=" host && $8=="dst=" edge &&
+    $9=="sport=" port && $10=="dport=443" {
+      if(++n!=1 || $13!="src=" edge || $14!="dst=" host || $15!="sport=443" ||
+         $16!="dport=" port || $18!~/^bytes=[1-9][0-9]*$/ || length($18)>14)bad=1
+      value=substr($18,7)
+    }
+    END {if(n!=1 || bad)exit 1; print value}
+  ' /proc/net/nf_conntrack 2>/dev/null
+}
+
+drill_reset_body() {
+  # curl opens its output on the first body bytes, after the handshake.
+  : >"$tmp/body"
+}
+
+drill_note_bytes() {
+  local pair=${1:-} size reply
+  [[ -s $tmp/body ]] || return 0
+  drill_require_time 7
+  size=$(wc -c <"$tmp/body") || return 1
+  if [[ -z $pair ]]; then pair=$(drill_flow_pair) || return 1; fi
+  reply=$(drill_reply_bytes "$pair") || return 1
+  [[ -z $byte_pair || $pair == "$byte_pair" ]] || return 1
+  (( size >= last_size && reply >= last_reply && reply >= size && reply <= 26214400 )) || return 1
+  if (( size > last_size && reply > last_reply )); then byte_frames=$((byte_frames+1)); fi
+  byte_pair=$pair last_size=$size last_reply=$reply
+}
+
+drill_byte_result() {
+  local reply
+  if (( byte_valid && byte_frames >= 2 )) && [[ $byte_pair == "127.0.0.1:$local_port "* ]] &&
+     reply=$(drill_reply_bytes "$byte_pair") && (( reply >= last_reply && reply >= 20971520 && reply <= 26214400 )); then
+    printf ' byte_check=consistent byte_frames=%d edge_reply_bytes=%d' "$byte_frames" "$reply"
+  else
+    printf ' byte_check=unknown byte_frames=%d' "$byte_frames"
+  fi
+}
+
 drill_current_result() {
   local after active passive current accepted
   if [[ -z $opens ]] || ! after=$(drill_opens); then
-    if [[ $measure == --measure-current ]]; then printf ' opens=unavailable'; fi
+    if (( account )); then printf ' opens=unavailable'; fi
     return 0
   fi
   read -r active passive <<<"$opens"
@@ -417,7 +491,7 @@ drill_current_result() {
      drill_counter_match "$opens" "$after"; then
     printf ' corroborated_peer=%s:443 socket_delta=1' "$incumbent"
   fi
-  if [[ $measure == --measure-current ]]; then
+  if (( account )); then
     printf ' active_delta=%d passive_delta=%d matching_frames=%d continuous=%d' \
       "$((current-active))" "$((accepted-passive))" "$linked" "$delta"
   fi
@@ -587,16 +661,19 @@ if [[ -n $measure ]]; then
   for port in "${ports[@]}"; do
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
     delta=0; linked=0; prior=""; observed=""; corroboration=""
+    byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent
       if [[ $port == 19171 ]]; then mode=isolated_fixed_candidate; expected=$candidate; fi
+      byte_edge=$expected
       start_private
     else
       drill_baseline
     fi
     drill_stat "$pid" && [[ $proc_birth == "$birth" && $proc_state != Z ]] &&
       cmp -s "$RUNTIME_JSON" "$tmp/baseline" || die "production changed"
+    drill_reset_body
     drill_leg_budget
     registering=1
     drill_exec_child curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
@@ -611,10 +688,13 @@ if [[ -n $measure ]]; then
     cl=""
     # A dial in SYN_SENT is not a usable frame. Let the initial handshake
     # finish first. TCP counters still span the full interval from baseline.
-    if [[ $measure == --measure-current ]]; then sleep 1; fi
+    if (( account )); then sleep 1; fi
     while kill -0 "$curl_pid" 2>/dev/null; do
       drill_require_time
       (( tick <= leg_end )) || die "download deadline exceeded"
+      if (( account && byte_valid && port == 1070 )); then
+        drill_note_bytes || byte_valid=0
+      fi
       if [[ $port != 1070 ]]; then
         drill_require_time 4
         drill_owned_child "$probe_pid" "$probe_birth" || die "private process changed"
@@ -634,6 +714,9 @@ if [[ -n $measure ]]; then
         if [[ -n $frame ]]; then
           [[ -z $cl || $frame == "$cl $tuple" ]] || die "private connection changed"
           read -r cl tuple <<<"$frame"
+          if (( account && byte_valid )); then drill_note_bytes "$frame" || byte_valid=0; fi
+        elif (( account )) && [[ -n $cl || -s $tmp/body ]]; then
+          byte_valid=0
         fi
       elif (( delta )); then
         drill_require_time 4
@@ -651,6 +734,10 @@ if [[ -n $measure ]]; then
     if [[ $port == 1070 ]]; then
       corroboration=$(drill_current_result)
     elif [[ -n $cl && $cl == "127.0.0.1:$local_port" ]]; then peer="$expected:443"; fi
+    if (( account )); then
+      drill_require_time 4
+      corroboration+=$(drill_byte_result)
+    fi
     sha=unknown
     if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
     [[ $rc == 0 && $http == 200 && $bytes == 20971520 && $(wc -c <"$tmp/body") -eq 20971520 &&
@@ -661,6 +748,7 @@ if [[ -n $measure ]]; then
     if [[ $port != 1070 ]]; then tuple=redacted; fi
     printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \
       "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha" "$corroboration"
+    completed_legs=$((completed_legs+1))
     if [[ -n $probe_pid ]]; then
       drill_owned_child "$probe_pid" "$probe_birth" || die "private child changed"
       drill_stop_child "$probe_pid" "$probe_birth" || die "private child failed to stop"
