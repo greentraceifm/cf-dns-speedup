@@ -18,10 +18,14 @@ drill_limits() {
   completed_legs=0
   case "$1" in
     "") ;;
-    --measure-current)
+    --measure-current|--measure-current-low-speed)
       ports=(1070)
       account=1
       timing=" timing=current_only_v1"
+      if [[ $1 == --measure-current-low-speed ]]; then
+        leg_seconds=90
+        timing=" timing=current_low_speed_v1"
+      fi
       ;;
     --measure-contrast)
       ports=(1070 19171 19171 1070)
@@ -500,17 +504,30 @@ drill_current_result() {
 # Keep timings separate from the six-leg receipt. time_appconnect includes
 # SOCKS setup. The response interval starts at the first header byte.
 drill_transfer_phases() {
-  awk -v tls="$1" -v first="$2" -v total="$3" '
+  awk -v tls="$1" -v first="$2" -v total="$3" -v received="$4" '
     function duration(s) {return s ~ /^[0-9]+[.][0-9]+$/ && length(s)<=12}
     BEGIN {
       if (!duration(tls) || !duration(first) || !duration(total) ||
+          received !~ /^[1-9][0-9]*$/ || received+0>20971520 ||
           tls+0<=0 || tls+0>first+0 || first+0>=total+0) {
         print "phases=unknown"
         exit
       }
       printf "tls_ready_s=%s ttfb_s=%s after_tls_s=%.6f response_s=%.6f response_MiBps=%.3f\n",
-             tls,first,first-tls,total-first,20/(total-first)
+             tls,first,first-tls,total-first,received/1048576/(total-first)
     }'
+}
+
+drill_transfer_diagnostic() {
+  local status=rejected
+  if [[ $rc == 0 && $http == 200 && $bytes == 20971520 && $1 == 20971520 &&
+        $sha == ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3 ]]; then
+    status=complete
+  fi
+  printf 'leg=%d mode=%s transfer=%s rc=%s http=%s bytes=%s file_bytes=%s elapsed=%s %s\n' \
+    "$((completed_legs+1))" "$mode" "$status" "$rc" "$http" "$bytes" "$1" "$elapsed" \
+    "$(drill_transfer_phases "$tls_ready" "$first_byte" "$elapsed" "$bytes")" >&2
+  [[ $status == complete ]]
 }
 
 drill_finish() {
@@ -756,14 +773,12 @@ if [[ -n $measure ]]; then
     fi
     sha=unknown
     if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
-    [[ $rc == 0 && $http == 200 && $bytes == 20971520 && $(wc -c <"$tmp/body") -eq 20971520 &&
-      $sha == ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3 ]] ||
+    file_bytes=$(wc -c <"$tmp/body")
+    drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
       die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
     rate=$(awk -v t="$elapsed" -v limit="$budget" 'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",20/t}')
     [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
     if [[ $port != 1070 ]]; then tuple=redacted; fi
-    printf 'leg=%d mode=%s %s\n' "$((completed_legs+1))" "$mode" \
-      "$(drill_transfer_phases "$tls_ready" "$first_byte" "$elapsed")" >&2
     printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \
       "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha" "$corroboration"
     completed_legs=$((completed_legs+1))

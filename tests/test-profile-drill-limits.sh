@@ -10,6 +10,9 @@ drill_limits --measure-isolated
 [[ ${ports[*]} == '1070 19170 19171 19171 19170 1070' ]] || fail paired_order
 drill_limits --measure-current
 [[ ${ports[*]} == 1070 && $timing == ' timing=current_only_v1' ]] || fail current_only
+drill_limits --measure-current-low-speed
+[[ ${ports[*]} == 1070 && $account == 1 && $leg_seconds == 90 && $group_seconds == 300 &&
+   $timing == ' timing=current_low_speed_v1' ]] || fail slow_current_only
 drill_limits --measure-contrast
 [[ ${ports[*]} == '1070 19171 19171 1070' && $account == 1 && $timing == ' timing=contrast_v1' ]] || fail contrast_order
 drill_limits ""
@@ -18,14 +21,31 @@ drill_limits --measure-low-speed
 [[ $leg_seconds == 90 && $group_seconds == 600 && $timing == ' timing=low_speed_v1' ]] || fail slow_limits
 if drill_limits --measure-unknown; then fail unknown_mode; fi
 
-[[ $(drill_transfer_phases 1.300000 1.650000 5.650000) == \
+[[ $(drill_transfer_phases 1.300000 1.650000 5.650000 20971520) == \
   'tls_ready_s=1.300000 ttfb_s=1.650000 after_tls_s=0.350000 response_s=4.000000 response_MiBps=5.000' ]] ||
   fail transfer_phases
 for first in unknown '' 0.000000 1.200000 5.650000 5.700000; do
-  [[ $(drill_transfer_phases 1.300000 "$first" 5.650000) == phases=unknown ]] || fail invalid_first_byte
+  [[ $(drill_transfer_phases 1.300000 "$first" 5.650000 20971520) == phases=unknown ]] || fail invalid_first_byte
 done
-[[ $(drill_transfer_phases 0.000000 1.000000 2.000000) == phases=unknown ]] || fail missing_tls
-[[ $(drill_transfer_phases 1.000000 1.000000 nan) == phases=unknown ]] || fail invalid_total
+[[ $(drill_transfer_phases 0.000000 1.000000 2.000000 20971520) == phases=unknown ]] || fail missing_tls
+[[ $(drill_transfer_phases 1.000000 1.000000 nan 20971520) == phases=unknown ]] || fail invalid_total
+for size in 0 20971521 -1 nan; do
+  [[ $(drill_transfer_phases 1.000000 1.200000 3.000000 "$size") == phases=unknown ]] || fail invalid_bytes
+done
+(
+  mode=production_socks_1070 http=200 rc=28 bytes=9367700 sha=unknown
+  tls_ready=1.200000 first_byte=2.000000 elapsed=35.000000
+  if diag=$(drill_transfer_diagnostic "$bytes" 2>&1); then fail partial_accepted; fi
+  [[ $diag == *'transfer=rejected rc=28 '* && $diag == *'response_MiBps=0.271' ]] || fail partial_timing
+  bytes=20971520 sha=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+  if drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail timeout_accepted; fi
+  rc=0
+  if drill_transfer_diagnostic 9367700 2>/dev/null; then fail short_file_accepted; fi
+  if sha=wrong drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail digest_ignored; fi
+  if http=206 drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail partial_http_accepted; fi
+  receipt=$(drill_transfer_diagnostic "$bytes" 2>/dev/null) || fail complete_rejected
+  [[ -z $receipt ]] || fail polluted_stdout
+)
 
 midnight=$((20000 * 86400 - 28800))
 cutoff=$((midnight + 255 * 60))
