@@ -18,6 +18,7 @@ ACCEPTED_OLD = {
     "tools/vm36-paired-probe.sh": "aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348",
 }
 CURRENT_BASE = "ad9de7372bafd3c23d5ea2a7713a4e73ac26439f"
+RETENTION_BASE = "a995a090ef4b07cb023c7577d3d8384e5119aca1"
 CURRENT_OLD = {
     **ACCEPTED_OLD,
     "cf-dns-speedup.sh": "190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3",
@@ -34,6 +35,7 @@ DRIVER = "tools/vm36-release-transaction.sh"
 # Only reviewed transaction implementations may receive a third (baseline) argument.
 # Never execute the target commit's shell code to discover its capabilities.
 DRIVER_BASELINES = {
+    "6d5aaad20bf20045249412b7cfd5829253f598880a83cff7e57b0b50f89c1b7d": (ACCEPTED_BASE, CURRENT_BASE, RETENTION_BASE),
     RETENTION_DRIVER: (ACCEPTED_BASE, CURRENT_BASE),
     "0d0136d4760a29832276f54794ead4ed428df5aa2a65b3b8952e058a5339f620": (ACCEPTED_BASE,),
     "26ac7d3ffd55df15234f228a2c56cb3cedc8edb522c8d64c8512ac80231bb511": (ACCEPTED_BASE, CURRENT_BASE),
@@ -61,22 +63,23 @@ def blob(commit, name):
 def build(commit, baseline=None, *, retention_only=False):
     if baseline is None:
         baseline = BASE
-    if baseline not in (BASE, ACCEPTED_BASE, CURRENT_BASE):
+    if baseline not in (BASE, ACCEPTED_BASE, CURRENT_BASE, RETENTION_BASE):
         raise ValueError("unknown production baseline")
     if not re.fullmatch("[0-9a-f]{40}", commit) or git("cat-file", "-t", commit) != b"commit\n":
         raise ValueError("a full lowercase commit object ID is required")
     git("merge-base", "--is-ancestor", baseline, commit)
     baseline_sync = blob(baseline, SYNC)
     target_sync = blob(commit, SYNC)
-    if (not baseline_sync or hashlib.sha256(baseline_sync).hexdigest() != SYNC_SHA256
+    installed_sha = RETENTION_SHA256 if baseline == RETENTION_BASE else SYNC_SHA256
+    if (not baseline_sync or hashlib.sha256(baseline_sync).hexdigest() != installed_sha
             or (not retention_only and baseline_sync != target_sync)):
         raise ValueError(f"target commit must retain {SYNC} from the production baseline")
-    if retention_only and (baseline != CURRENT_BASE or not target_sync
+    if retention_only and (baseline != CURRENT_BASE or commit != RETENTION_BASE or not target_sync
                            or hashlib.sha256(target_sync).hexdigest() != RETENTION_SHA256):
         raise ValueError("retention release requires the exact installed baseline and reviewed sync")
     manifest = []
     payload = {}
-    pins = {ACCEPTED_BASE: ACCEPTED_OLD, CURRENT_BASE: CURRENT_OLD}.get(baseline)
+    pins = {ACCEPTED_BASE: ACCEPTED_OLD, CURRENT_BASE: CURRENT_OLD, RETENTION_BASE: CURRENT_OLD}.get(baseline)
     for name in FILES:
         old = blob(baseline, name)
         new = blob(commit, name)
@@ -156,7 +159,7 @@ def publish(commit, wire):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("commit", help="full target commit (default action is offline)")
-    parser.add_argument("--baseline", choices=(BASE, ACCEPTED_BASE, CURRENT_BASE), default=BASE,
+    parser.add_argument("--baseline", choices=(BASE, ACCEPTED_BASE, CURRENT_BASE, RETENTION_BASE), default=BASE,
                         help="exact installed production commit (default: %(default)s)")
     parser.add_argument("--publish-approved-commit", metavar="SHA", help="explicit main-thread green commit")
     parser.add_argument("--retention-only", action="store_true", help="only the pinned competition retention update")

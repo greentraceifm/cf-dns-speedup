@@ -10,6 +10,11 @@ if [[ ${1-} == --current-baseline ]]; then
   accepted_base=$current_base
   accepted_old=("${current_old[@]}")
   shift
+elif [[ ${1-} == --retention-baseline ]]; then
+  accepted_base=$retention_base
+  accepted_old=("${current_old[@]}")
+  sync_sha=$retention_sha
+  shift
 fi
 busybox awk 'BEGIN{exit mktime("2026 12 12 00 00 00")<=0}'
 fixture_blob() {
@@ -152,7 +157,7 @@ if [[ $accepted_base == "$current_base" && $# == 0 ]]; then
   selected_base=$current_base
   for case_name in retention_ok retention_http retention_drift retention_wrong retention_default; do
     prepare
-    cp "$repo/sidecar-auto-sync.sh" "$stage/release/"
+    git -C "$repo" --no-replace-objects cat-file blob "$retention_base:sidecar-auto-sync.sh" > "$stage/release/sidecar-auto-sync.sh"
     [[ $(file_sha "$stage/release/sidecar-auto-sync.sh") == "$retention_sha" ]]
     selector="$current_base:retention"
     case $case_name in
@@ -167,7 +172,7 @@ if [[ $accepted_base == "$current_base" && $# == 0 ]]; then
     if [[ $case_name == retention_ok ]]; then
       if ((rc)); then cat "$fixture/result"; exit 1; fi
       grep -Fxq "VM36_RELEASE=PASS commit=$commit" "$fixture/result"
-      cmp "$app_fixture/sidecar-auto-sync.sh" "$repo/sidecar-auto-sync.sh"
+      cmp "$app_fixture/sidecar-auto-sync.sh" "$stage/release/sidecar-auto-sync.sh"
       cmp "$work/production-sync" "$fixture"/root/openwrt-backup/vm36-release-*/sidecar-auto-sync.sh
     else
       ((rc != 0))
@@ -184,6 +189,7 @@ fi
 for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http sync_drift foreign \
     upgrade upgrade_old_{0,1,2} upgrade_manifest_{0,1,2} upgrade_payload_{0,1,2} \
     upgrade_missing_probe upgrade_already_new upgrade_sync_before upgrade_sync_after unknown_base; do
+  if [[ $accepted_base == "$retention_base" && $case_name != upgrade* ]]; then continue; fi
   selected_base=$legacy_base
   case $case_name in upgrade*) selected_base=$accepted_base;; unknown_base) selected_base=$commit;; esac
   prepare

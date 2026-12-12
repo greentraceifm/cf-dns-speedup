@@ -169,7 +169,10 @@ class CurrentBaselineSelection(BaselineSelection):
 
     def test_retention_only(self):
         self.new.update(self.old)
-        self.new[deploy.SYNC] = (root / deploy.SYNC).read_bytes().replace(b"\r\n", b"\n")
+        self.new[deploy.SYNC] = b"reviewed retention\n"
+        self.enterContext(patch.object(deploy, "RETENTION_BASE", self.target))
+        self.enterContext(patch.object(deploy, "RETENTION_SHA256", hashlib.sha256(self.new[deploy.SYNC]).hexdigest()))
+        self.enterContext(patch.object(deploy, "RETENTION_DRIVER", hashlib.sha256(self.new[deploy.DRIVER]).hexdigest()))
         build = lambda: deploy.build(self.target, self.baseline, retention_only=True)
         manifest, driver, wire = build()
         self.assertEqual(manifest, f"{deploy.SYNC}\t{deploy.SYNC_SHA256}\t{deploy.RETENTION_SHA256}\n")
@@ -180,6 +183,15 @@ class CurrentBaselineSelection(BaselineSelection):
         for name in (*deploy.FILES, deploy.DRIVER, deploy.SYNC):
             with self.subTest(name=name), patch.dict(self.new, {name: b"other\n"}), self.assertRaises(ValueError):
                 build()
+
+
+class RetentionBaselineSelection(BaselineSelection):
+    baseline = deploy.RETENTION_BASE
+    pin_field = "CURRENT_OLD"
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(deploy, "RETENTION_SHA256", deploy.SYNC_SHA256))
 
 
 if __name__ == "__main__":

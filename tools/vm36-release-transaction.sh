@@ -11,6 +11,7 @@ accepted_old=(
   aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348
 )
 current_base=ad9de7372bafd3c23d5ea2a7713a4e73ac26439f
+retention_base=a995a090ef4b07cb023c7577d3d8384e5119aca1
 current_old=(
   190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3
   fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4
@@ -248,6 +249,7 @@ release() (
     "$legacy_base") ;;
     "$accepted_base") pins=("${accepted_old[@]}");;
     "$current_base") pins=("${current_old[@]}");;
+    "$retention_base") pins=("${current_old[@]}"); sync_sha=$retention_sha;;
     "$current_base:retention")
       files=(sidecar-auto-sync.sh)
       pins=("$sync_sha")
