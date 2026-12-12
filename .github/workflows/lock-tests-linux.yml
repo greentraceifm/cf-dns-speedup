@@ -84,6 +84,13 @@ jobs:
         shell: bash
         run: bash -x tests/test-sidecar-gate-lock-bridge.sh
 
+      - name: Verify offline planner decisions and rollback ownership
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash tests/test-rollback-ownership.sh
+          bash tools/replay-task4-vm36.sh
+
       - name: Run full regression with strict lock enforcement
         shell: bash
         run: |

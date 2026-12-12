@@ -6,16 +6,38 @@ TEST_TMP="$(mktemp -d)"
 . "$ROOT/sidecar-auto-sync.sh"
 trap 'rm -rf "$TEST_TMP"' EXIT
 APP_DIR="$TEST_TMP/app"
+export TZ=UTC
+TEST_EPOCH=1785299400  # 2026-07-29 04:30 UTC
+current_epoch() { printf '%s\n' "$TEST_EPOCH"; }
 STAGING_FILE="$APP_DIR/candidate-staging/sidecar-candidates.latest.tsv"
 QUALIFIED_FILE="$APP_DIR/router-candidate-competition-qualified.tsv"
+CANARY_HISTORY_FILE="$APP_DIR/router-candidate-canary-history.tsv"
+WATCHLIST_FILE="$APP_DIR/router-candidate-watchlist.tsv"
+REVIEWED="$TEST_TMP/reviewed.tsv"
+BASELINES="$TEST_TMP/incumbents.tsv"
+primary_probes="$TEST_TMP/primary-probes.tsv"
+fixture_probes() (
+  date() { if [ "$1" = +%s ]; then echo "$TEST_EPOCH"; else command date "$@"; fi; }
+  export -f date
+  export TEST_EPOCH APP_DIR
+  export CFIP_ROUTER_CANARY_HISTORY_FILE="$CANARY_HISTORY_FILE"
+  export CFIP_ROUTER_PRIMARY_CANARY_HISTORY_FILE="$PRIMARY_CANARY_HISTORY_FILE"
+  export CFIP_ROUTER_CANARY_QUALIFIED_FILE="$TEST_TMP/gate-competition.tsv"
+  export CFIP_ROUTER_PRIMARY_CANARY_QUALIFIED_FILE="$TEST_TMP/gate-primary.tsv"
+  bash "$ROOT/router-candidate-gate.sh" "$1" --emit-probes
+)
+review_candidates() {
+  fixture_probes qualify >"$TEST_TMP/probes.tsv"
+  choose_qualified_candidates "$@" "$TEST_TMP/probes.tsv" "$((TEST_EPOCH - 1800))"
+}
 CFIP_AUTO_SYNC_RECORDS="auto3.example.test auto4.example.test"
 CFIP_AUTO_SYNC_PRIMARY_RECORDS="auto.example.test auto1.example.test auto2.example.test"
 CF_RECORD_NAMES="auto.example.test auto1.example.test auto2.example.test auto3.example.test auto4.example.test"
 mkdir -p "$(dirname "$STAGING_FILE")"
 cat >"$STAGING_FILE" <<'DATA'
 schema_version	exported_epoch	observed_at	candidate_ip	direct_MBps	round1_MBps	round2_MBps	min_MBps	avg_MBps	http1	http2	status	path_mode	candidate_tier
-cfip-sidecar-candidates-v2	1785000000	2026-07-29 03:30:00	104.17.1.10	9.00	4.70	4.60	4.60	4.65	200	200	low	sidecar_proxy	observation
-cfip-sidecar-candidates-v2	1785000000	2026-07-29 03:31:00	104.17.1.11	9.00	4.30	4.20	4.20	4.25	200	200	low	sidecar_proxy	observation
+cfip-sidecar-candidates-v2	1785297600	2026-07-29 03:30:00	104.17.1.10	9.00	4.70	4.60	4.60	4.65	200	200	low	sidecar_proxy	observation
+cfip-sidecar-candidates-v2	1785297600	2026-07-29 03:31:00	104.17.1.11	9.00	4.30	4.20	4.20	4.25	200	200	low	sidecar_proxy	observation
 DATA
 cat >"$QUALIFIED_FILE" <<'DATA'
 candidate_ip	consecutive_pass_days	pass_exports	window_min_MBps	window_avg_MBps	last_observed_at	status	path_mode
@@ -37,9 +59,21 @@ awk -F '\t' 'NR==1 && $1=="104.17.1.1"{a=1} NR==2 && $1=="104.17.8.8"{b=1} END{e
   "$TEST_TMP/portable-ranking.tsv" \
   || { echo "portable numeric ranking is wrong" >&2; exit 1; }
 
-choose_qualified_candidates "$QUALIFIED"
+append_watch_result() {
+  local observed="$1" ip="$2" epoch="$3" minimum="$4" average="$5" status="$6"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t200\t200\t20000000\t20000000\t%s\trouter_isolated_xray\n' \
+    "$observed" "$ip" "$epoch" "$minimum" "$(awk -v a="$average" -v m="$minimum" 'BEGIN {printf "%.2f", 2*a-m}')" \
+    "$minimum" "$average" "$status" >>"$CANARY_HISTORY_FILE"
+}
+printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$CANARY_HISTORY_FILE"
+append_watch_result '2026-07-29 04:16:00' 104.17.1.10 1785297600 4.60 4.70 pass
+append_watch_result '2026-07-29 04:15:00' 104.17.1.11 1785297600 4.20 4.40 pass
+PLAN="$TEST_TMP/canary-plan.tsv"
+build_canary_plan "$CURRENT" "$PLAN"
+review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
 [ "$(awk -F '\t' 'NR==1{print $1}' "$QUALIFIED")" = 104.17.1.10 ] || { echo "minimum-speed ranking is wrong" >&2; exit 1; }
-build_competition_targets "$CURRENT" "$QUALIFIED" "$TARGETS"
+printf '104.17.137.93\t3.00\n104.17.153.15\t3.00\n' >"$BASELINES"
+build_competition_targets "$CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
 awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.1.10" && $5=="challenger"{a=1} $1=="auto4.example.test" && $2=="104.17.1.11"{b=1} END{exit(a&&b)?0:1}' "$TARGETS"
 if grep -Eq '^auto(1|2)?\.example\.test\t' "$TARGETS"; then echo "primary record entered competition write plan" >&2; exit 1; fi
 choose_pending_target "$CURRENT" "$TARGETS" "$PENDING"
@@ -68,7 +102,7 @@ awk -F '\t' 'NR==1 && $1=="auto4.example.test" && $2=="104.17.1.10" && $3=="104.
   || { echo "existing duplicate competition slots did not select a safe repair" >&2; exit 1; }
 
 head -n 1 "$QUALIFIED" >"$TEST_TMP/one-qualified.tsv"
-build_competition_targets "$CURRENT" "$TEST_TMP/one-qualified.tsv" "$TARGETS"
+build_competition_targets "$CURRENT" "$TEST_TMP/one-qualified.tsv" "$TARGETS" "$BASELINES"
 awk -F '\t' '$1=="auto3.example.test" && $2=="104.17.1.10" && $5=="challenger"{a=1} $1=="auto4.example.test" && $2=="104.17.153.15" && $5=="retained"{b=1} END{exit(a&&b)?0:1}' "$TARGETS"
 
 : >"$TEST_TMP/no-qualified.tsv"
@@ -85,6 +119,94 @@ awk -F '\t' '$1=="auto3.example.test" && $2=="104.26.7.141" && $5=="retained"{a=
 choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
 [ ! -s "$PENDING" ] && [ "$COMPETITION_TRANSITION_STATE" = none ] \
   || { echo "retained competition targets produced a duplicate update plan" >&2; exit 1; }
+
+(
+  QUALIFIED_FILE="$TEST_TMP/hold-qualification.tsv"
+  CANARY_HISTORY_FILE="$TEST_TMP/hold-history.tsv"
+  head -n 1 "$APP_DIR/router-candidate-competition-qualified.tsv" >"$QUALIFIED_FILE"
+  head -n 1 "$APP_DIR/router-candidate-canary-history.tsv" >"$CANARY_HISTORY_FILE"
+  for row in '104.26.7.141 4.22 4.50' '104.17.131.246 4.00 4.40' '104.21.37.100 4.25 4.48'; do
+    read -r ip minimum average <<<"$row"
+    printf '%s\t5\t5\t%s\t%s\t2026-07-29 04:15:00\tcompetition_qualified\trouter_isolated_xray\n' \
+      "$ip" "$minimum" "$average" >>"$QUALIFIED_FILE"
+    append_watch_result '2026-07-29 04:15:00' "$ip" 1785297600 "$minimum" "$average" pass
+  done
+  printf 'candidate_ip\tsource_export_epoch\tsource\n104.21.37.100\t1785297600\tstaging\n' >"$PLAN"
+  printf '104.26.7.141\t1785297600\tretained\n' >>"$PLAN"
+  sed -i '/104\.17\.131\.246/d' "$CANARY_HISTORY_FILE"
+  review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+  choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+  [ ! -s "$PENDING" ] && grep -q $'auto3.example.test\t.*\tmeasured_retained$' "$TARGETS" \
+    && grep -q $'auto4.example.test\t.*\tawaiting_incumbent_probe$' "$TARGETS" \
+    || { echo "0.03 gap displaced the measured incumbent or transferred the write to auto4" >&2; exit 1; }
+  [ "$(wc -l <"$REVIEWED")" -eq 3 ] || { echo "unprobed incumbent nominated as a challenger" >&2; exit 1; }
+
+  printf '104.17.131.246\t1785297600\tretained\n' >>"$PLAN"
+  append_watch_result '2026-07-29 04:15:00' 104.17.131.246 1785297600 4.00 4.40 pass
+  review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  printf '104.21.37.100\t5\t5.00\t5.05\n' >"$QUALIFIED"
+  build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+  choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+  [ "$(cut -f1-2 "$PENDING")" = $'auto4.example.test\t104.21.37.100' ] \
+    || { echo "retaining auto3 consumed the challenger or rejected equality at 25 percent" >&2; exit 1; }
+
+  printf '2026-07-29 04:20:00\t104.26.7.141\t1785297600\t0\t0\t0\t0\t503\t503\t0\t0\tlow\trouter_isolated_xray\n' >>"$CANARY_HISTORY_FILE"
+  review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+  choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+  [ "$(cut -f1,2,6 "$PENDING")" = $'auto3.example.test\t104.21.37.100\tcompetition_hard_failure_repair' ] \
+    || { echo "earlier qualification hid a later hard failure" >&2; exit 1; }
+
+  (
+    # With one outside candidate, repair auto4 before an available 25% speed upgrade on auto3.
+    cp "$CANARY_HISTORY_FILE" "$TEST_TMP/repair-priority-history.tsv"
+    CANARY_HISTORY_FILE="$TEST_TMP/repair-priority-history.tsv"
+    sed -i '/503/d' "$CANARY_HISTORY_FILE"
+    append_watch_result '2026-07-29 04:20:00' 104.26.7.141 1785297600 3.20 3.30 low
+    printf '2026-07-29 04:20:00\t104.17.131.246\t1785297600\t0\t0\t0\t0\t200\t200\t0\t0\tlow\trouter_isolated_xray\n' >>"$CANARY_HISTORY_FILE"
+    review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+    build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+    choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+    [ "$(cut -f1,2,6 "$PENDING")" = $'auto4.example.test\t104.21.37.100\tcompetition_hard_failure_repair' ]
+    sed -i 's/\t0\t0\tlow\trouter_isolated_xray/\t0x\t0\tlow\trouter_isolated_xray/' "$CANARY_HISTORY_FILE"
+    review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+    build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+    choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+    [ "$(cut -f1,2,6 "$PENDING")" = $'auto3.example.test\t104.21.37.100\tchallenger' ]
+    printf '2026-07-29 04:22:00\t104.21.37.100\t1785297600\t0\t0\t0\t0\t503\t503\t0\t0\tlow\trouter_isolated_xray\n' >>"$CANARY_HISTORY_FILE"
+    review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+    build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+    choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+    [ ! -s "$QUALIFIED" ] && [ ! -s "$PENDING" ] || { echo "failed qualified challenger remained selectable" >&2; exit 1; }
+  )
+
+  # Both higher-ranked IPs are occupied. A third reviewed IP can still repair a duplicate.
+  sed -i 's/4.25/3.80/g' "$QUALIFIED_FILE"
+  sed -i '/503/d;/104\.21\.37\.100/d' "$CANARY_HISTORY_FILE"
+  append_watch_result '2026-07-29 04:15:00' 104.21.37.100 1785297600 3.80 4.48 pass
+  review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  sed 's/162.159.237.251/104.26.7.141/' "$PRODUCTION_CURRENT" >"$TEST_TMP/healthy-duplicate.tsv"
+  choose_pending_global_dedupe_target "$TEST_TMP/healthy-duplicate.tsv" "$QUALIFIED" "$PENDING"
+  [ "$(cut -f1,2,6 "$PENDING")" = $'auto3.example.test\t104.21.37.100\tglobal_dedupe' ] \
+    || { echo "healthy duplicate or occupied leaders blocked global repair" >&2; exit 1; }
+
+  TEST_EPOCH=$((1785297600 + CFIP_AUTO_SYNC_WATCHLIST_MAX_AGE_SECONDS))
+  observed="$(date -d "@$TEST_EPOCH" '+%F %T')"
+  sed -i "/^104\\.21\\.37\\.100/s/2026-07-29 04:15:00/$observed/" "$QUALIFIED_FILE"
+  printf 'candidate_ip\tsource_export_epoch\tsource\n104.21.37.100\t%s\tstaging\n' "$TEST_EPOCH" >"$PLAN"
+  append_watch_result "$observed" 104.21.37.100 "$TEST_EPOCH" 3.80 4.48 pass
+  review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+  choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+  [ ! -s "$PENDING" ] || { echo "incumbent baseline expired early" >&2; exit 1; }
+  TEST_EPOCH=$((TEST_EPOCH + 1))
+  review_candidates "$QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  build_competition_targets "$PRODUCTION_CURRENT" "$QUALIFIED" "$TARGETS" "$BASELINES"
+  choose_pending_target "$PRODUCTION_CURRENT" "$TARGETS" "$PENDING"
+  [ ! -s "$PENDING" ] && ! grep -Eq '104.26.7.141|104.17.131.246' "$BASELINES" \
+    || { echo "expired incumbent evidence was treated as a current comparison or failure" >&2; exit 1; }
+)
 
 MIRROR_DUP_CURRENT="$TEST_TMP/mirror-duplicate-current.tsv"
 printf 'auto.example.test\t104.17.153.15\nauto1.example.test\t104.17.153.15\nauto2.example.test\t104.17.134.190\nauto3.example.test\t104.17.153.15\nauto4.example.test\t104.17.153.15\n' >"$MIRROR_DUP_CURRENT"
@@ -233,6 +355,34 @@ observed_at	candidate_ip	source_export_epoch	round1_MBps	round2_MBps	min_MBps	av
 2026-11-01 04:16:00	104.17.200.2	1793496900	1.20	1.00	1.00	1.10	200	200	20000000	20000000	low	router_primary_isolated_xray
 2026-11-01 04:17:00	104.17.200.3	1793496900	4.20	4.10	4.10	4.15	200	200	20000000	20000000	pass	router_primary_isolated_xray
 DATA
+TEST_EPOCH="$(date -d '2026-11-01 04:30:00' +%s)"
+(
+  PRIMARY_CANARY_HISTORY_FILE="$TEST_TMP/soft-degradation.tsv"
+  TEST_EPOCH="$(date -d '2026-12-12 04:30:00' +%s)"
+  primary_cycle_start=$((TEST_EPOCH - 900))
+  head -n 1 "$CANARY_HISTORY_FILE" >"$PRIMARY_CANARY_HISTORY_FILE"
+  probe() {
+    local status=low
+    [ "$2" != 4.10 ] || status=pass
+    printf '%s\t104.17.200.8\t%s\t%s\t%s\t%s\t%s\t%s\t200\t20000000\t20000000\t%s\trouter_primary_isolated_xray\n' \
+      "$1" "$(date -d "$1" +%s)" "$2" "$2" "$2" "$2" "${3:-200}" "$status" >>"$PRIMARY_CANARY_HISTORY_FILE"
+    fixture_probes primary-qualify >"$primary_probes"
+  }
+  probe '2026-12-01 04:20:00' 3.90
+  probe '2026-12-12 04:10:00' 3.90
+  probe '2026-12-12 04:20:00' 3.90
+  if primary_slot_is_degraded 104.17.200.8; then echo "gap counted as consecutive days" >&2; exit 1; fi
+  probe '2026-12-11 04:20:00' 3.90
+  primary_slot_is_degraded 104.17.200.8 || { echo "consecutive soft failures missed" >&2; exit 1; }
+  primary_cycle_start=$((TEST_EPOCH - 300))
+  if primary_slot_is_degraded 104.17.200.8; then echo "earlier cycle caused repair" >&2; exit 1; fi
+  probe '2026-12-12 04:26:00' 4.10
+  if primary_slot_is_degraded 104.17.200.8; then echo "recovery was ignored" >&2; exit 1; fi
+  sed -i '/2026-12-11/d' "$PRIMARY_CANARY_HISTORY_FILE"
+  probe '2026-12-12 04:27:00' 0 503
+  primary_slot_is_degraded 104.17.200.8 || { echo "one fresh hard failure missed" >&2; exit 1; }
+)
+fixture_probes primary-qualify >"$primary_probes"
 REPAIR_CURRENT="$TEST_TMP/repair-current.tsv"
 printf 'auto.example.test\t104.17.200.1\nauto1.example.test\t104.17.200.2\nauto2.example.test\t104.17.200.3\nauto3.example.test\t104.17.200.4\nauto4.example.test\t104.17.200.5\n' >"$REPAIR_CURRENT"
 REPAIR_PRIMARY="$TEST_TMP/repair-primary-qualified.tsv"
@@ -261,12 +411,10 @@ printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twind
 TRANSITION_QUALIFIED="$TEST_TMP/repair-transition-eligible.tsv"
 printf '104.17.200.4\t5\t4.20\t4.30\n104.17.200.6\t3\t3.80\t4.00\n' >"$TRANSITION_QUALIFIED"
 TRANSITION_TARGETS="$TEST_TMP/repair-transition-targets.tsv"
-TRANSITION_COMPETITION_TARGETS="$TEST_TMP/repair-transition-competition-targets.tsv"
 build_primary_targets "$TRANSITION_CURRENT" "$TRANSITION_PRIMARY" "$TRANSITION_COMPETITION" "$TRANSITION_TARGETS"
 [ "$PRIMARY_REPAIR_REQUIRED" -eq 1 ] && [ "$PRIMARY_REPAIR_READY" -eq 0 ] \
   || { echo "primary repair transition did not expose the blocked state" >&2; exit 1; }
-plan_primary_repair_transition "$TRANSITION_CURRENT" "$TRANSITION_QUALIFIED" \
-  "$TRANSITION_COMPETITION_TARGETS" "$PENDING" \
+plan_primary_repair_transition "$TRANSITION_CURRENT" "$TRANSITION_QUALIFIED" "$PENDING" \
   || { echo "safe competition transition was not planned" >&2; exit 1; }
 awk -F '\t' 'NR==1 && $1=="auto3.example.test" && $2=="104.17.200.6"{ok=1} END{exit ok?0:1}' "$PENDING" \
   || { echo "competition transition did not choose the outside candidate" >&2; exit 1; }
@@ -281,6 +429,52 @@ build_primary_targets "$TRANSITION_NEXT_CURRENT" "$TRANSITION_PRIMARY" "$TRANSIT
 choose_pending_primary_target "$TRANSITION_NEXT_CURRENT" "$TRANSITION_TARGETS" "$PENDING"
 awk -F '\t' 'NR==1 && $1=="auto.example.test" && $2=="104.17.200.4"{ok=1} END{exit ok?0:1}' "$PENDING" \
   || { echo "next-cycle primary repair did not select the released candidate" >&2; exit 1; }
+
+(
+  printf '104.17.200.5\t4\t4.60\t4.65\n104.17.200.4\t5\t3.80\t3.90\n104.17.200.6\t3\t3.60\t3.65\n' >"$TRANSITION_QUALIFIED"
+  plan_primary_repair_transition "$TRANSITION_CURRENT" "$TRANSITION_QUALIFIED" "$PENDING"
+  [ "$(cat "$PENDING")" = $'auto4.example.test\t104.17.200.6\t104.17.200.5\t3.60\t3.65\trepair_release' ]
+  sed -i '1d' "$TRANSITION_QUALIFIED"
+  if plan_primary_repair_transition "$TRANSITION_CURRENT" "$TRANSITION_QUALIFIED" "$PENDING"; then
+    echo "released an unreviewed or competition-only incumbent" >&2; exit 1
+  fi
+  [ ! -s "$PENDING" ]
+  sed 's/104.17.200.5/104.17.200.6/' "$TRANSITION_CURRENT" >"$TRANSITION_NEXT_CURRENT"
+  HISTORY_FILE="$TEST_TMP/release-sync.tsv"
+  WATCHLIST_FILE="$TEST_TMP/release-watch.tsv"
+  GATE_SCRIPT=/bin/true
+  printf 'observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail\n2026-11-01 04:30:00\tupdated\t104.17.200.6\tauto4.example.test\t104.17.200.5\tsource=repair_release_min=3.60_avg=3.65\n' >"$HISTORY_FILE"
+  printf 'candidate_ip\tconsecutive_pass_days\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tlast_observed_epoch\tstatus\n' >"$WATCHLIST_FILE"
+  for ip in 104.17.200.7 104.17.200.8; do
+    printf '%s\t9\t5.0\t5.1\t2026-11-01 04:15:00\t%s\tretained\n' "$ip" "$TEST_EPOCH" >>"$WATCHLIST_FILE"
+  done
+  TEST_EPOCH=$((TEST_EPOCH + 86400))
+  STAGING_FILE="$TEST_TMP/next-export.tsv"
+  sed "s/1785297600/$TEST_EPOCH/g" "$APP_DIR/candidate-staging/sidecar-candidates.latest.tsv" >"$STAGING_FILE"
+  build_canary_plan "$TRANSITION_NEXT_CURRENT" "$PLAN"
+  [ "$(wc -l <"$PLAN")" -eq 4 ]
+  [ "$(sed -n '2p' "$PLAN")" = "$(printf '104.17.200.5\t%s\tretained' "$TEST_EPOCH")" ]
+  append_watch_result '2026-11-02 04:35:00' 104.17.200.5 "$TEST_EPOCH" 4.60 4.65 pass
+  TEST_EPOCH=$((TEST_EPOCH + 600))
+  QUALIFIED_FILE="$TEST_TMP/next-qualified.tsv"
+  head -n 1 "$TRANSITION_COMPETITION" >"$QUALIFIED_FILE"
+  printf '104.17.200.5\t5\t5\t4.60\t4.65\t2026-11-02 04:35:00\tcompetition_qualified\trouter_isolated_xray\n' >>"$QUALIFIED_FILE"
+  PRIMARY_CANARY_HISTORY_FILE="$TEST_TMP/next-primary-history.tsv"
+  cp "$TEST_TMP/primary-canary-history.tsv" "$PRIMARY_CANARY_HISTORY_FILE"
+  printf '2026-11-02 04:36:00\t104.17.200.1\t%s\t3.90\t3.90\t3.90\t3.90\t200\t200\t20000000\t20000000\tlow\trouter_primary_isolated_xray\n' \
+    "$((TEST_EPOCH - 250))" >>"$PRIMARY_CANARY_HISTORY_FILE"
+  fixture_probes primary-qualify >"$primary_probes"
+  review_candidates "$TRANSITION_QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  build_primary_targets "$TRANSITION_NEXT_CURRENT" "$TRANSITION_PRIMARY" "$REVIEWED" "$TRANSITION_TARGETS"
+  choose_pending_primary_target "$TRANSITION_NEXT_CURRENT" "$TRANSITION_TARGETS" "$PENDING"
+  [ "$(cut -f1,2,6 "$PENDING")" = $'auto.example.test\t104.17.200.5\tdegraded_repair' ]
+  append_watch_result '2026-11-02 04:38:00' 104.17.200.5 "$((TEST_EPOCH - 600))" 3.10 3.15 low
+  review_candidates "$TRANSITION_QUALIFIED" "$PLAN" "$REVIEWED" "$BASELINES"
+  build_primary_targets "$TRANSITION_NEXT_CURRENT" "$TRANSITION_PRIMARY" "$REVIEWED" "$TRANSITION_TARGETS"
+  [[ "$PRIMARY_REPAIR_REQUIRED" -eq 1 && "$PRIMARY_REPAIR_READY" -eq 0 ]]
+  build_canary_plan "$TRANSITION_NEXT_CURRENT" "$PLAN"
+  if grep -Fq '104.17.200.5' "$PLAN"; then echo "spent reservation persisted" >&2; exit 1; fi
+)
 
 DUPLICATE_CURRENT="$TEST_TMP/duplicate-current.tsv"
 printf 'auto.example.test\t104.17.153.15\nauto1.example.test\t104.17.153.15\nauto2.example.test\t104.17.134.190\nauto3.example.test\t104.17.135.183\nauto4.example.test\t104.17.153.186\n' >"$DUPLICATE_CURRENT"
@@ -338,6 +532,67 @@ if awk -F '\t' '$2 == "104.17.129.81" {found=1} END {exit found ? 0 : 1}' "$PEND
   exit 1
 fi
 
+# Exercise the scheduled entry's planning path with all external I/O stubbed.
+(
+  TEST_EPOCH=1785299400
+  GATE_SCRIPT=/bin/true
+  LOCK_FILE="$TEST_TMP/run.lock"
+  WATCHLIST_FILE="$TEST_TMP/run-watchlist.tsv"
+  PRIMARY_QUALIFIED_FILE="$TEST_TMP/run-primary.tsv"
+  cp "$PRIMARY_QUALIFIED" "$PRIMARY_QUALIFIED_FILE"
+  printf '104.17.9.9\t5\t5\t8.00\t8.10\t2026-07-28 04:15:00\tprimary_baseline_qualified\trouter_primary_isolated_xray\n' >>"$PRIMARY_QUALIFIED_FILE"
+  QUALIFIED_FILE="$PROMOTION_QUALIFIED"
+  CANARY_HISTORY_FILE="$TEST_TMP/run-canary-history.tsv"
+  head -n 1 "$APP_DIR/router-candidate-canary-history.tsv" >"$CANARY_HISTORY_FILE"
+  append_watch_result '2026-07-29 04:16:00' 104.17.1.10 1785297600 5.10 5.20 pass
+  append_watch_result '2026-07-29 04:17:00' 104.17.1.11 1785297600 4.90 5.00 pass
+  original_staging="$STAGING_FILE"
+  STAGING_FILE="$TEST_TMP/run-staging.tsv"
+  CFIP_AUTO_SYNC_APPLY=0; CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY=0
+  load_config() { :; }; need_cmd() { :; }; flock() { :; }
+  main_project_lock_busy() { return 1; }
+  snapshot_xray_pids() { echo 1; }; snapshot_xray_listeners() { echo 1070; }
+  sha256sum() { echo fixture; }; http_gate() { :; }; pull_export() { :; }
+  collect_current_records() { cp "$PROMOTION_CURRENT" "$1"; }
+  check_primary_plan() (
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    # Exercise both real history readers while keeping the fixture aggregate tables.
+    export -f fixture_probes
+    export TEST_EPOCH ROOT TEST_TMP APP_DIR CANARY_HISTORY_FILE PRIMARY_CANARY_HISTORY_FILE
+    GATE_SCRIPT="$TEST_TMP/test-gate"
+    printf '#!/usr/bin/env bash\ncase "$1" in qualify|primary-qualify) fixture_probes "$1";; esac\n' >"$GATE_SCRIPT"
+    chmod +x "$GATE_SCRIPT"
+    run_sync
+    [ "$PRIMARY_BASELINE_READY" -eq 1 ] || { echo "current primary baselines were lost" >&2; exit 1; }
+    if grep -Fq '104.17.9.9' "$TMP_DIR/primary-targets.tsv"; then
+      echo "a former primary was nominated from its old baseline" >&2; exit 1
+    fi
+    [ "$(awk -F '\t' '$5=="challenger"{n++} END{print n+0}' "$TMP_DIR/primary-targets.tsv")" = "$1" ] \
+      || { echo "unexpected primary nominations for $2" >&2; exit 1; }
+    [ "$(awk 'NR>1{n++} END{print n+0}' "$TMP_DIR/reviewed-competition.tsv")" = "$3" ] \
+      || { echo "unexpected reviewed competition set for $2" >&2; exit 1; }
+  )
+  head -n 1 "$original_staging" >"$STAGING_FILE"
+  check_primary_plan 0 empty_export 0
+  cp "$original_staging" "$STAGING_FILE"
+  TEST_EPOCH=$((1785297600 + CFIP_AUTO_SYNC_EXPORT_MAX_AGE_SECONDS))
+  check_primary_plan 0 same_export_without_new_review 0
+  replayed_at="$(date -d "@$TEST_EPOCH" '+%F %T')"
+  append_watch_result "$replayed_at" 104.17.1.10 1785297600 5.10 5.20 pass
+  append_watch_result "$replayed_at" 104.17.1.11 1785297600 4.90 5.00 pass
+  sed -E "s/2026-07-29 04:1[67]:00/$replayed_at/g" "$PROMOTION_QUALIFIED" >"$TEST_TMP/replayed-qualification.tsv"
+  QUALIFIED_FILE="$TEST_TMP/replayed-qualification.tsv"
+  check_primary_plan 1 fresh_export_at_limit 2
+  TEST_EPOCH=$((TEST_EPOCH + 1))
+  # The same export is probed again now. Its new observation cannot renew the source epoch.
+  replayed_at="$(date -d "@$TEST_EPOCH" '+%F %T')"
+  append_watch_result "$replayed_at" 104.17.1.10 1785297600 5.10 5.20 pass
+  append_watch_result "$replayed_at" 104.17.1.11 1785297600 4.90 5.00 pass
+  sed -E "s/2026-07-29 04:1[67]:00/$replayed_at/g" "$PROMOTION_QUALIFIED" >"$TEST_TMP/replayed-qualification.tsv"
+  QUALIFIED_FILE="$TEST_TMP/replayed-qualification.tsv"
+  check_primary_plan 0 expired_replay 0
+)
+
 GATE_SCRIPT="$ROOT/router-candidate-gate.sh"
 WATCHLIST_FILE="$APP_DIR/router-candidate-watchlist.tsv"
 CANARY_HISTORY_FILE="$APP_DIR/router-candidate-canary-history.tsv"
@@ -347,19 +602,13 @@ WATCH_PLAN="$TEST_TMP/watch-plan.tsv"
 WATCH_QUALIFIED="$APP_DIR/watch-qualified.tsv"
 STAGING_FILE="$WATCH_STAGING"
 QUALIFIED_FILE="$WATCH_QUALIFIED"
-TEST_EPOCH=1785859200
-current_epoch() { printf '%s\n' "$TEST_EPOCH"; }
+TEST_EPOCH="$(date -d '2026-08-01 04:00:00' +%s)"
 write_watch_staging() {
   local epoch="$1" first="$2" second="$3" third="$4"
   printf '%s\n' 'schema_version	exported_epoch	observed_at	candidate_ip	direct_MBps	round1_MBps	round2_MBps	min_MBps	avg_MBps	http1	http2	status	path_mode	candidate_tier' >"$WATCH_STAGING"
   for ip in "$first" "$second" "$third"; do
     printf 'cfip-sidecar-candidates-v2\t%s\t2026-08-01 03:30:00\t%s\t9.00\t4.20\t4.10\t4.10\t4.15\t200\t200\tlow\tsidecar_proxy\tobservation\n' "$epoch" "$ip" >>"$WATCH_STAGING"
   done
-}
-append_watch_result() {
-  local observed="$1" ip="$2" epoch="$3" minimum="$4" average="$5" status="$6"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t200\t200\t20000000\t20000000\t%s\trouter_isolated_xray\n' \
-    "$observed" "$ip" "$epoch" "$minimum" "$average" "$minimum" "$average" "$status" >>"$CANARY_HISTORY_FILE"
 }
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$CANARY_HISTORY_FILE"
 
@@ -397,7 +646,8 @@ append_watch_result '2026-08-03 04:16:00' 104.17.2.21 "$TEST_EPOCH" 4.15 4.25 pa
 append_watch_result '2026-08-03 04:17:00' 104.17.2.25 "$TEST_EPOCH" 4.90 5.00 pass
 refresh_watchlist "$WATCH_PLAN"
 printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n104.17.2.20\t3\t3\t4.35\t4.52\t2026-08-03 04:15:00\tcompetition_qualified\trouter_isolated_xray\n104.17.2.21\t3\t3\t4.15\t4.32\t2026-08-03 04:16:00\tcompetition_qualified\trouter_isolated_xray\n104.17.2.99\t9\t9\t9.00\t9.00\t2026-08-03 04:17:00\tcompetition_qualified\trouter_isolated_xray\n' >"$WATCH_QUALIFIED"
-choose_qualified_candidates "$TEST_TMP/watch-qualified-current.tsv" "$WATCH_PLAN"
+TEST_EPOCH=$((TEST_EPOCH + 1800))
+review_candidates "$TEST_TMP/watch-qualified-current.tsv" "$WATCH_PLAN" "$REVIEWED" "$BASELINES"
 [ "$(awk 'END {print NR}' "$TEST_TMP/watch-qualified-current.tsv")" -eq 2 ] \
   || { echo "current-cycle qualification did not return exactly two candidates" >&2; exit 1; }
 if awk -F '\t' '$1=="104.17.2.99"{found=1} END{exit found?0:1}' "$TEST_TMP/watch-qualified-current.tsv"; then
