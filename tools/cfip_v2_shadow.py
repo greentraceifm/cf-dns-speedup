@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import re
+import runpy
 import sys
 
 import replay_emergency_decision as replay
@@ -19,6 +20,46 @@ LIMIT = 1024 * replay.MIB
 BODY = "ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3"
 OBJECT = "https://greentrace-speedtest.pages.dev/20mb.bin"
 V2 = dict(degraded_below="1", min_gain="1", min_ratio="3", include_midrange=1)
+
+
+def verify_connections(rows, trust):
+    # Replay the exact verifier exercised by the native and full-system
+    # fixtures. Only sanitized, bounded observation windows belong here.
+    lab = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/test-xray-client-route.py"))
+    windows = trust.get("connections", {})
+    lanes = trust.get("lanes", {})
+    if set(lanes) != {"incumbent", "candidate"}:
+        raise ValueError("missing fixed lanes")
+    if any(len({lane[key] for lane in lanes.values()}) != 2 for key in ("port", "inbound", "outbound", "dialer")):
+        raise ValueError("shared measurement lane")
+    sessions = set()
+    if len(rows) != len(windows):
+        raise ValueError("incomplete observer windows")
+    for row in rows:
+        conn = row["connection_id"]
+        window = windows.get(conn)
+        if not window or not replay.attributed(row):
+            raise ValueError("missing connection attribution")
+        generation = window["generation"]
+        if (not replay.evidence_id(generation) or generation != window["generation_after"]
+                or window["observed_epoch"] != replay.uint(row["observed_epoch"])
+                or window["task_id"] != row["task_id"] or window["role"] != row["role"]):
+            raise ValueError("observer window mismatch")
+        config = lanes[row["role"]]
+        lane = lab["FixedLane"](("127.0.0.1", replay.uint(config["port"])),
+                                config["inbound"], config["outbound"], config["dialer"])
+        caller = ("127.0.0.1", replay.uint(window["caller_port"]))
+        sockets = {(tuple(local), tuple(remote)) for local, remote in window["established"]}
+        try:
+            proof = lab["fixed_peer_evidence"](
+                lane, (caller, lane.listener), ("greentrace-speedtest.pages.dev", 443),
+                (row["candidate_ip"], 443), window["access"], window["info"], sockets)
+        except lab["EvidenceError"]:
+            raise ValueError("native peer evidence rejected") from None
+        key = generation, proof.session
+        if key in sessions or "%s:%d" % proof.dial[0] != row["outbound_local"]:
+            raise ValueError("ambiguous or mismatched observer session")
+        sessions.add(key)
 
 
 def load_evidence(pairs, cycles, policy, now):
@@ -35,12 +76,15 @@ def load_evidence(pairs, cycles, policy, now):
     rows = replay.table(pairs, replay.PAIR_FIELDS + ["body_sha256", "peer_port", "outbound_local"], data=data)
     seen = set()
     endpoints = defaultdict(list)
+    verify_after = []
     for row in rows:
         key = row["task_id"], row["role"]
         if (key in seen or replay.uint(row["observed_epoch"]) > now
                 or (row["path_id"], row["config_fingerprint"]) != profile):
             raise ValueError("conflicting production evidence")
         seen.add(key)
+        if row["curl_exit"] == "0":
+            verify_after.append(row.copy())
         host, _, port = row["outbound_local"].rpartition(":")
         end_ms = replay.uint(row["observed_epoch"]) * 1000
         start_ms = end_ms - replay.uint(row["elapsed_ms"])
@@ -54,6 +98,7 @@ def load_evidence(pairs, cycles, policy, now):
         spans.sort()
         if any(start <= previous_end for (_, previous_end), (start, _) in zip(spans, spans[1:])):
             raise ValueError("ambiguous outbound connection")
+    verify_connections(verify_after, trust)
     measurements = replay.table(cycles, replay.CYCLE_FIELDS, data=history)
     if any(replay.uint(r["observed_epoch"]) > now or replay.uint(r["expected_bytes"]) != replay.REAL_BYTES
            for r in measurements):

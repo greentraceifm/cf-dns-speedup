@@ -3,13 +3,26 @@ set -Eeuo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 base=$(mktemp -d)
 trap 'rm -rf "$base"' EXIT
-for mode in refused stopped pending pre_changed pre_other collision timeout bad_reply third_party other_slot newer stop_after restore_fail verify_fail restored_newer restore term killed report_fail success; do
+for mode in refused stopped pending unguarded lost_guard lost_restore disk_intent disk_confirm disk_archive pre_changed pre_other collision timeout bad_reply third_party other_slot newer stop_after restore_fail verify_fail restored_newer restore term killed report_fail success; do
   export APP_DIR="$base/$mode"
   mkdir "$APP_DIR"
   rc=0
   { bash -seu -o pipefail -- "$repo" "$mode" <<'SH' >"$APP_DIR/log" 2>&1 || rc=$?
 source "$1/sidecar-auto-sync.sh"
 mode=$2
+if [[ $mode != unguarded ]]; then
+  external_write_guard() {
+    [[ $mode != lost_guard || $WRITE_PHASE != sending ]] &&
+      [[ $mode != lost_restore || $WRITE_PHASE != restoring ]]
+  }
+fi
+if [[ $mode == disk_* ]]; then
+  persist_path() {
+    [[ $mode != disk_intent || $1 != "$APP_DIR" ]] &&
+      [[ $mode != disk_confirm || $WRITE_PHASE != sending ]] &&
+      [[ $mode != disk_archive || $1 != "$APP_DIR/dns-write-history" ]]
+  }
+fi
 TMP_DIR=$(mktemp -d "$APP_DIR/work.XXXXXXXX")
 CF_RECORD_NAMES="auto auto1 auto2 auto3 auto4"
 ROLLBACK_RECORD_ID=rec3
@@ -78,7 +91,11 @@ SH
     fi
   }
   case $mode in
-    refused|stopped|pending|pre_changed|pre_other) check 1 0 rollback=not_required;;
+    refused|stopped|pending|pre_changed|pre_other|unguarded|disk_intent) check 1 0 rollback=not_required;;
+    lost_guard) check 1 0 rollback=manual_review;;
+    disk_confirm) check 1 1 rollback=manual_review;;
+    lost_restore) check 1 1 rollback_failed;;
+    disk_archive) check 1 2 failed_rolled_back;;
     collision) check 1 0 rollback=not_required
       grep -qx original "$APP_DIR/dns-write-history/test.tsv";;
     killed)
@@ -102,7 +119,7 @@ SH
       [[ ! -e $APP_DIR/dns-write.pending ]];;
   esac
   case $mode in
-    refused|stopped|pre_changed|pre_other|collision) ;;
+    refused|stopped|pre_changed|pre_other|collision|unguarded) ;;
     restore|term|success)
       phases=$(cut -f2 "$APP_DIR/dns-write-history/test.tsv" | paste -sd, -)
       if [[ $mode == success ]]; then

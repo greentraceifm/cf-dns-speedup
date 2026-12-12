@@ -7,11 +7,38 @@ import unittest
 
 from test_replay_emergency_decision import NOW, PROFILE, cycle, pair, streak
 import cfip_v2_shadow as v2
+import cfip_retest as retest
 from cfip_v2_shadow import inventory as inv
 
 
 SLOTS = {name: f"192.0.2.{n}" for n, name in enumerate(v2.replay.slot_names("auto"), 1)}
 IP = "104.17.1.1"
+
+
+def observer(rows):
+    lanes = {}
+    connections = {}
+    dest = "tcp:greentrace-speedtest.pages.dev:443"
+    for i, row in enumerate(rows):
+        role = row["role"]
+        port = 29080 + int(role == "candidate")
+        lanes[role] = dict(port=port, inbound=role, outbound="out-"+role, dialer="dial-"+role)
+        caller = 31000+i
+        host, local = row["outbound_local"].split(":")
+        ip = row["peer_ip"]
+        peer = f"tcp:{ip}:443"
+        messages = [f"proxy/socks: TCP Connect request to {dest}",
+                    f"app/dispatcher: taking detour [out-{role}] for [{dest}]",
+                    f"transport/internet/websocket: creating connection to {peer}",
+                    f"transport/internet: redirecting request {peer} to dial-{role}",
+                    f"proxy/freedom: connection opened to {peer}, local endpoint {host}:{local}, remote endpoint {ip}:443"]
+        connections[row["connection_id"]] = dict(
+            generation="pid-1", generation_after="pid-1", observed_epoch=int(row["observed_epoch"]),
+            task_id=row["task_id"], role=role, caller_port=caller,
+            established=[[["127.0.0.1", port], ["127.0.0.1", caller]], [[host, int(local)], [ip, 443]]],
+            access=[f"127.0.0.1:{caller} accepted {dest} [{role} -> out-{role}]"],
+            info=[f"[{i+1}] {msg}" for msg in messages])
+    return dict(lanes=lanes, connections=connections)
 
 
 def write_table(file, fields, rows):
@@ -22,6 +49,31 @@ def write_table(file, fields, rows):
 
 
 class TestV2(unittest.TestCase):
+    def test_daily_bridge(self):
+        stamp = datetime.fromtimestamp(NOW, v2.LOCAL).strftime("%Y-%m-%d %H:%M:%S")
+        q = dict(zip(retest.QUALIFIED, [IP, "6", "6", "4.22", "4.48", stamp,
+                                      "competition_qualified", "router_isolated_xray"]))
+        row = dict(zip(retest.HISTORY, [stamp, IP, str(NOW-60), "4.49", "4.24", "4.24", "4.37",
+                                        "200", "200", "20971520", "20971520", "pass", q["path_mode"]]))
+        write_table(self.formal, retest.QUALIFIED, [q])
+        write_table(self.source, retest.HISTORY, [row])
+        q, = retest.table(self.formal.read_bytes(), retest.QUALIFIED)
+        row, = retest.table(self.source.read_bytes(), retest.HISTORY)
+        with self.assertRaises(ValueError):
+            retest.table(self.formal.read_bytes(), retest.HISTORY)
+        def run(sample=row, slots=SLOTS, export=NOW-60):
+            return retest.queue([q], [sample], slots, NOW, export)
+        self.assertEqual(run()["retest"][0]["ip"], IP)
+        self.assertEqual(run()["hot"], [])
+        self.assertFalse(run(slots=dict(SLOTS, auto3=IP))["retest"])
+        self.assertFalse(run(export=NOW-1)["retest"])
+        for failure in (dict(bytes1="1"), dict(status="fail"), dict(http2="500"), dict(path_mode="legacy")):
+            self.assertFalse(run(dict(row, **failure))["retest"])
+        with self.assertRaises(ValueError):
+            retest.queue([q], [row, row], SLOTS, NOW, NOW-60)
+        with self.assertRaises(ValueError):
+            retest.queue([q], [row], SLOTS, NOW+21601, NOW-60)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -140,7 +192,7 @@ class TestV2(unittest.TestCase):
             write_table(pairs, list(rows[0]), rows)
             trust.write_bytes(inv.encode(dict(source="vm36_production_forwarding", path_id=PROFILE[0],
                              profile_sha256=PROFILE[1], cycles_sha256=inv.digest(cycles.read_bytes()),
-                             evidence_sha256=inv.digest(pairs.read_bytes()))))
+                             evidence_sha256=inv.digest(pairs.read_bytes()), **observer(rows))))
             evidence = v2.load_evidence(pairs, cycles, trust, NOW)
             result = v2.compare(pool, SLOTS, NOW, *evidence)
             self.assertEqual(result["reference"]["action"], reference)
@@ -158,6 +210,22 @@ class TestV2(unittest.TestCase):
         cycles.write_bytes(b"corrupt")
         with self.assertRaises(ValueError):
             v2.load_evidence(pairs, cycles, trust, NOW)
+
+    def test_native_observation_rejection(self):
+        rows = pair("control", NOW, IP)
+        for i, row in enumerate(rows):
+            row.update(outbound_local=f"192.0.2.33:{12000+i}")
+        v2.verify_connections(rows, observer(rows))
+        for change in (dict(generation_after="pid-2"), dict(established=[]), dict(info=[]),
+                       dict(caller_port=31003), dict(task_id="other")):
+            binding = observer(rows)
+            binding["connections"][rows[1]["connection_id"]].update(change)
+            with self.assertRaises(ValueError):
+                v2.verify_connections(rows, binding)
+        binding = observer(rows)
+        binding["lanes"]["candidate"]["outbound"] = "out-incumbent"
+        with self.assertRaises(ValueError):
+            v2.verify_connections(rows, binding)
 
 
 if __name__ == "__main__":

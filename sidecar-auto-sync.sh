@@ -127,6 +127,22 @@ writer_enabled() {
     [ ! -e "$WRITE_STOP" ] && [ ! -L "$WRITE_STOP" ]
 }
 
+persist_path() {
+  # BusyBox fsync and GNU sync FILE must both propagate errors.
+  if command -v fsync >/dev/null 2>&1; then
+    fsync "$1"
+  else
+    sync "$1"
+  fi
+}
+
+external_write_guard() {
+  # A local owner file cannot fence other API clients. No production
+  # mutation until a provider-side or exclusive writer is integrated.
+  log "external DNS write exclusion unavailable" >&2
+  return 1
+}
+
 write_phase() {
   local version=- now
   case "$1" in
@@ -137,6 +153,7 @@ write_phase() {
   now=$(date +%s) || return 1
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SYNC_TASK_ID" "$1" "$ROLLBACK_RECORD_NAME" \
     "$ROLLBACK_CONTENT" "$APPLIED_CONTENT" "$now" "$ROLLBACK_RECORD_ID" "$version" >>"$WRITE_PENDING" || return 1
+  persist_path "$WRITE_PENDING" && persist_path "$APP_DIR" || return 1
   WRITE_PHASE="$1"
 }
 
@@ -144,7 +161,9 @@ archive_write() {
   local archive="$APP_DIR/dns-write-history/$SYNC_TASK_ID.tsv"
   # Publish the complete transaction without replacing any earlier audit.
   [ ! -e "$archive" ] && [ ! -L "$archive" ] &&
-    ln "$WRITE_PENDING" "$archive" && rm -f "$WRITE_PENDING"
+    ln "$WRITE_PENDING" "$archive" &&
+    persist_path "$APP_DIR/dns-write-history" &&
+    rm -f "$WRITE_PENDING" && persist_path "$APP_DIR"
 }
 
 matches_receipt() {
@@ -162,6 +181,7 @@ begin_write() {
   flock -n 7 || die "DNS write lock busy"
   writer_enabled || die "DNS writes stopped or exclusive writer not confirmed"
   [ ! -e "$WRITE_PENDING" ] && [ ! -L "$WRITE_PENDING" ] || die "unresolved DNS transaction"
+  external_write_guard || die "DNS mutation requires external exclusion"
   [ ! -L "$APP_DIR/dns-write-history" ] && mkdir -p "$APP_DIR/dns-write-history" \
     || die "cannot prepare DNS audit directory"
   [ ! -e "$APP_DIR/dns-write-history/$SYNC_TASK_ID.tsv" ] && [ ! -L "$APP_DIR/dns-write-history/$SYNC_TASK_ID.tsv" ] \
@@ -176,7 +196,7 @@ begin_write() {
   # Exclusive creation persists across process death. Never reclaim on a timer.
   (set -C; : >"$WRITE_PENDING") || die "unresolved DNS transaction"
   write_phase sending || die "cannot persist DNS write intent"
-  writer_enabled || die "DNS writes stopped"
+  writer_enabled && external_write_guard || die "DNS writes stopped"
   cf_patch_content "$ROLLBACK_RECORD_ID" "$APPLIED_CONTENT" "$TMP_DIR/update.json" \
     || die "Cloudflare update unconfirmed; reconcile before resuming"
   write_phase confirmed || die "cannot persist DNS confirmation"
@@ -205,7 +225,7 @@ cleanup() {
       if ! owns_transition; then
         rollback_status=ownership_unknown
         log "ERROR: rollback blocked; DNS ownership unknown, subsequent writes suspended"
-      elif write_phase restoring && writer_enabled && cf_patch_content "$ROLLBACK_RECORD_ID" "$ROLLBACK_CONTENT" "$TMP_DIR/rollback.json"; then
+      elif write_phase restoring && writer_enabled && external_write_guard && cf_patch_content "$ROLLBACK_RECORD_ID" "$ROLLBACK_CONTENT" "$TMP_DIR/rollback.json"; then
         rollback_status=rollback_failed
         rollback_check="$TMP_DIR/rollback-records.tsv"
         if collect_current_records_safe "$rollback_check" \
@@ -228,7 +248,7 @@ cleanup() {
     if [ "$rollback_status" = verified ]; then
       append_history_event failed_rolled_back "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=verified_five_slot_snapshot"
-      write_phase restored && archive_write
+      persist_path "$HISTORY_FILE" && write_phase restored && archive_write
     elif [ "$rollback_status" = rollback_failed ]; then
       append_history_event rollback_failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=not_verified"
@@ -1377,6 +1397,8 @@ commit_verified_update() {
   if [ "$target_kind" = primary ]; then status=primary_updated; fi
   write_report "$status" "$candidate" "$target" "$previous_content" \
     "source=${target_source}_min=${candidate_min:-n/a}_avg=${candidate_avg:-n/a}"
+  persist_path "$STATE_FILE" && persist_path "$REPORT_FILE" && persist_path "$HISTORY_FILE" \
+    || die "cannot persist verified DNS result"
   SYNC_EVENT_REPORTING=0
   write_phase committed
   archive_write
@@ -1613,6 +1635,7 @@ run_sync() {
 status_command() {
   if ! writer_enabled; then echo dns_writer=disabled
   elif [ -e "$WRITE_PENDING" ] || [ -L "$WRITE_PENDING" ]; then echo dns_writer=manual_review
+  elif ! external_write_guard; then echo dns_writer=external_exclusion_missing
   else echo dns_writer=ready; fi
   [ -r "$AUTO_CONFIG_FILE" ] && echo auto_config=present || echo auto_config=missing
   [ -r "$REPORT_FILE" ] && tail -n 1 "$REPORT_FILE" || echo report=missing
