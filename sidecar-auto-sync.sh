@@ -72,17 +72,14 @@ decimal_at_least() {
 }
 
 cf_request() {
-  local method="$1" url="$2" output="$3" payload="${4:-}" status attempt=1
+  local method="$1" url="$2" output="$3" status attempt=1
+  # The review planner has no provider-enforced conditional write transport.
+  [ "$method" = GET ] && [ "$#" -eq 3 ] || return 1
   while [ "$attempt" -le 3 ]; do
     rm -f "$output"
     status=""
-    if [ -n "$payload" ]; then
-      status="$(printf 'silent\nshow-error\nrequest = "%s"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nurl = "%s"\noutput = "%s"\nwrite-out = "%%{http_code}"\n' \
-        "$method" "$CF_API_TOKEN" "$url" "$output" | curl --config - --data-binary "@$payload")" || status=""
-    else
-      status="$(printf 'silent\nshow-error\nrequest = "%s"\nheader = "Authorization: Bearer %s"\nurl = "%s"\noutput = "%s"\nwrite-out = "%%{http_code}"\n' \
-        "$method" "$CF_API_TOKEN" "$url" "$output" | curl --config -)" || status=""
-    fi
+    status="$(printf 'silent\nshow-error\nrequest = "GET"\nheader = "Authorization: Bearer %s"\nurl = "%s"\noutput = "%s"\nwrite-out = "%%{http_code}"\n' \
+      "$CF_API_TOKEN" "$url" "$output" | curl -q --connect-timeout 8 --max-time 30 --config -)" || status=""
     if [ "$status" = 200 ] && jq -e '.success == true' "$output" >/dev/null 2>&1; then
       return 0
     fi
@@ -113,7 +110,7 @@ cf_patch_content() {
 
 cleanup() {
   local rc=$?
-  local rollback_status=not_required rollback_check="" failure_detail
+  local rollback_status=not_required rollback_check="" failure_detail rollback_ack
   trap - EXIT INT TERM
   failure_detail="stage=$SYNC_FAILURE_STAGE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE"
   if [ -n "$SYNC_FAILURE_DETAIL" ]; then
@@ -122,20 +119,29 @@ cleanup() {
   if [ "$rc" -ne 0 ] && [ "$SYNC_EVENT_REPORTING" -eq 1 ]; then
     if [ "$UPDATE_APPLIED" -eq 1 ] && [ -n "$ROLLBACK_RECORD_ID" ] && [ -n "$TMP_DIR" ]; then
       rollback_status=rollback_failed
-      log "failure after Cloudflare update; restoring $ROLLBACK_RECORD_NAME"
-      if cf_patch_content "$ROLLBACK_RECORD_ID" "$ROLLBACK_CONTENT" "$TMP_DIR/rollback.json"; then
+      log "failure after Cloudflare update; checking ownership before restoring $ROLLBACK_RECORD_NAME"
+      if ! collect_current_records_safe "$TMP_DIR/rollback-before.tsv"; then
+        failure_detail="$failure_detail;rollback_precheck=unavailable"
+      elif rollback_write_matches "$ROLLBACK_SNAPSHOT_FILE" "$TMP_DIR/rollback-before.tsv" \
+        "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT"; then
+        rollback_status=not_required
+        failure_detail="$failure_detail;rollback_precheck=original_snapshot_present"
+      elif ! rollback_write_matches "$ROLLBACK_SNAPSHOT_FILE" "$TMP_DIR/rollback-before.tsv" \
+        "$ROLLBACK_RECORD_NAME" "$APPLIED_CONTENT"; then
+        failure_detail="$failure_detail;rollback_precheck=snapshot_conflict"
+      else
+        rollback_ack=acknowledged
+        cf_patch_content "$ROLLBACK_RECORD_ID" "$ROLLBACK_CONTENT" "$TMP_DIR/rollback.json" || rollback_ack=unconfirmed
+        failure_detail="$failure_detail;rollback_api_result=$rollback_ack"
         rollback_check="$TMP_DIR/rollback-records.tsv"
         if collect_current_records_safe "$rollback_check" \
-          && [ -n "$ROLLBACK_SNAPSHOT_FILE" ] \
-          && rollback_snapshot_matches "$ROLLBACK_SNAPSHOT_FILE" "$rollback_check"; then
+          && rollback_write_matches "$ROLLBACK_SNAPSHOT_FILE" "$rollback_check" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT"; then
           rollback_status=verified
           UPDATE_APPLIED=0
           log "Cloudflare rollback verified against the pre-update five-slot snapshot"
         else
           log "ERROR: Cloudflare rollback verification failed for $ROLLBACK_RECORD_NAME"
         fi
-      else
-        log "ERROR: Cloudflare rollback request failed for $ROLLBACK_RECORD_NAME"
       fi
     fi
     if [ "$rollback_status" = verified ]; then
@@ -145,7 +151,7 @@ cleanup() {
       append_history_event rollback_failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=not_verified"
     else
-      append_history_event failed "" "" "" \
+      append_history_event failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=not_required"
     fi
   fi
@@ -395,7 +401,28 @@ build_canary_plan() {
   retained_limit="$(watchlist_limit)"
   now="$(current_epoch)"
   validate_watchlist
-  if [ "$retained_limit" -gt 0 ] && [ -s "$WATCHLIST_FILE" ]; then
+  # A verified repair release gets the first retained probe on the next export.
+  if [ "$retained_limit" -gt 0 ] && [ -s "$HISTORY_FILE" ] && [ -s "$CANARY_HISTORY_FILE" ]; then
+    candidate="$(awk -F '\t' -v sync="$HISTORY_FILE" -v history="$CANARY_HISTORY_FILE" \
+        -v oldest="$(date -d "@$((now - CFIP_AUTO_SYNC_WATCHLIST_MAX_AGE_SECONDS))" '+%F %T')" \
+        -v exported="$(date -d "@$source_epoch" '+%F %T')" '
+      FILENAME == sync {
+        if ($2 == "updated" || $2 == "primary_updated") {
+          released=($2 == "updated" && $6 ~ /^source=repair_release_min=/ ? $5 : "")
+          written=$1
+        }
+        next
+      }
+      FILENAME == history {if ($2 == released && $1 > written && $13 == "router_isolated_xray") probed=1; next}
+      $2 == released {occupied=1}
+      END {if (released && !probed && !occupied && written >= oldest && written < exported) print released}
+    ' "$HISTORY_FILE" "$CANARY_HISTORY_FILE" "$current_records")"
+    if [ -n "$candidate" ]; then
+      printf '%s\t%s\tretained\n' "$candidate" "$source_epoch" >>"$output"
+      seen="$candidate"; count=1
+    fi
+  fi
+  if [ "$count" -lt "$retained_limit" ] && [ -s "$WATCHLIST_FILE" ]; then
     while IFS=$'\t' read -r candidate days minimum average observed epoch status extra; do
       [ -n "$candidate" ] || continue
       [ "$((now - epoch))" -le "$CFIP_AUTO_SYNC_WATCHLIST_MAX_AGE_SECONDS" ] || continue
@@ -493,19 +520,48 @@ run_primary_canaries() {
   done
 }
 choose_qualified_candidates() {
-  local output="$1" plan="${2:-$STAGING_FILE}"
-  [ -s "$QUALIFIED_FILE" ] || { : >"$output"; return 0; }
-  awk -F '\t' '
-    NR == FNR {
-      if (FNR == 1) {candidate_column=($1 == "candidate_ip" ? 1 : 4); next}
-      current[$candidate_column]=1
+  local output="$1" plan="$2" reviewed="$3" baselines="$4" probes="$5" cycle_start="$6" now
+  : >"$output"; : >"$reviewed"; : >"$baselines"
+  [ -n "$(awk 'NR == 2 {print $1; exit}' "$plan")" ] || return 0
+  [ -s "$QUALIFIED_FILE" ] && [ -s "$probes" ] || return 0
+  now="$(current_epoch)"
+  # A recent incumbent baseline may justify holding its own slot. Only a pass
+  # for this plan's source export may nominate an IP for a different slot.
+  awk -F '\t' -v plan="$plan" -v probes="$probes" -v now="$now" \
+      -v oldest="$(date -d "@$((now - CFIP_AUTO_SYNC_WATCHLIST_MAX_AGE_SECONDS))" '+%F %T')" \
+      -v newest="$(date -d "@$now" '+%F %T')" -v cycle="$(date -d "@$cycle_start" '+%F %T')" \
+      -v baseline_age="$CFIP_AUTO_SYNC_WATCHLIST_MAX_AGE_SECONDS" \
+      -v export_age="$CFIP_AUTO_SYNC_EXPORT_MAX_AGE_SECONDS" -v required="${CFIP_ROUTER_CANARY_REQUIRED_DAYS:-3}" \
+      -v floor="$CFIP_AUTO_SYNC_MIN_MBPS" -v baselines="$baselines" -v reviewed="$reviewed" '
+    function current_probe(ip) {
+      return (ip in planned && planned[ip]==epoch[ip] && epoch[ip]+0<=now && now-epoch[ip]<=export_age &&
+              observed[ip]>=cycle && observed[ip]<=newest)
+    }
+    FILENAME == plan {if (FNR > 1) planned[$1]=$2; next}
+    FILENAME == probes {
+      if (NF!=5 || $1 < observed[$2]) next
+      observed[$2]=$1; epoch[$2]=$3; minimum[$2]=$4; result[$2]=$5
       next
     }
-    FNR > 1 && current[$1] && $7 == "competition_qualified" {
-      print $1 "\t" $2 "\t" $4 "\t" $5
+    FNR == 1 {print > reviewed; next}
+    $7 == "competition_qualified" && $8 == "router_isolated_xray" &&
+        $2+0 >= required && $3+0 >= required && $4+0 >= floor &&
+        result[$1]=="pass" && $6 == observed[$1] && $6 >= oldest && $6 <= newest &&
+        epoch[$1] ~ /^[0-9]+$/ && epoch[$1]+0 <= now && now-epoch[$1] <= baseline_age {
+      recent[$1]=1
+      if (current_probe($1)) print > reviewed
     }
-  ' "$plan" "$QUALIFIED_FILE" \
-    | rank_candidate_rows 2 >"$output"
+    END {
+      for (ip in result) {
+        if (current_probe(ip)) {
+          if (result[ip]=="hard_failure") print ip "\thard_failure" > baselines
+          if (result[ip]=="pass" || result[ip]=="low") print ip "\t" minimum[ip] > baselines
+        } else if (ip in recent) print ip "\trecent_pass" > baselines
+      }
+    }
+  ' "$plan" "$probes" "$QUALIFIED_FILE"
+  awk -F '\t' 'NR > 1 {print $1 "\t" $2 "\t" $4 "\t" $5}' "$reviewed" \
+    | rank_candidate_rows "$CFIP_AUTO_SYNC_MAX_CANARIES" >"$output"
 }
 
 rank_watchlist_rows() {
@@ -683,9 +739,9 @@ choose_pending_global_dedupe_target() {
 }
 
 build_competition_targets() {
-  local current_records="$1" qualified="$2" output="$3"
+  local current_records="$1" qualified="$2" output="$3" baselines="${4:-/dev/null}"
   local -a competition_names=() primary_names=() challengers=() mins=() avgs=()
-  local name ip days minimum average desired source index
+  local name ip days minimum average desired source next_challenger=0 incumbent_min
   local current_name current_ip occupied="" qualified_seen=0 blocked_by_occupied=0
   COMPETITION_TARGETS_BLOCKED_BY_DEDUPE=0
   read -r -a competition_names <<<"$CFIP_AUTO_SYNC_RECORDS"
@@ -712,13 +768,30 @@ build_competition_targets() {
   fi
 
   : >"$output"
-  for index in 0 1; do
-    name="${competition_names[$index]}"
-    if [ "$index" -lt "${#challengers[@]}" ]; then
-      desired="${challengers[$index]}"; minimum="${mins[$index]}"; average="${avgs[$index]}"; source=challenger
-    else
-      desired="$(record_content "$current_records" "$name")"
-      minimum="-"; average="-"; source=retained
+  # Give a measured outage first claim on the single allowed write.
+  current_ip="$(record_content "$current_records" "${competition_names[1]}")"
+  if [ "$(record_content "$baselines" "$current_ip")" = hard_failure ]; then
+    competition_names=("${competition_names[1]}" "${competition_names[0]}")
+  fi
+  for name in "${competition_names[@]}"; do
+    desired="$(record_content "$current_records" "$name")"
+    minimum="-"; average="-"; source=retained
+    if [ "$next_challenger" -lt "${#challengers[@]}" ]; then
+      incumbent_min="$(record_content "$baselines" "$desired")"
+      if [ -z "$incumbent_min" ]; then
+        source=awaiting_incumbent_probe
+      elif [ "$incumbent_min" = recent_pass ]; then
+        source=recent_incumbent_retained
+      elif [ "$incumbent_min" != hard_failure ] && awk -v incumbent="$incumbent_min" -v challenger="${mins[$next_challenger]}" \
+          -v improvement="$CFIP_AUTO_SYNC_PRIMARY_IMPROVEMENT_PERCENT" \
+          'BEGIN {exit !(challenger*100 + 0.0001 < incumbent*(100+improvement))}'; then
+        minimum="$incumbent_min"; source=measured_retained
+      else
+        desired="${challengers[$next_challenger]}"; minimum="${mins[$next_challenger]}"
+        average="${avgs[$next_challenger]}"; source=challenger
+        [ "$incumbent_min" != hard_failure ] || source=competition_hard_failure_repair
+        next_challenger=$((next_challenger + 1))
+      fi
     fi
     printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$desired" "$minimum" "$average" "$source" >>"$output"
   done
@@ -743,64 +816,40 @@ primary_ip_is_qualified() {
 }
 
 primary_slot_is_degraded() {
-  local candidate="$1"
-  [ -s "$PRIMARY_CANARY_HISTORY_FILE" ] || return 1
-  awk -F '\t' -v ip="$candidate" -v floor="$CFIP_AUTO_SYNC_PRIMARY_MIN_MBPS" '
-    NR == 1 || $2 != ip {next}
+  local candidate="$1" now today yesterday noon
+  [ -s "${primary_probes:-/dev/null}" ] || return 1
+  now="$(current_epoch)"
+  today="$(date -d "@$now" '+%F')"
+  noon="$(date -d "$today 12:00:00" +%s)"
+  yesterday="$(date -d "@$((noon - 86400))" '+%F')"
+  awk -F '\t' -v ip="$candidate" -v floor="$CFIP_AUTO_SYNC_PRIMARY_MIN_MBPS" \
+      -v today="$today" -v yesterday="$yesterday" -v now="$now" \
+      -v previous_start="$(date -d "$yesterday 00:00:00" +%s)" \
+      -v today_start="$(date -d "$today 00:00:00" +%s)" \
+      -v cutoff="$(date -d "@$now" '+%F %T')" \
+      -v cycle="${primary_cycle_start:-$(date -d "$today 00:00:00" +%s)}" '
+    NF != 5 || $2 != ip || $1 > cutoff ||
+      $3 !~ /^[0-9]+$/ || $3+0 > now {next}
     {
-      day=substr($1, 1, 10)
-      if (!(day in day_index)) {
-        day_index[day]=++day_count
-        day_order[day_count]=day
-      }
-      day_number=day_index[day]
-      if ($12 != "pass" || ($6 + 0) < (floor + 0)) bad[day_number]=1
-      if ($8 != "200" || $9 != "200" || ($10 + 0) < 20000000 || ($11 + 0) < 20000000)
-        hard[day_number]=1
+      day=substr($1,1,10)
+      if ((day != today && day != yesterday) || (day == today && $3+0 < cycle) || $1 < latest[day]) next
+      if (day == yesterday && ($3+0 < previous_start || $3+0 >= today_start)) next
+      latest[day]=$1
+      hard[day]=($5 == "hard_failure")
+      soft[day]=($5 == "low" && $4+0 < floor)
     }
-    END {
-      if (day_count < 1) exit 1
-      latest=day_index[day_order[day_count]]
-      if (hard[latest]) exit 0
-      if (day_count < 2) exit 1
-      previous=day_index[day_order[day_count - 1]]
-      exit (bad[latest] && bad[previous]) ? 0 : 1
-    }
-  ' "$PRIMARY_CANARY_HISTORY_FILE"
+    END {exit !(hard[today] || (soft[today] && soft[yesterday]))}
+  ' "$primary_probes"
 }
 
 select_primary_repair_candidate() {
-  local current_records="$1" primary_qualified="$2" competition_qualified="$3" output="$4"
-  awk -F '\t' -v current_file="$current_records" -v primary_file="$primary_qualified" \
-      -v competition_file="$competition_qualified" -v primary_min="$CFIP_AUTO_SYNC_PRIMARY_MIN_MBPS" '
-    FILENAME == current_file {
-      occupied[$2]=1
-      next
+  local current_records="$1" competition_qualified="$2" output="$3"
+  awk -F '\t' -v current_file="$current_records" -v primary_min="$CFIP_AUTO_SYNC_PRIMARY_MIN_MBPS" '
+    FILENAME == current_file {occupied[$2]=1; next}
+    FNR > 1 && $7 == "competition_qualified" && !($1 in occupied) && $4+0 >= primary_min {
+      print $1 "\t" $2 "\t" $4 "\t" $5
     }
-    FILENAME == primary_file && FNR > 1 && $7 == "primary_baseline_qualified" {
-      if (($4 + 0) >= (primary_min + 0)) add($1, $2, $4, $5, "primary_history")
-      next
-    }
-    FILENAME == competition_file && FNR > 1 && $7 == "competition_qualified" {
-      if (($4 + 0) >= (primary_min + 0)) add($1, $2, $4, $5, "competition_history")
-      next
-    }
-    function add(ip, days, minimum, average, source) {
-      if (ip == "" || (ip in occupied)) return
-      if (!(ip in minimums) || (minimum + 0) > minimums[ip] ||
-          ((minimum + 0) == minimums[ip] && (average + 0) > averages[ip]) ||
-          ((minimum + 0) == minimums[ip] && (average + 0) == averages[ip] && (days + 0) > days_by_ip[ip])) {
-        days_by_ip[ip]=days + 0
-        minimums[ip]=minimum + 0
-        averages[ip]=average + 0
-        sources[ip]=source
-      }
-    }
-    END {
-      for (ip in minimums)
-        printf "%s\t%d\t%.2f\t%.2f\t%s\n", ip, days_by_ip[ip], minimums[ip], averages[ip], sources[ip]
-    }
-  ' "$current_records" "$primary_qualified" "$competition_qualified" \
+  ' "$current_records" "$competition_qualified" \
     | rank_candidate_rows 1 >"$output"
 }
 
@@ -808,7 +857,7 @@ build_primary_targets() {
   local current_records="$1" primary_qualified="$2" competition_qualified="$3" output="$4"
   local pool="$output.pool.$$" ranked="$output.ranked.$$" rc=0 index=0 name pool_rows
   local repair_candidate_file="$output.repair.$$" repair_row=""
-  local degraded_target="" current_candidate repair_candidate repair_days repair_min repair_avg repair_source
+  local degraded_target="" current_candidate repair_candidate repair_days repair_min repair_avg
   local -a primary_names=() winners=() mins=() avgs=() sources=()
   read -r -a primary_names <<<"$CFIP_AUTO_SYNC_PRIMARY_RECORDS"
   [ "${#primary_names[@]}" -eq 3 ] || die "exactly three primary records are required"
@@ -835,11 +884,10 @@ build_primary_targets() {
     fi
   done
   if [ -n "$degraded_target" ]; then
-    select_primary_repair_candidate "$current_records" "$primary_qualified" \
-      "$competition_qualified" "$repair_candidate_file"
+    select_primary_repair_candidate "$current_records" "$competition_qualified" "$repair_candidate_file"
     repair_row="$(head -n 1 "$repair_candidate_file" 2>/dev/null || true)"
     if [ -n "$repair_row" ]; then
-      IFS=$'\t' read -r repair_candidate repair_days repair_min repair_avg repair_source <<<"$repair_row"
+      IFS=$'\t' read -r repair_candidate repair_days repair_min repair_avg <<<"$repair_row"
       for name in "${primary_names[@]}"; do
         current_candidate="$(record_content "$current_records" "$name")"
         if [ "$name" = "$degraded_target" ]; then
@@ -902,9 +950,6 @@ build_primary_targets() {
           pool[ip]=1; days[ip]=0; minimum[ip]=0; average[ip]=0; source[ip]="duplicate_incumbent"
         } else exit 3
         if (valid_current && (weak_min == "" || minimum[ip] < weak_min)) weak_min=minimum[ip]
-      }
-      for (ip in p_min) {
-        pool[ip]=1; days[ip]=p_days[ip]; minimum[ip]=p_min[ip]; average[ip]=p_avg[ip]; source[ip]="primary_history"
       }
       for (i=1; i<=competition_count; i++) {
         ip=records[competition_record[i]]
@@ -1169,15 +1214,21 @@ choose_pending_primary_target() {
 }
 
 plan_primary_repair_transition() {
-  local current_records="$1" qualified_file="$2" competition_targets="$3" pending="$4"
-
-  # A primary replacement may need a primary-grade candidate (>=4.0 MB/s),
-  # while the pool only has a competition-grade candidate outside the five
-  # exposed slots. Put that safer candidate in auto3/auto4 first so an already
-  # qualified competition candidate is released for the next natural cycle.
-  # This remains a single competition-slot transition.
-  build_competition_targets "$current_records" "$qualified_file" "$competition_targets"
-  choose_pending_target "$current_records" "$competition_targets" "$pending"
+  local current_records="$1" qualified_file="$2" pending="$3"
+  : >"$pending"
+  [ "$(watchlist_limit)" -gt 0 ] || return 1
+  # Both sides must be in this cycle's reviewed ranking. The released IP
+  # must become unoccupied, or it cannot repair a primary on the next cycle.
+  awk -F '\t' -v records="$current_records" -v competition="$CFIP_AUTO_SYNC_RECORDS" \
+      -v floor="$CFIP_AUTO_SYNC_PRIMARY_MIN_MBPS" '
+    BEGIN {split(competition, names, " ")}
+    FILENAME == records {occupied[$2]++; slot[$2]=$1; next}
+    !target && occupied[$1]==1 && (slot[$1]==names[1] || slot[$1]==names[2]) && $3+0>=floor {
+      target=slot[$1]; released=$1
+    }
+    !candidate && !occupied[$1] {candidate=$1; minimum=$3; average=$4}
+    END {if (target && candidate) print target "\t" candidate "\t" released "\t" minimum "\t" average "\trepair_release"}
+  ' "$current_records" "$qualified_file" >"$pending"
   [ -s "$pending" ]
 }
 
@@ -1232,8 +1283,20 @@ rollback_snapshot_matches() {
   done
 }
 
+rollback_write_matches() {
+  local before="$1" actual="$2" target="$3" applied="$4"
+  [ -s "$before" ] && [ -s "$actual" ] && [ -n "$applied" ] || return 1
+  awk -F '\t' -v target="$target" -v applied="$applied" '
+    NF != 2 || !$1 || !$2 {bad=1}
+    NR==FNR {if ($1 in previous) bad=1; previous[$1]=$2; n++; next}
+    {if (!($1 in previous) || seen[$1]++ || $2 != ($1==target ? applied : previous[$1])) bad=1; m++}
+    END {exit !(n==5 && m==5 && target in previous && !bad)}
+  ' "$before" "$actual"
+}
+
 run_sync() {
   local export_file qualified_file current_records competition_targets primary_targets pending row_count canary_plan
+  local reviewed_competition incumbent_baselines retained primary_cycle_start primary_probes competition_probes competition_cycle_start
   local target candidate previous_content candidate_min candidate_avg target_source target_kind=""
   local current_response record_id baseline_pids baseline_listeners baseline_passwall verify_response apply_enabled
   local prepatch_records postpatch_records
@@ -1269,6 +1332,10 @@ run_sync() {
   chmod 700 "$TMP_DIR"
   export_file="$TMP_DIR/candidates.tsv"
   qualified_file="$TMP_DIR/qualified.tsv"
+  reviewed_competition="$TMP_DIR/reviewed-competition.tsv"
+  incumbent_baselines="$TMP_DIR/competition-baselines.tsv"
+  competition_probes="$TMP_DIR/competition-probes.tsv"
+  primary_probes="$TMP_DIR/primary-probes.tsv"
   current_records="$TMP_DIR/current-records.tsv"
   competition_targets="$TMP_DIR/competition-targets.tsv"
   primary_targets="$TMP_DIR/primary-targets.tsv"
@@ -1282,27 +1349,28 @@ run_sync() {
     "$GATE_SCRIPT" import "$export_file"
   row_count="$(awk 'NR > 1 {count++} END {print count + 0}' "$STAGING_FILE")"
   collect_current_records "$current_records"
-  : >"$qualified_file"
+  build_canary_plan "$current_records" "$canary_plan"
+  competition_cycle_start="$(current_epoch)"
   if [ "$row_count" -gt 0 ]; then
-    build_canary_plan "$current_records" "$canary_plan"
     run_canaries "$canary_plan"
-    "$GATE_SCRIPT" qualify >/dev/null
+    "$GATE_SCRIPT" qualify --emit-probes >"$competition_probes"
     refresh_watchlist "$canary_plan"
-    choose_qualified_candidates "$qualified_file" "$canary_plan"
   fi
   SYNC_FAILURE_STAGE=qualification
+  primary_cycle_start="$(current_epoch)"
   run_primary_canaries "$current_records"
-  "$GATE_SCRIPT" primary-qualify >/dev/null
+  "$GATE_SCRIPT" primary-qualify --emit-probes >"$primary_probes"
 
-  build_primary_targets "$current_records" "$PRIMARY_QUALIFIED_FILE" "$QUALIFIED_FILE" "$primary_targets"
+  choose_qualified_candidates "$qualified_file" "$canary_plan" "$reviewed_competition" "$incumbent_baselines" \
+    "$competition_probes" "$competition_cycle_start"
+  build_primary_targets "$current_records" "$PRIMARY_QUALIFIED_FILE" "$reviewed_competition" "$primary_targets"
   if [ "$PRIMARY_REPAIR_REQUIRED" -eq 1 ]; then
     if [ "$PRIMARY_REPAIR_READY" -eq 1 ]; then
       choose_pending_primary_target "$current_records" "$primary_targets" "$pending"
       [ ! -s "$pending" ] || target_kind=primary
     fi
     if [ ! -s "$pending" ]; then
-      if plan_primary_repair_transition "$current_records" "$qualified_file" \
-         "$competition_targets" "$pending"; then
+      if plan_primary_repair_transition "$current_records" "$qualified_file" "$pending"; then
         target_kind=competition
         PRIMARY_REPAIR_REASON="safe_competition_transition_available"
       fi
@@ -1333,7 +1401,7 @@ run_sync() {
     fi
   fi
   if [ ! -s "$pending" ] && [ "$PRIMARY_REPAIR_REQUIRED" -eq 0 ]; then
-    build_competition_targets "$current_records" "$qualified_file" "$competition_targets"
+    build_competition_targets "$current_records" "$qualified_file" "$competition_targets" "$incumbent_baselines"
     choose_pending_target "$current_records" "$competition_targets" "$pending"
     [ ! -s "$pending" ] || target_kind=competition
   fi
@@ -1366,6 +1434,14 @@ run_sync() {
       candidate="$(awk -F '\t' 'NR == 1 {print $1}' "$qualified_file")"
       write_report already_present "$candidate" "" "" competition_slots_already_contain_ranked_target_set
       log "competition slots already contain the ranked target set; ordering-only swap skipped"
+    elif retained="$(awk -F '\t' '$5 == "awaiting_incumbent_probe" || $5 == "recent_incumbent_retained" {print $1 "\t" $2; exit}' "$competition_targets")" && [ -n "$retained" ]; then
+      IFS=$'\t' read -r target candidate <<<"$retained"
+      write_report awaiting_incumbent_probe "$candidate" "$target" "" competition_incumbent_has_no_current_comparison
+      log "competition incumbent retained pending a current same-path measurement"
+    elif retained="$(awk -F '\t' '$5 == "measured_retained" {print $1 "\t" $2; exit}' "$competition_targets")" && [ -n "$retained" ]; then
+      IFS=$'\t' read -r target candidate <<<"$retained"
+      write_report already_present "$candidate" "$target" "" measured_incumbent_retained_challenger_below_threshold
+      log "measured competition incumbent retained; challenger improvement below threshold"
     else
       candidate="$(awk -F '\t' 'NR == 1 {print $1}' "$qualified_file")"
       write_report already_present "$candidate" "" "" competition_and_primary_slots_already_match_ranked_targets
@@ -1375,7 +1451,7 @@ run_sync() {
   fi
 
   IFS=$'\t' read -r target candidate previous_content candidate_min candidate_avg target_source <"$pending"
-  if [ "$target_kind" = competition ] && [ "$target_source" = challenger ]; then
+  if [ "$target_kind" = competition ]; then
     decimal_at_least "$candidate_min" "$CFIP_AUTO_SYNC_MIN_MBPS" \
       || die "qualified challenger is below automatic sync threshold"
   fi
@@ -1469,7 +1545,7 @@ status_command() {
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-run}" in
-    run) run_sync ;;
+    run) die "review planner is offline only; run bash tools/replay-task4-vm36.sh" ;;
     status) status_command ;;
     *) echo "Usage: $0 {run|status}" >&2; exit 2 ;;
   esac
