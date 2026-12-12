@@ -49,6 +49,24 @@ jobs:
         shell: bash
         run: bash tests/run-lock-tests.sh
 
+      - name: Verify isolated client routing with the VM36 Xray build
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab=$(mktemp -d)
+          trap 'rm -rf -- "$lab"' EXIT
+          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o "$lab/xray.zip"
+          (cd "$lab" && echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip' | sha256sum -c -)
+          unzip -p "$lab/xray.zip" xray > "$lab/xray"
+          chmod 0555 "$lab/xray"
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=16m --memory 256m --pids-limit 128 \
+            --mount "type=bind,src=$lab/xray,dst=/lab/xray,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/tests/test-xray-client-route.py,dst=/lab/test.py,readonly" \
+            python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 \
+            python -B /lab/test.py
+
       - name: Verify VM36 release package and transaction with BusyBox
         shell: bash
         run: |
