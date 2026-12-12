@@ -3,6 +3,7 @@ import csv
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools/replay-midrange-supply.py"
@@ -25,6 +27,8 @@ DRILL_IP = "104.17.142.200"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(supply)
+sys.path.insert(0, str(TOOL.parent))
+import sidecar_cycle
 
 START = date(2026, 12, 8)
 A, B = "104.17.1.2", "104.17.1.10"
@@ -59,6 +63,196 @@ def ips(report):
 
 
 class MidrangeReplay(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "native Sidecar shell and flock")
+    def test_sidecar_observe_to_journal_to_queue(self):
+        # Run the real selection, validation, both exporters and log functions.
+        # Only the machine checks, real network traffic and Xray are replaced.
+        script = r"""
+        set -Eeuo pipefail
+        export SIDECAR_CONFIG_FILE=/dev/null CREDENTIAL_SOURCE=/dev/null
+        export SIDECAR_DATA_DIR=$PWD/cfip-sidecar SIDECAR_RUN_DIR=$PWD/run
+        export SIDECAR_EXPORT_DIR=$PWD/cfip-sidecar-export SIDECAR_RESERVE_ENABLED=1
+        export DOCKER_BIN=false CURL_BIN=false
+        date() { command date -u -d @1797105217 "$@"; }
+        fixed_clock_python() {
+          case "$1" in
+            */export-candidates.py|*/export-reserve-candidates.py) ;;
+            *) "$TEST_PYTHON" "$@"; return ;;
+          esac
+          "$TEST_PYTHON" -c 'import runpy,sys,time
+time.time = lambda: 1797105217
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
+        }
+        export PYTHON_BIN=fixed_clock_python
+        source "$1"
+        gate_check() { :; }
+        network_check() { :; }
+        image_check() { :; }
+        host_public_ip_probe_once() { echo 192.0.2.1; }
+        sidecar_public_ip_probe_once() { echo 192.0.2.2; }
+        start_xray() { :; }
+        stop_xray() { :; }
+        run_direct_scan() {
+          {
+            echo 'ip,a,b,c,d,speed'
+            for n in 10 2 1 3 4 5 6; do echo "104.17.2.$n,0,0,0,0,9"; done
+          } >"$2"
+        }
+        curl_proxy_round() {
+          local rate=4 bytes=20971520
+          case "$candidate" in
+            *.1) rate=7 ;;
+            *.3) rate=5 ;;
+            *.4) bytes=1024 ;;
+            *.5) rate=2 ;;
+            *.6) printf '000\t0\t0\n'; return ;;
+          esac
+          if [[ $TEST_MODE == empty ]]; then rate=2; fi
+          printf '200\t%d\t%d\n' "$bytes" "$((rate*1048576))"
+        }
+        observe
+        """
+        for mode in ("normal", "empty"):
+            path = self.tmp / mode
+            path.mkdir()
+            journal = subprocess.check_output(
+                ["bash", "-c", script, "test", ROOT / "sidecar/cfip-sidecar.sh"], cwd=path,
+                env={"PATH": os.environ["PATH"], "TEST_PYTHON": sys.executable, "TZ": "UTC",
+                     "LC_ALL": "C", "TEST_MODE": mode}, text=True)
+            journal = journal.replace(str(path), "/var/lib")
+            report = path / "cfip-sidecar/sidecar-observation.latest.tsv"
+            count = len(report.read_text(encoding="utf-8").splitlines()) - 1
+            self.assertEqual(count, 7)
+            instant = datetime.strptime(journal[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=supply.timezone.utc)
+            today = instant.astimezone(supply.BEIJING).date()
+            slots = {today: {supply.IPv4Address(ip) for ip in FIVE}}
+            date_key, samples = supply.read_journal(io.StringIO(journal), count, today, slots)
+            plan, = supply.shadow_queues({date_key: samples}, slots, {})
+            self.assertEqual(plan["formal_top3"]["ips"], [] if mode == "empty" else
+                             ["104.17.2.1", "104.17.2.3", "104.17.2.2"])
+            self.assertEqual(ips(plan), [None, None, None if mode == "empty" else "104.17.2.10"])
+            self.assertEqual(plan["three_verified_days"], [])
+
+    @staticmethod
+    def journal():
+        # UTC service logs for an artificial Dec 13 Beijing cycle.
+        stamp = "2026-12-12 19:53:37 "
+        lines = ["2026-12-12 19:30:53 path probe passed: host/sidecar exit relation is same"]
+        for i in range(1, 6):
+            lines.append(stamp + f"proxy validation: candidate=104.17.2.{i} min=4.0{6-i}MB/s avg=4.60MB/s "
+                         f"status=low http1=200 http2=200 bytes1={FULL} bytes2={FULL}")
+        lines.append(stamp + "candidate export complete: exported_candidates=3; "
+                     "destination=/var/lib/cfip-sidecar-export/candidates.latest.tsv")
+        for i in range(1, 4):
+            lines.append(f"candidate export row: epoch=1797105217 rank={i} candidate=104.17.2.{i}")
+        lines.append(stamp + "reserve candidate export complete: exported_reserve_candidates=0; "
+                     "destination=/var/lib/cfip-sidecar-export/reserve-candidates.latest.tsv")
+        lines.append(stamp + "observation complete: report=/var/lib/cfip-sidecar/observations/"
+                     "sidecar-observation-20261212-193053.tsv; no DNS or champion-pool update was attempted")
+        return "\n".join(lines) + "\n"
+
+    def test_journal_matches_actual_formal_ranks_and_beijing_occupancy(self):
+        snap = snapshots(7)
+        snap[5]["auto4"] = "104.17.2.4"
+        slots = self.tsv("slots.tsv", supply.SLOT_FIELDS, snap)
+        journal = self.tmp / "sample.log"
+        journal.write_text(self.journal(), encoding="utf-8")
+        args = [OBS, "--slots", slots, "--journal", journal, 5]
+        report = json.loads(self.cli(*args, day(5), "--queue-day", day(5)))
+        self.assertEqual(report["formal_top3"], {"mode": "observed", "ips": [f"104.17.2.{i}" for i in range(1, 4)]})
+        self.assertEqual(ips(report)[-1], "104.17.2.5")
+        self.assertEqual(report["queue"][-1]["sidecar_transfer"], "complete")
+        self.assertEqual(report["queue"][-1]["verified_probe_days"], [])
+        self.assertEqual(report["planned_bytes"], 6 * FULL)
+        self.assertIsNone(ips(json.loads(self.cli(*args, day(6), "--queue-day", day(5))))[-1])
+        self.assertEqual(ips(json.loads(self.cli(*args, day(6), "--queue-day", day(6))))[-1], "104.17.2.5")
+
+    def test_journal_rejects_partial_mixed_legacy_and_inconsistent_cycles(self):
+        log = self.journal()
+        where = {START + timedelta(days=5): set()}
+        for invalid in (log + log, *["\n".join(log.splitlines()[:i] + log.splitlines()[i + 1:])
+                                    for i in range(len(log.splitlines()))],
+                        log.replace("rank=1", "rank=2"), log.replace("1797105217", "1797105216", 1),
+                        log.replace("rank=2 candidate=104.17.2.2", "rank=2 candidate=104.17.2.5"),
+                        log.replace("candidate=104.17.2.5", "candidate=104.17.2.4"),
+                        log.replace("20261212-193053", "20261211-193053"),
+                        log.replace("relation is same", "relation is unknown"),
+                        log.replace("exported_reserve_candidates=0", "exported_reserve_candidates=1"),
+                        log.replace("19:53:37 proxy", "19:32:00 proxy", 1).replace("193053.tsv", "193300.tsv"),
+                        log.replace(" http1=200 http2=200 bytes1=20971520 bytes2=20971520", "")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                supply.read_journal(io.StringIO(invalid), 5, max(where), where)
+        for count, visible, slots in [(4, max(where), where), (5, START, where), (5, max(where), {})]:
+            with self.assertRaises(ValueError):
+                supply.read_journal(io.StringIO(log), count, visible, slots)
+
+    def test_journal_short_download_cannot_take_the_discovery_position(self):
+        log = self.journal().replace("min=4.02MB/s avg=4.60MB/s status=low http1=200 http2=200 bytes1=20971520",
+                                     "min=4.02MB/s avg=4.60MB/s status=low http1=200 http2=200 bytes1=1")
+        slots = self.tsv("slots.tsv", supply.SLOT_FIELDS, snapshots(6))
+        command = [sys.executable, "-B", TOOL, OBS, "--slots", slots, "--journal", "-", "5", day(5),
+                   "--queue-day", day(5)]
+        report = json.loads(subprocess.check_output(command, input=log, text=True))
+        self.assertEqual(ips(report)[-1], "104.17.2.5")
+
+    SERVICE = ["Result=success", "ActiveState=inactive", "ExecMainStatus=0", "InvocationID=" + "a" * 32,
+               "ExecMainStartTimestamp=@1797103840", "ExecMainExitTimestamp=@1797105218"]
+    AUDIT = ["SERVICE=success", "SERVICE_STATUS=inactive", "REPORT_PRESENT=1", "REPORT_ROWS=5",
+             "EXPORT_PRESENT=1", "EXPORT_ROWS=3"]
+
+    def test_live_cycle_consistent_read_only_and_no_raw_output(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return cls(2026, 12, 13, 4, 10, tzinfo=tz)
+
+        slots = self.tsv("slots.tsv", supply.SLOT_FIELDS, snapshots(6))
+        argv = ["tool", str(OBS), "--slots", str(slots), "--live-cycle"]
+        marker = "NEVER_PRINT_RAW"
+        reads = [self.SERVICE, [marker, *self.journal().splitlines()], self.AUDIT + [marker], self.SERVICE]
+        out = io.StringIO()
+        with patch.object(sidecar_cycle, "_read", side_effect=reads) as read, \
+                patch.object(supply, "datetime", Clock), patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(out):
+            supply.main()
+        self.assertNotIn(marker, out.getvalue())
+        plan = json.loads(out.getvalue())
+        self.assertEqual(plan["mode"], "shadow")
+        self.assertEqual(ips(plan)[-1], "104.17.2.4")
+        self.assertEqual(plan["sidecar_audit"]["invocation"], "a" * 32)
+        commands = [item.args[0] for item in read.call_args_list]
+        self.assertEqual(commands, [sidecar_cycle.STATUS, sidecar_cycle.SIDECAR +
+                                    "journalctl --no-pager -o cat -u cfip-sidecar.service "
+                                    "_SYSTEMD_INVOCATION_ID=" + "a" * 32, sidecar_cycle.AUDIT, sidecar_cycle.STATUS])
+
+    def test_live_cycle_rejects_unstable_or_unsuccessful_service_and_missing_audit(self):
+        for before, audit, after in [
+                (self.SERVICE, self.AUDIT, [*self.SERVICE[:3], "InvocationID=" + "b" * 32, *self.SERVICE[4:]]),
+                (self.SERVICE, self.AUDIT, self.SERVICE[:-1] + ["ExecMainExitTimestamp=@1797105221"]),
+                (["Result=exit-code", *self.SERVICE[1:]], self.AUDIT, self.SERVICE),
+                (["ActiveState=active", self.SERVICE[0], *self.SERVICE[2:]], self.AUDIT, self.SERVICE),
+                ([*self.SERVICE[:3], "InvocationID=invalid input", *self.SERVICE[4:]], self.AUDIT, self.SERVICE),
+                (self.SERVICE, self.AUDIT[:-1], self.SERVICE),
+                (self.SERVICE, self.AUDIT + ["REPORT_ROWS=6"], self.SERVICE)]:
+            with patch.object(sidecar_cycle, "_read", side_effect=[before, [], audit, after]), \
+                    self.assertRaises(ValueError):
+                sidecar_cycle.read_latest()
+
+    def test_live_cycle_checks_audit_rows_and_both_clock_bounds(self):
+        day_key = START + timedelta(days=5)
+        for start, end, count, exported in [(1797103840, 1797105218, 4, 3), (1797103840, 1797105218, 5, 2),
+                                           (1797104000, 1797105218, 5, 3), (1797103840, 1797105216, 5, 3)]:
+            audit = sidecar_cycle.CycleAudit("a" * 32, start, end, count, exported)
+            with self.assertRaises(ValueError):
+                supply.read_journal(io.StringIO(self.journal()), count, day_key, {day_key: set()}, audit=audit)
+
+    def test_live_transport_failure_does_not_disclose_remote_output(self):
+        failure = subprocess.CalledProcessError(1, "ssh", output=b"NEVER_PRINT_RAW")
+        with patch.object(subprocess, "check_output", side_effect=failure), self.assertRaises(ValueError) as err:
+            sidecar_cycle.read_latest()
+        self.assertNotIn("NEVER_PRINT_RAW", str(err.exception))
+
     def test_five_complete_cycles(self):
         cycles = supply.read_cycles(OBS)
         self.assertEqual([12] * 5, [len(rows) for rows in cycles.values()])

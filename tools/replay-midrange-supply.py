@@ -1,10 +1,11 @@
-"""Replay completed Sidecar cycles or print fixed-budget VM36 shadow queues offline."""
+"""Replay Sidecar cycles and plan fixed-budget VM36 shadow queues. Offline unless --live-cycle is set."""
 import argparse
 import csv
 import json
 import re
+import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from ipaddress import IPv4Address
@@ -96,6 +97,104 @@ def read_cycles(path):
         cycles[day].append(Sample(ip, minimum, average, row["occupied_before_sync"] == "1",
                                   row["formal_top3"], http_failed, transfer(row), available))
     return cycles
+
+
+def read_journal(stream, count, available, slots, *, audit=None):
+    """Read one UTC Sidecar service invocation, using the independent audit row count."""
+    if not 1 <= count <= 100:
+        raise ValueError("invalid audit report row count")
+    samples, exported = {}, []
+    start = previous = first_sample = last_sample = export_time = finish = None
+    formal_count = reserve_count = None
+    epoch = None
+    for number, line in enumerate(stream, 1):
+        if number > 512 or len(line) > 2048:
+            raise ValueError("journal exceeds single-cycle limits")
+        line = line.rstrip("\r\n")
+        if line.startswith("candidate export row:"):
+            row = re.fullmatch(r"candidate export row: epoch=([0-9]{10}) rank=([1-3]) candidate=([0-9.]+)", line)
+            if not row or export_time is None or reserve_count is not None or int(row[2]) != len(exported) + 1:
+                raise ValueError("invalid formal rank or order")
+            if epoch is None:
+                epoch = int(row[1])
+            if epoch != int(row[1]) or not last_sample.timestamp() <= epoch <= export_time.timestamp():
+                raise ValueError("inconsistent formal export epoch")
+            exported.append(IPv4Address(row[3]))
+            continue
+        # Only consume selected fixed messages. Never echo unrelated journal text.
+        timestamp, message = line[:19], line[20:]
+        if not message.startswith(("path probe passed:", "proxy validation:", "candidate export complete:",
+                                   "reserve candidate export complete:", "observation complete:", "ERROR:")):
+            continue
+        try:
+            instant = datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise ValueError("invalid Sidecar timestamp") from None
+        if line[19:20] != " " or (audit and not audit.start <= instant.timestamp() <= audit.exit):
+            raise ValueError("journal outside the audited invocation")
+        if finish or (previous and instant < previous) or message.startswith("ERROR:"):
+            raise ValueError("failed, mixed or out-of-order Sidecar cycle")
+        previous = instant
+        if message.startswith("path probe passed:"):
+            if start is not None:
+                raise ValueError("multiple Sidecar cycles")
+            if not re.fullmatch(r"path probe passed: host/sidecar exit relation is (same|different)", message):
+                raise ValueError("invalid path probe")
+            start = instant
+        elif start is None:
+            raise ValueError("missing Sidecar start")
+        elif message.startswith("proxy validation:"):
+            row = re.fullmatch(
+                r"proxy validation: candidate=([0-9.]+) min=([0-9]+\.[0-9]{2})MB/s avg=([0-9]+\.[0-9]{2})MB/s "
+                r"status=(?:low|pass) http1=(000|200) http2=(000|200) bytes1=([0-9]+) bytes2=([0-9]+)", message)
+            if not row or export_time is not None:
+                raise ValueError("missing, legacy or misplaced transfer evidence")
+            ip = IPv4Address(row[1])
+            minimum, average = speed(row[2]), speed(row[3])
+            if ip in samples or minimum > average:
+                raise ValueError("duplicate candidate or inconsistent rate")
+            fields = dict(zip(OBS_FIELDS[-4:], row.groups()[3:]))
+            samples[ip] = Sample(ip, minimum, average, False, "unknown", (row[4], row[5]) != ("200", "200"),
+                                 transfer(fields), available)
+            first_sample = first_sample or instant
+            last_sample = instant
+        elif message.startswith("candidate export complete:"):
+            row = re.fullmatch(r"candidate export complete: exported_candidates=([0-3]); "
+                               r"destination=/var/lib/cfip-sidecar-export/candidates\.latest\.tsv", message)
+            if not row or export_time is not None or len(samples) != count:
+                raise ValueError("incomplete observations or invalid formal export")
+            export_time, formal_count = instant, int(row[1])
+            if audit and formal_count != audit.export_rows:
+                raise ValueError("formal export count differs from independent audit")
+        elif message.startswith("reserve candidate export complete:"):
+            row = re.fullmatch(r"reserve candidate export complete: exported_reserve_candidates=([0-9]+); "
+                               r"destination=/var/lib/cfip-sidecar-export/reserve-candidates\.latest\.tsv", message)
+            if not row or reserve_count is not None or formal_count != len(exported):
+                raise ValueError("missing ranks or invalid reserve export")
+            reserve_count = int(row[1])
+            # The deployed reserve exporter retains failures below the formal floor.
+            if reserve_count != min(12, sum(s.minimum < MINIMUM for s in samples.values())):
+                raise ValueError("inconsistent reserve row count")
+        else:
+            row = re.fullmatch(r"observation complete: report=/var/lib/cfip-sidecar/observations/"
+                               r"sidecar-observation-([0-9]{8}-[0-9]{6})\.tsv; "
+                               r"no DNS or champion-pool update was attempted", message)
+            if not row or reserve_count is None:
+                raise ValueError("missing exports or mismatched observation identity")
+            run = datetime.strptime(row[1], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
+            if not start <= run <= first_sample:
+                raise ValueError("missing exports or mismatched observation identity")
+            finish = instant
+    if finish is None or finish - start > timedelta(minutes=75):
+        raise ValueError("incomplete or overlong Sidecar cycle")
+    day = finish.astimezone(BEIJING).date()
+    if start.astimezone(BEIJING).date() != day or day not in slots or available < day:
+        raise ValueError("invalid cycle date, visibility or slot snapshot")
+    _, expected = formal_top(day, sorted(samples.values(), key=Sample.rank))
+    if exported != expected:
+        raise ValueError("formal ranks disagree with the three-candidate export policy")
+    return day, [replace(s, occupied=s.ip in slots[day], formal="1" if s.ip in exported else "0")
+                 for s in samples.values()]
 
 
 def formal_top(day, ranked):
@@ -396,6 +495,17 @@ day is one completed Sidecar cycle. Append an optional available_day column for
 the first decision that had the whole cycle, especially for a late delivery.
 Without it, the input declares the cycle was available at its own day's decision.
 
+--journal FILE ROWS AVAILABLE_DAY adds one completed UTC Sidecar journal
+(-o cat, FILE=- for stdin) with per-round HTTP and byte counts, actual formal
+ranks and both export events. ROWS is REPORT_ROWS from that cycle's independent
+audit. Include the Beijing pre-sync snapshot for the measurement day. Repeat
+for later cycles. Older journal formats require historical TSV inputs.
+
+--live-cycle fetches only the latest completed .110 invocation through the
+fixed Windows/OpenClaw maintenance route. It requires today's Beijing slot
+snapshot and a same-day cycle. It credits availability at today's decision
+only. No raw journal is printed or saved. Use --journal for delayed inputs.
+
 One discovery takes a previously unplanned IP from a newly available cycle.
 Two retests draw from seeds already known before today, including IPs absent
 from today's scan. Seeds expire after age two in Beijing calendar days from a
@@ -439,22 +549,54 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("observations", type=Path)
     parser.add_argument("--slots", type=Path, help="dated pre-probe five-slot TSV")
+    parser.add_argument("--journal", nargs=3, action="append", metavar=("FILE", "ROWS", "AVAILABLE_DAY"),
+                        help="completed Sidecar cycle, audited row count and first visible Beijing day")
+    parser.add_argument("--live-cycle", action="store_true",
+                        help="read the current Beijing day's .110 cycle and print today's shadow queue")
     parser.add_argument("--results", type=Path, help="optional sanitized shadow probe results TSV")
     parser.add_argument("--drill", nargs=2, action="append", metavar=("FILE", "AVAILABLE_DAY"),
                         help="completed isolated drill and its first visible decision date")
     parser.add_argument("--queue-day", type=date.fromisoformat, help="Beijing decision date YYYY-MM-DD")
     args = parser.parse_args()
-    if (args.queue_day or args.results or args.drill) and not args.slots:
-        parser.error("--queue-day, --results and --drill require --slots")
+    if (args.queue_day or args.results or args.drill or args.journal) and not args.slots:
+        parser.error("--queue-day, --results, --journal and --drill require --slots")
+    if args.live_cycle:
+        today = datetime.now(BEIJING).date()
+        if not args.slots or args.queue_day not in (None, today):
+            parser.error("--live-cycle requires --slots and today's Beijing decision")
+        args.queue_day = today
     try:
         cycles = read_cycles(args.observations)
         if args.slots:
             slots = read_slots(args.slots)
+            if args.live_cycle:
+                from sidecar_cycle import read_latest
+                if today not in slots:
+                    raise ValueError("missing today's five-slot snapshot")
+                audit, journal = read_latest()
+                day, samples = read_journal(journal, audit.report_rows, today, slots, audit=audit)
+                if day != today or datetime.now(BEIJING).date() != today:
+                    raise ValueError("latest invocation is not for today's Beijing decision")
+                if day in cycles:
+                    raise ValueError(f"duplicate observation cycle on {day}")
+                cycles[day] = samples
+            for source, count, visible in args.journal or ():
+                params = int(count), date.fromisoformat(visible), slots
+                if source == "-":
+                    day, samples = read_journal(sys.stdin, *params)
+                else:
+                    with Path(source).open(encoding="utf-8-sig") as stream:
+                        day, samples = read_journal(stream, *params)
+                if day in cycles:
+                    raise ValueError(f"duplicate observation cycle on {day}")
+                cycles[day] = samples
             results = read_results(args.results) if args.results else {}
             add_drills(results, [(Path(path), date.fromisoformat(available))
                                  for path, available in args.drill or ()])
             for report in shadow_queues(cycles, slots, results, args.queue_day):
                 if args.queue_day is None or report["decision_day"] == str(args.queue_day):
+                    if args.live_cycle:
+                        report["sidecar_audit"] = vars(audit)
                     print(json.dumps(report))
         else:
             replay(cycles)
