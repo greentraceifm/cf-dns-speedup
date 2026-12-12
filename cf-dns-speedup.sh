@@ -80,7 +80,11 @@ inform() {
 die() {
   RUN_STATUS="failed"
   RUN_ERROR="$*"
-  log "错误：$*"
+  if [[ ${stable_audit_only:-0} == 1 ]]; then
+    printf '错误：%s\n' "$*" >&2
+  else
+    log "错误：$*"
+  fi
   exit 1
 }
 
@@ -88,15 +92,29 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "缺少命令：$1"
 }
 
+check_audit_config() {
+  [[ -f $1 && ! -L $1 && -O $1 ]] &&
+    LC_ALL=C ls -ldn -- "$1" | awk -v uid="$EUID" 'NR==1 && $1=="-rw-------" && $3==uid {ok=1} END {exit !ok}' ||
+    die "审计要求配置为当前用户所有的普通文件且权限为 600"
+}
+
 load_config() {
   local config_path
   config_path="$CONFIG_FILE"
   [ -f "$config_path" ] || die "配置文件不存在：$config_path"
-  chmod 600 "$config_path" || die "无法收紧配置文件权限：$config_path"
+  if [[ ${1:-} == audit ]]; then
+    check_audit_config "$config_path"
+  else
+    chmod 600 "$config_path" || die "无法收紧配置文件权限：$config_path"
+  fi
   # shellcheck disable=SC1090
   . "$config_path"
   CONFIG_FILE="$config_path"
-  chmod 600 "$CONFIG_FILE" || die "无法保持配置文件权限：$CONFIG_FILE"
+  if [[ ${1:-} == audit ]]; then
+    check_audit_config "$CONFIG_FILE"
+  else
+    chmod 600 "$CONFIG_FILE" || die "无法保持配置文件权限：$CONFIG_FILE"
+  fi
 
   PUSH_MODE="${PUSH_MODE:-domain}"
   DOMAIN_UPDATE_MODE="${DOMAIN_UPDATE_MODE:-multi}"
@@ -3299,9 +3317,14 @@ passwall_recent_low_resolved_ips() {
 
 passwall_real_pass_diagnostics() {
   local now="${1:-$(date +%s 2>/dev/null || echo 0)}" recent="${CFST_PASSWALL_REAL_PASS_RECENT_ROWS:-200}"
+  local history="$PASSWALL_NODE_HISTORY_FILE" readiness="${2:-}"
   printf 'resolved_ip\tlatest_observed_at\tlatest_observed_epoch\tage_seconds\tspeed_MBps\thttp\tstatus\treason\n'
-  [ -s "$PASSWALL_NODE_HISTORY_FILE" ] || return 0
+  if [[ ! -s $history ]]; then
+    [[ -n $readiness ]] || return 0
+    history=/dev/null
+  fi
   LC_ALL=C awk -F '\t' -v now="$now" -v recent="$recent" \
+    -v readiness="$readiness" \
     -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
     -v path="${CFST_PASSWALL_REAL_PATH_ID:-}" -v profile="${CFST_PASSWALL_REAL_PROFILE_SHA256:-}" \
     -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" '
@@ -3309,6 +3332,7 @@ passwall_real_pass_diagnostics() {
       base="observed_at section remarks address port bytes total_s speed_bps speed_MBps http status resolved_ip"
       header=base " path_mode peer_source peer_ip connection_id peer_connection_id path_id config_fingerprint expected_bytes curl_exit expires_epoch task_id"
       gsub(/ /,"\t",header)
+      gsub(/ /,"\t",base)
     }
     # Keep memory bounded by the configured window. Search the full history
     # only for IPs and evidence identifiers that could affect this decision.
@@ -3317,7 +3341,7 @@ passwall_real_pass_diagnostics() {
       if (NF == 23) {wanted_conn["#" $16]=1; wanted_task["#" $23]=1}
       next
     }
-    FNR == 1 {trusted_schema=($0 == header); next}
+    FNR == 1 {trusted_schema=($0 == header); legacy_schema=($0 == base); next}
     function ipv4(ip, a,i) {
       if (split(ip,a,/[.]/) != 4) return 0
       for (i=1;i<=4;i++) if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0 > 255) return 0
@@ -3389,6 +3413,10 @@ passwall_real_pass_diagnostics() {
     }
     END {
       OFS="\t"
+      if (readiness != "") {
+        printf ";real_header_legacy=%d;real_header_verified_format=%d;real_path_id_valid=%d;real_profile_format_valid=%d",
+          legacy_schema,trusted_schema,id(path),(length(profile)==64 && profile ~ /^[0-9a-f]+$/) > readiness
+      }
       for (ip in latest_nr) {
         if (latest_nr[ip] <= FNR-recent) continue
         epoch=latest_epoch[ip]+0
@@ -3414,7 +3442,7 @@ passwall_real_pass_diagnostics() {
         print ip, observed, epoch, age, latest_speed[ip], latest_http[ip], latest_status[ip], reason
       }
     }
-  ' <(tail -n "$recent" -- "$PASSWALL_NODE_HISTORY_FILE") "$PASSWALL_NODE_HISTORY_FILE" | LC_ALL=C sort -t "$(printf '\t')" -k1,1
+  ' <(tail -n "$recent" -- "$history") "$history" | LC_ALL=C sort -t "$(printf '\t')" -k1,1
 }
 
 passwall_real_qualified_ips() {
@@ -3448,8 +3476,11 @@ stable_repair_candidate_rows() {
 
 passwall_stable_repair_evaluate() (
   local mode="$1" target="$2" slots="$3" summary_out="${4:-}" pool="$CHAMPION_POOL_FILE" work now
-  work=$(mktemp -d "$APP_DIR/.stable-gate.XXXXXXXX") || return 1
+  local scratch="$APP_DIR" readiness=""
+  [[ $mode != audit ]] || scratch=/tmp
+  work=$(mktemp -d "$scratch/.stable-gate.XXXXXXXX") || return 1
   trap 'rm -rf -- "$work"' EXIT
+  [[ $mode != audit ]] || readiness="$work/readiness"
   now=$(date +%s) || return 1
   if [[ -z $slots ]]; then
     slots="$work/slots"
@@ -3463,7 +3494,7 @@ passwall_stable_repair_evaluate() (
   if [[ ${CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS:-1} == 0 ]]; then
     passwall_recent_low_resolved_ips >> "$work/blocked" || return 1
   fi
-  passwall_real_pass_diagnostics "$now" > "$work/diagnostics" || return 1
+  passwall_real_pass_diagnostics "$now" "$readiness" > "$work/diagnostics" || return 1
   awk -F '\t' -v target="$target" -v names="${CF_RECORD_NAMES:-}" -v now="$now" \
     -v summary="$work/summary" -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
     -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" \
@@ -3530,7 +3561,9 @@ passwall_stable_repair_evaluate() (
     }
   ' "$work/blocked" "$work/diagnostics" "$slots" "$pool" > "$work/rows" || return 1
   if [[ $mode == audit ]]; then
-    cat "$work/summary" "$work/diagnostics"
+    [[ -s $readiness ]] || return 1
+    printf '%s%s\n' "$(<"$work/summary")" "$(<"$readiness")"
+    cat "$work/diagnostics"
     return
   fi
   mv -f -- "$work/diagnostics" "$PASSWALL_STABLE_REPAIR_DIAGNOSTICS_FILE" || return 1
@@ -4848,7 +4881,13 @@ observation_report_command() {
 
 
 main() {
-  load_config
+  local stable_audit_only=0
+  if [[ ${1:-run} == passwall-stable-pool-audit ]]; then
+    stable_audit_only=1
+    load_config audit
+  else
+    load_config
+  fi
   source_optional_lib "$APP_DIR/lib/champion-pool.sh"
   case "${1:-run}" in
     run|stability-update)

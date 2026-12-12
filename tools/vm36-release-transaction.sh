@@ -4,11 +4,11 @@ umask 077
 
 files=(cf-dns-speedup.sh router-candidate-gate.sh tools/vm36-paired-probe.sh)
 legacy_base=e074e4bf7ea2e15187a384f79078b4caa0c0e7b1
-accepted_base=78c7d6b9b34cf40e4ce8490e1795d1394f00c0cc
+accepted_base=6234e8782ae3b7cd637bd66e7c71c3f929e90c5e
 accepted_old=(
   7c7c077d0410ee0bfbcc59e81ffab285582cba52b46bfea4e123c291447e094b
   fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4
-  aee902ccb944d21dd4f8eb4c8f808ac61671a734dd0c0d75132a39ebe44d40dd
+  aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348
 )
 sync_sha=dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e
 lock_names=(cfip-sidecar-auto-sync.lock cfip-candidate-gate.lock cf-dns-speedup.lock cf-dns-speedup-passwall-node-observe.lock)
@@ -123,11 +123,10 @@ stable_audit() {
   step=stable_history_input
   history_rows=$(input_rows history "$app/passwall-node-observation-history.tsv")
   step=stable_consumer_busybox
-  # load_config requests chmod 600. Verify that invariant without touching the config inode.
+  # Any attempt to change permissions during the audit is a release failure.
   mkdir "$stage/audit-bin"
   printf '%s\n' '#!/bin/sh' 'exec busybox awk "$@"' > "$stage/audit-bin/awk"
-  printf '%s\n' '#!/bin/sh' '[ "$#" = 2 ] && [ "$1" = 600 ] && [ "$2" = "$CONFIG_FILE" ] && [ ! -L "$2" ] &&' \
-    'ls -ldn "$2" | busybox awk -v uid="$(id -u)" '\''$1=="-rw-------" && $3==uid {ok=1} END {exit !ok}'\''' > "$stage/audit-bin/chmod"
+  printf '%s\n' '#!/bin/sh' 'exit 97' > "$stage/audit-bin/chmod"
   chmod 700 "$stage/audit-bin/"*
   # Do not relay raw diagnostics or stderr. Unexpected output, including an awk error, fails the audit.
   APP_DIR="$app" CONFIG_FILE="$app/config.env" LOG_FILE="$stage/audit.log" \

@@ -123,4 +123,152 @@ expect qualified
 expect incomplete_transfer
 { echo "$header"; sample; sample '1=invalid' 23=task-2 16=conn-2 17=conn-2; sample; } > "$PASSWALL_NODE_HISTORY_FILE"
 expect invalid_timestamp
-printf 'stable real evidence gate passed (%d assertions)\n' "$checks"
+
+# Check the real CLI where Unix file ownership and mode bits are available.
+if [[ $(uname -s) == Linux ]]; then
+(
+  export APP_DIR="$APP_DIR/audit"
+  export CONFIG_FILE="$APP_DIR/config.env"
+  mkdir "$APP_DIR"
+  cp "$root/config.example.env" "$CONFIG_FILE"
+  printf '\nCF_RECORD_NAMES="auto auto1 auto2 auto3 auto4"\nCFST_GUARD_REPAIR_CURRENT_FILE="$APP_DIR/../slots"\n' >> "$CONFIG_FILE"
+  unset CFST_PASSWALL_REAL_PATH_ID CFST_PASSWALL_REAL_PROFILE_SHA256
+  history="$APP_DIR/passwall-node-observation-history.tsv"
+  uci() {
+    case "${*: -1}" in 'passwall.@global[0].tcp_node') echo fixture;; passwall.fixture.address) echo auto;; *) return 1;; esac
+  }
+  chmod() { touch "$APP_DIR/chmod-called"; return 97; }
+  curl() { touch "$APP_DIR/curl-called"; return 98; }
+  jq() { return 99; }
+  export -f chmod curl uci jq
+  audit_cli() {
+    bash "$root/cf-dns-speedup.sh" passwall-stable-pool-audit
+  }
+  expect_refusal() {
+    if audit_cli > /dev/null 2>&1; then echo "unsafe audit config accepted" >&2; exit 1; fi
+    [[ ! -e $APP_DIR/run.log && ! -e $APP_DIR/chmod-called ]]
+  }
+  command chmod 644 "$CONFIG_FILE"
+  expect_refusal
+  [[ $(stat -c %a "$CONFIG_FILE") == 644 ]]
+  command chmod 600 "$CONFIG_FILE"
+  ln -s "$CONFIG_FILE" "$APP_DIR/link"
+  CONFIG_FILE="$APP_DIR/link" expect_refusal
+  if (( EUID == 0 )); then
+    chown 65534 "$CONFIG_FILE"
+    expect_refusal
+    chown 0 "$CONFIG_FILE"
+  fi
+  current=$(audit_cli)
+  [[ $current == *';real_no_history=1;real_header_legacy=0;real_header_verified_format=0;real_path_id_valid=0;real_profile_format_valid=0'* ]]
+  { echo "$base_header"; row "${fields[@]:0:12}"; } > "$history"
+  current=$(audit_cli)
+  [[ $current == *';real_header_legacy=1;real_header_verified_format=0;real_path_id_valid=0;real_profile_format_valid=0'* ]]
+  echo "$header" > "$history"
+  printf 'CFST_PASSWALL_REAL_PATH_ID=test-private-value\nCFST_PASSWALL_REAL_PROFILE_SHA256=%064d\n' 1 >> "$CONFIG_FILE"
+  before=$(stat -c '%n %z' "$APP_DIR" "$CONFIG_FILE" "$history")
+  current=$(audit_cli)
+  [[ $current == *';real_header_legacy=0;real_header_verified_format=1;real_path_id_valid=1;real_profile_format_valid=1'* ]]
+  [[ $current != *'test-private-value'* && $current != *'0000000000000000'* && $current == *';final=0;'* ]]
+  [[ $before == "$(stat -c '%n %z' "$APP_DIR" "$CONFIG_FILE" "$history")" ]]
+  [[ ! -e $APP_DIR/run.log && ! -e $APP_DIR/chmod-called && ! -e $APP_DIR/curl-called ]]
+  [[ ! -e $APP_DIR/passwall-stable-repair.real-diagnostics.latest.tsv ]]
+  echo 'stable audit CLI passed: config mode, owner, symlink, readiness, no project writes'
+)
+fi
+
+# Offline integration test. All observations and connection identities are
+# synthetic. This exercises the consumer only and supplies no live evidence.
+(
+  source "$root/lib/champion-pool.sh"
+  slots="$APP_DIR/slots"
+  APP_DIR="$APP_DIR/multiday"
+  mkdir "$APP_DIR"
+  LOG_FILE="$APP_DIR/run.log"
+  OBSERVATION_HISTORY_FILE="$APP_DIR/observation-history.tsv"
+  STABILITY_RESULT_FILE="$APP_DIR/result.stability.tsv"
+  CHAMPION_POOL_FILE="$APP_DIR/champion-pool.tsv"
+  CHAMPION_LIFECYCLE_AUDIT_FILE="$APP_DIR/champion-lifecycle-audit.tsv"
+  PASSWALL_NODE_HISTORY_FILE="$APP_DIR/passwall-node-observation-history.tsv"
+  PASSWALL_STABLE_REPAIR_STATE_FILE="$APP_DIR/passwall-stable-repair.state.tsv"
+  CFST_CHAMPION_POOL=1
+  CFST_CHAMPION_POOL_SIZE=10
+  CFST_EXTERNAL_CANDIDATES=0
+  CFST_PASSWALL_REAL_PASS_RECENT_ROWS=4
+  CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS=21600
+  candidates=(192.0.2.{31..34})
+  date() {
+    case "$*" in
+      '+%s') echo "$epoch";;
+      '+%F %T') command date -d "@$epoch" '+%F %T';;
+      *) command date "$@";;
+    esac
+  }
+
+  append_evidence() {
+    local address=$1 mode=$2 id=$3
+    sample "1=$(date '+%F %T')" "4=$address" "12=$address" "13=$mode" "15=$address" \
+      "16=conn-$id" "17=conn-$id" "22=$((epoch+21600))" "23=task-$id" >> "$PASSWALL_NODE_HISTORY_FILE"
+  }
+  expect_supply() {
+    local final=$1 qualified=$2 detail=$3 expired=${4:-0} audit summary
+    audit=$(passwall_stable_repair_evaluate audit auto "$slots")
+    summary=";${audit%%$'\n'*};"
+    if [[ $summary != *';pool_rows=4;'* || $summary != *';unoccupied=4;'* ||
+          $summary != *";champion_time_rejected=$expired;"* ||
+          $summary != *";real_qualified=$qualified;"* || $summary != *";final=$final;"* ||
+          $summary != *";$detail;"* ]]; then
+      printf 'expected final=%s real_qualified=%s champion_time_rejected=%s %s, got\n%s\n' \
+        "$final" "$qualified" "$expired" "$detail" "$audit" >&2
+      exit 1
+    fi
+    printf 'synthetic audit at %s  %s champion_time_rejected=%s real_qualified=%s final=%s\n' \
+      "$(date '+%F %T')" "$detail" "$expired" "$qualified" "$final"
+  }
+
+  # Header-only stability results exercise observation-only admission.
+  row ip latency_ms cfst_speed_mbps min_speed_mbps avg_speed_mbps ok_rounds source > "$STABILITY_RESULT_FILE"
+  row observed_at ip previous_latency_ms previous_speed_mbps min_speed_mbps avg_speed_mbps ok_rounds > "$OBSERVATION_HISTORY_FILE"
+  echo "$header" > "$PASSWALL_NODE_HISTORY_FILE"
+  start=$((epoch-2*86400))
+  for day in 1 2 3; do
+    epoch=$((start+(day-1)*86400))
+    observed=$(date '+%F %T')
+    for address in "${candidates[@]}"; do
+      row "$observed" "$address" 0 0 9.50 10.00 2 >> "$OBSERVATION_HISTORY_FILE"
+    done
+    update_champion_pool >/dev/null
+    awk -F '\t' -v day="$day" -v stamp="$observed" '
+      NR>1 {
+        if (NF!=18 || seen[$1]++ || $7!=stamp || $8!="observation" || $15!=day || $16!=day ||
+            $9!=(day==1 ? "watch" : "stable") || $18!=(day==1 ? 0 : 1)) bad=1
+      }
+      END {exit (bad || NR!=5)}' "$CHAMPION_POOL_FILE" || {
+        printf 'unexpected day %s champion pool\n' "$day" >&2
+        cat "$CHAMPION_POOL_FILE" >&2
+        exit 1
+      }
+    if [[ $day == 1 ]]; then
+      # A valid connection alone cannot promote a one-observation candidate.
+      (
+        PASSWALL_NODE_HISTORY_FILE="$APP_DIR/day-one.tsv"
+        echo "$header" > "$PASSWALL_NODE_HISTORY_FILE"
+        append_evidence "${candidates[0]}" production_passwall early
+        expect_supply 0 1 stable=0
+      )
+    fi
+  done
+
+  expect_supply 0 0 real_no_history=1
+  append_evidence "${candidates[3]}" router_isolated_xray isolated
+  expect_supply 0 0 real_unverified_peer=1
+  for i in 1 2 3; do
+    append_evidence "${candidates[i-1]}" production_passwall "$i"
+    expect_supply "$i" "$i" real_unverified_peer=1
+  done
+  epoch=$((epoch+21600))
+  expect_supply 3 3 real_unverified_peer=1
+  epoch=$((epoch+1))
+  expect_supply 0 0 real_stale_timestamp=4 4
+)
+printf 'stable real evidence gate passed (%d original assertions plus synthetic multiday audit)\n' "$checks"

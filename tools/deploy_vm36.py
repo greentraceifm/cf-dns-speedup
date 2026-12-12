@@ -11,11 +11,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e074e4bf7ea2e15187a384f79078b4caa0c0e7b1"
-ACCEPTED_BASE = "78c7d6b9b34cf40e4ce8490e1795d1394f00c0cc"
+ACCEPTED_BASE = "6234e8782ae3b7cd637bd66e7c71c3f929e90c5e"
 ACCEPTED_OLD = {
     "cf-dns-speedup.sh": "7c7c077d0410ee0bfbcc59e81ffab285582cba52b46bfea4e123c291447e094b",
     "router-candidate-gate.sh": "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4",
-    "tools/vm36-paired-probe.sh": "aee902ccb944d21dd4f8eb4c8f808ac61671a734dd0c0d75132a39ebe44d40dd",
+    "tools/vm36-paired-probe.sh": "aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348",
 }
 SYNC_SHA256 = "dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e"
 FILES = (
