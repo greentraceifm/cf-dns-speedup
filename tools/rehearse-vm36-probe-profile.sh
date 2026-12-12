@@ -37,10 +37,11 @@ drill_limits() {
       timing=" timing=contrast_v1"
       ;;
     --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
-    --measure-video)
+    --measure-video|--measure-video-ranges)
       # A single public clip for diagnosis. Never allow a caller-supplied URL.
       ports=(1070 19170 19171 19171 19170 1070)
       timing=" timing=video_only_v1"
+      if [[ $1 == --measure-video-ranges ]]; then timing=" timing=video_ranges_v1"; fi
       object_host=video.twimg.com
       object_path=/amplify_video/2110094814733651969/vid/avc1/1920x1080/Iw3FOQxVrNtU6UEJ.mp4
       object_bytes=2451219
@@ -232,7 +233,7 @@ drill_stop_child() {
 # Anchor the watchdog in the original directory. Never follow a replacement
 # path or terminate a process based on a PID file alone.
 drill_remove_files() {
-  rm -f -- "$1"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,metrics,guard,private.pid}
+  rm -f -- "$1"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,part0,part1,part2,metrics,guard,private.pid}
 }
 
 drill_owner_alive() {
@@ -571,6 +572,63 @@ drill_transfer_diagnostic() {
   [[ $status == complete ]]
 }
 
+# Bound the first read to Chrome's observed 32 KiB prefix instead of cancelling
+# a full response. Each leg is one curl process reusing one HTTP/2 connection.
+drill_video_args() {
+  local i
+  video_ranges=(0-32767 2424832-2451218 32768-2451218)
+  video_sizes=(32768 26387 2418451)
+  video_sha=(
+    50a691e4cadf170a0b74c6b26b8af742e5f5d68033975b39985734444de84c0e
+    e1529e6874111e15c3b7d22c807b9690928c9fa52379b190eb08267dc9548e48
+    47d083d79ca1c3e58f560c68d1633f42c0d99b4e3266620137f2b71548dff6e7
+  )
+  local limits=(10 10 15)
+  [[ $budget == 35 ]] || return 1
+  video_args=(-q --fail-early)
+  for i in 0 1 2; do
+    if (( i )); then video_args+=(--next); fi
+    : >"$tmp/part$i" || return 1
+    video_args+=("${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http2
+      --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time "${limits[i]}"
+      --limit-rate 12M --max-filesize "${video_sizes[i]}" -H 'Accept-Encoding: identity'
+      --range "${video_ranges[i]}" -o "$tmp/part$i"
+      -w '%{http_code} %{size_download} %{time_total} %{local_port} %{time_starttransfer} %{http_version} %{num_connects} %{conn_id} %header{content-range}\n'
+      "https://$object_host$object_path")
+  done
+}
+
+drill_video_receipt() {
+  local i digest summary
+  [[ $rc == 0 ]] || return 1
+  for i in 0 1 2; do
+    digest=$(sha256sum <"$tmp/part$i") || return 1
+    [[ ${digest%% *} == "${video_sha[i]}" ]] || return 1
+  done
+  summary=$(awk -v sizes_csv="${video_sizes[*]}" -v ranges_csv="${video_ranges[*]}" '
+    BEGIN {
+      split(sizes_csv,sizes)
+      split(ranges_csv,ranges)
+    }
+    NR==1 {port=$4; id=$8}
+    {
+      if(NF!=10 || $1!~/^206$/ || $2!~/^[1-9][0-9]*$/ || $2!=sizes[NR] ||
+         $6!~/^2$/ || $7!~/^[01]$/ || $7!=(NR==1?1:0) ||
+         $3!~/^[0-9]+[.][0-9]+$/ || $5!~/^[0-9]+[.][0-9]+$/ ||
+         $5+0<=0 || $5+0>$3+0 || $3+0>(NR==3?15:10) ||
+         $4!~/^[1-9][0-9]*$/ || $4+0>65535 || $4!=port ||
+         $8!~/^(0|[1-9][0-9]*)$/ || ("c" $8)!=("c" id) ||
+         $9!="bytes" || $10!=(ranges[NR] "/2451219")) bad=1
+      first[NR]=$5; total+=$3
+      if(NR==2) metadata=total
+    }
+    END {
+      if(bad || NR!=3) exit 1
+      printf "range_first_s=%s,%s,%s metadata_complete_s=%.6f total_s=%.6f",first[1],first[2],first[3],metadata,total
+    }' "$tmp/metrics") || return 1
+  printf 'video_ranges=%s mode=%s peer=%s http2_reused=1 bytes=2477606 %s\n' "$started" "$mode" "$peer" "$summary"
+}
+
 drill_finish() {
   local slot resolver resolved_slot digest
   drill_cleanup || die "private file cleanup failed"
@@ -747,12 +805,18 @@ if [[ -n $measure ]]; then
       cmp -s "$RUNTIME_JSON" "$tmp/baseline" || die "production changed"
     drill_reset_body
     drill_leg_budget
+    if [[ $measure == --measure-video-ranges ]]; then
+      drill_video_args || die "insufficient budget for complete range group"
+      request=("${video_args[@]}")
+    else
+      request=(-q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1
+        --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time "$budget"
+        --limit-rate 12M --max-filesize "$object_bytes" -H 'Accept-Encoding: identity' -o "$tmp/body"
+        -w '%{http_code} %{size_download} %{time_total} %{local_port} %{time_appconnect} %{time_starttransfer}\n'
+        "https://$object_host$object_path")
+    fi
     registering=1
-    drill_exec_child curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
-      --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time "$budget" \
-      --limit-rate 12M --max-filesize "$object_bytes" -H 'Accept-Encoding: identity' -o "$tmp/body" \
-      -w '%{http_code} %{size_download} %{time_total} %{local_port} %{time_appconnect} %{time_starttransfer}\n' \
-      "https://$object_host$object_path" >"$tmp/metrics" &
+    drill_exec_child curl "${request[@]}" >"$tmp/metrics" &
     curl_pid=$!
     drill_stat "$curl_pid" || die "download exited before registration"
     curl_birth=$proc_birth
@@ -810,17 +874,22 @@ if [[ -n $measure ]]; then
       drill_require_time 4
       corroboration+=$(drill_byte_result)
     fi
-    sha=unknown
-    if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
-    file_bytes=$(wc -c <"$tmp/body")
-    drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
-      die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
-    rate=$(awk -v t="$elapsed" -v limit="$budget" -v size="$object_bytes" \
-      'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",size/1048576/t}')
-    [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
-    if [[ $port != 1070 ]]; then tuple=redacted; fi
-    printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \
-      "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha" "$corroboration"
+    if [[ $measure == --measure-video-ranges ]]; then
+      [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
+      drill_video_receipt || die "incomplete or inconsistent video ranges mode=$mode rc=$rc"
+    else
+      sha=unknown
+      if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
+      file_bytes=$(wc -c <"$tmp/body")
+      drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
+        die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
+      rate=$(awk -v t="$elapsed" -v limit="$budget" -v size="$object_bytes" \
+        'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",size/1048576/t}')
+      [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
+      if [[ $port != 1070 ]]; then tuple=redacted; fi
+      printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \
+        "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha" "$corroboration"
+    fi
     completed_legs=$((completed_legs+1))
     if [[ -n $probe_pid ]]; then
       drill_owned_child "$probe_pid" "$probe_birth" || die "private child changed"

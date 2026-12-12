@@ -23,6 +23,7 @@ DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-sanitized.txt"
 SLOW_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1630-sanitized.txt"
 DISCOVERY_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1744-sanitized.txt"
 EVENING_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1802-sanitized.txt"
+PEAK_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1929-sanitized.txt"
 DRILL_IP = "104.17.142.200"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
@@ -456,6 +457,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
             self.assertEqual(report["three_verified_days"], [])
             self.assertEqual(report["isolated_pending_review"], [])
 
+    def test_peak_recheck_replaces_both_unstable_seeds_without_adding_credit(self):
+        later = date.fromisoformat(day(5))
+        cycles, slots = supply.read_cycles(OBS), supply.read_slots(SLOTS)
+        slots[later] = set(slots[date.fromisoformat(day(3))])
+        results = {}
+        supply.add_drills(results, [(path, later) for path in
+                                    (PEAK_DRILL, DRILL, SLOW_DRILL, DISCOVERY_DRILL, EVENING_DRILL)])
+        same_day = results[date.fromisoformat(day(4))]
+        self.assertEqual(len(same_day), 3)
+        self.assertFalse(any(row.passed for row in same_day.values()))
+        plan = list(supply.shadow_queues(cycles, slots, results))[-1]
+        self.assertEqual(ips(plan), ["172.67.67.80", "104.18.30.89", None])
+        self.assertEqual([r["verified_probe_days"] for r in plan["queue"][:2]], [[], []])
+        self.assertEqual(plan["planned_bytes"], 4 * FULL)
+        self.assertEqual(plan["three_verified_days"], [])
+        self.assertEqual(plan["isolated_pending_review"], [])
+
     def test_same_day_drills_must_be_distinct_and_visible_together(self):
         later = date.fromisoformat(day(5))
         for clock, visible in ((None, later), ("15:18:25", later),
@@ -573,6 +591,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
         results = {}
         supply.add_drill(results, drill, date.fromisoformat(day(5)))
         return results[date.fromisoformat(day(4))][supply.IPv4Address(DRILL_IP)]
+
+    def test_video_diagnostics_cannot_count_even_with_valid_download_lines(self):
+        path = self.tmp / "video.txt"
+        for timing in ("video_only_v1", "video_ranges_v1"):
+            path.write_text(DRILL.read_text(encoding="utf-8").rstrip() + f" timing={timing}\n",
+                            encoding="utf-8")
+            with self.subTest(timing=timing), self.assertRaises(ValueError):
+                self.drill_result(path)
 
     def test_drill_isolated_local_requires_endpoint_or_explicit_redaction(self):
         path = self.tmp / "local.txt"

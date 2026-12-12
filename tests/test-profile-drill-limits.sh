@@ -58,6 +58,67 @@ done
   if drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail clip_counted; fi
 )
 
+(
+  drill_limits --measure-video-ranges
+  [[ $timing == ' timing=video_ranges_v1' && $account == 0 && $leg_seconds == 35 && $group_seconds == 300 &&
+     ${ports[*]} == '1070 19170 19171 19171 19170 1070' ]] || fail range_limits
+  tmp=$(mktemp -d)
+  trap 'drill_remove_files "$tmp"; rmdir -- "$tmp"' EXIT
+  auth=(--config "$tmp/curl.conf")
+  port=19171 budget=34
+  if drill_video_args; then fail short_budget; fi
+  budget=35
+  drill_video_args
+  [[ ${video_args[0]} == -q && ${video_args[1]} == --fail-early ]] || fail curl_defaults
+  idx=0
+  ranges=() limits=() sizes=() targets=() configs=() proxies=() protocols=()
+  for arg in "${video_args[@]}"; do
+    ((idx+=1))
+    case $arg in
+      --range) ranges+=("${video_args[idx]}") ;;
+      --max-time) limits+=("${video_args[idx]}") ;;
+      --max-filesize) sizes+=("${video_args[idx]}") ;;
+      --config) configs+=("${video_args[idx]}") ;;
+      --socks5-hostname) proxies+=("${video_args[idx]}") ;;
+      --http*) protocols+=("$arg") ;;
+      https://*|--next) targets+=("$arg") ;;
+    esac
+  done
+  url="https://video.twimg.com$object_path"
+  [[ ${ranges[*]} == '0-32767 2424832-2451218 32768-2451218' &&
+     ${limits[*]} == '10 10 15' && ${sizes[*]} == '32768 26387 2418451' &&
+     ${targets[*]} == "$url --next $url --next $url" &&
+     ${protocols[*]} == '--http2 --http2 --http2' &&
+     ${configs[*]} == "$tmp/curl.conf $tmp/curl.conf $tmp/curl.conf" &&
+     ${proxies[*]} == '127.0.0.1:19171 127.0.0.1:19171 127.0.0.1:19171' ]] || fail range_args
+  rc=0 started=1234 mode=isolated_fixed_candidate peer=192.0.2.2:443
+  good='206 32768 2.100000 45454 2.000000 2 1 0 bytes 0-32767/2451219
+206 26387 0.400000 45454 0.250000 2 0 0 bytes 2424832-2451218/2451219
+206 2418451 3.100000 45454 0.300000 2 0 0 bytes 32768-2451218/2451219'
+  printf '%s\n' "$good" >"$tmp/metrics"
+  if drill_video_receipt; then fail empty_range; fi
+  # Tiny fixture bodies allow a real digest comparison without copying media.
+  for i in 0 1 2; do
+    printf 'fixture%s' "$i" >"$tmp/part$i"
+    digest=$(sha256sum <"$tmp/part$i")
+    video_sha[i]=${digest%% *}
+  done
+  [[ $(drill_video_receipt) == "video_ranges=1234 mode=$mode peer=$peer http2_reused=1 bytes=2477606 range_first_s=2.000000,0.250000,0.300000 metadata_complete_s=2.500000 total_s=5.600000" ]] || fail range_receipt
+  if rc=28 drill_video_receipt; then fail range_timeout; fi
+  for invalid in "${good/206/200}" "${good/32768/32767}" "${good/26387/26387.0}" \
+      "${good/0-32767/0-32766}" "${good/2451219/2451220}" "${good/45454/45455}" \
+      "${good/2 0 0 bytes/2 1 1 bytes}" "${good/2 0 0 bytes/2 0 1 bytes}" \
+      "${good/2 1 0 bytes/2 0 0 bytes}" "${good/2 0 0 bytes/2 0.0 0 bytes}" \
+      "${good/2 1 0 bytes/1.1 1 0 bytes}" "${good/0.250000/0.450000}" \
+      "${good/3.100000/15.100000}" "${good%$'\n'*}" "$good"$'\n'"$good"; do
+    printf '%s\n' "$invalid" >"$tmp/metrics"
+    if drill_video_receipt; then fail invalid_range; fi
+  done
+  printf '%s\n' "$good" >"$tmp/metrics"
+  printf 'x' >>"$tmp/part2"
+  if drill_video_receipt; then fail wrong_last_digest; fi
+)
+
 midnight=$((20000 * 86400 - 28800))
 cutoff=$((midnight + 255 * 60))
 for minute in 254 305 900; do
@@ -363,7 +424,7 @@ interrupted() {
   drill_timeout 3 bash -c 'for fd; do [[ ! -e /proc/$$/fd/$fd ]] || exit 1; done' _ "${lock_fds[@]}"
   tmp=$fixture/private
   mkdir "$tmp"
-  touch "$tmp"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,metrics}
+  touch "$tmp"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,metrics,part0,part1,part2}
   registering=1
   drill_exec_child bash -c 'trap "" TERM; : >"$1"; exec sleep 20' _ "$fixture/ready" &
   probe_pid=$!
@@ -419,7 +480,7 @@ orphan_case() {
     group_start=$((tick - 20)) # Only five seconds remain when the guard starts.
   fi
   drill_arm_guard || fail guard_start
-  touch "$tmp"/{baseline,private.json,probe-password,curl.conf}
+  touch "$tmp"/{baseline,private.json,probe-password,curl.conf,part0,part1,part2}
   drill_exec_private &
   probe_pid=$!
   drill_stat "$probe_pid"
@@ -525,6 +586,8 @@ run_case 0 finish_case ok --measure-low-speed
 [[ $(<"$fixture/out") == "$receipt timing=low_speed_v1" ]] || fail slow_receipt
 run_case 0 finish_case ok --measure-video
 [[ $(<"$fixture/out") == "$receipt timing=video_only_v1" ]] || fail video_receipt
+run_case 0 finish_case ok --measure-video-ranges
+[[ $(<"$fixture/out") == "$receipt timing=video_ranges_v1" ]] || fail video_ranges_receipt
 for problem in extra_pid replaced pid_error occupied netstat_error expired changed; do
   run_case 1 finish_case "$problem" --measure-low-speed
   [[ $(<"$fixture/answers") == xxxxxxxxxxxxxxx ]] || fail "early rejection $problem"
