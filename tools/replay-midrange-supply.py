@@ -427,19 +427,21 @@ def add_drills(results, drills, *, indexed=()):
     sealed = {sample[0] for sample, _, _ in indexed}
     if sealed.intersection(results) or any(sample[0] in sealed for sample, _, _ in entries):
         raise ValueError("standalone feedback conflicts with an indexed day")
-    for (day, incumbent, ip, start, end, minimum), available, _ in [*entries, *indexed]:
+    # Each drill holds the same VM36 locks, regardless of the candidate IP.
+    previous_end = 0
+    for sample, available, _ in sorted([*entries, *indexed], key=lambda entry: entry[0][3]):
+        day, incumbent, ip, start, end, minimum = sample
+        if start < previous_end:
+            raise ValueError("overlapping VM36 drills")
+        previous_end = end
         if ip in results.get(day, {}):
             raise ValueError("duplicate result for VM36 drill")
-        grouped[day, ip].append((start, end, incumbent, available, minimum))
+        grouped[day, ip].append((incumbent, available, minimum))
     pending = {}
     for (day, ip), samples in grouped.items():
-        samples.sort()
-        _, _, incumbent, available, _ = samples[0]
-        previous_end = 0
-        for start, end, control, visible, _ in samples:
-            if start < previous_end or incumbent != control or available != visible:
-                raise ValueError("overlapping VM36 drills or conflicting control/visibility")
-            previous_end = end
+        incumbent, available, _ = samples[0]
+        if any(incumbent != control or available != visible for control, visible, _ in samples):
+            raise ValueError("conflicting VM36 drill control/visibility")
         minimum = min(sample[-1] for sample in samples)
         pending[day, ip] = Result(available, MINIMUM <= minimum < EXCELLENT,
                                   minimum if minimum >= EXCELLENT else None)
@@ -647,8 +649,9 @@ ineligible Sidecar observations invalidate it. This advisory earns no
 verified days and grants no production eligibility.
 Supply the first later decision date. The transfer day comes from the samples.
 The receipt is a trusted operator input, never proof of a production path.
-Supply all completed same-day repeats together. For the same IP they must
-be disjoint with the same control and visibility date. The lowest round
+Supply all completed same-day repeats together. All VM36 drills must be
+disjoint, including across IPs. Repeats for one IP must share the same
+control and visibility date. The lowest round
 sets the day's result; an out-of-window pair invalidates the day.
 """
 

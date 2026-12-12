@@ -544,6 +544,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
         self.assertEqual(out.getvalue(), "")
         self.assertIn("drill digest mismatch", err.getvalue())
 
+    def test_different_candidates_share_one_serial_drill_window(self):
+        later = date.fromisoformat(day(5))
+        overlap = self.synthetic_drill([5] * 6, ip="104.26.14.168", clock="15:18:25")
+        valid = {}
+        supply.add_drills(valid, [(SLOW_DRILL, later), (DRILL, later)])
+        self.assertEqual(len(valid[date.fromisoformat(day(4))]), 2)
+        for paths in ((DRILL, overlap), (overlap, DRILL)):
+            batch = [(path, later) for path in paths]
+            indexed = [(supply.read_drill(path, later), later, "a" * 64) for path in paths]
+            for direct, sealed in ((batch, ()), ([], indexed)):
+                results = {}
+                with self.assertRaisesRegex(ValueError, "overlapping VM36 drills"):
+                    supply.add_drills(results, direct, indexed=sealed)
+                self.assertEqual(results, {})
+
     def test_same_day_drills_must_be_distinct_and_visible_together(self):
         later = date.fromisoformat(day(5))
         for clock, visible in ((None, later), ("15:18:25", later),
