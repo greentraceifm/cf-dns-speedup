@@ -1,0 +1,124 @@
+"""Prepare the three-script VM36 release from Git, or publish an explicitly approved commit."""
+
+import argparse
+import base64
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "e074e4bf7ea2e15187a384f79078b4caa0c0e7b1"
+FILES = (
+    "cf-dns-speedup.sh",
+    "router-candidate-gate.sh",
+    "tools/vm36-paired-probe.sh",
+)
+DRIVER = "tools/vm36-release-transaction.sh"
+SYNC = "sidecar-auto-sync.sh"
+HOP = "ubuntu@192.168.1.140"
+ENTRY = "/home/ubuntu/.openclaw/tools/cfip-vm36-ssh.sh"
+
+
+def git(*args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT)
+
+
+def blob(commit, name):
+    entry = git("ls-tree", "-z", commit, "--", name)
+    if not entry:
+        return None
+    metadata, path = entry.removesuffix(b"\0").split(b"\t")
+    mode, kind, oid = metadata.split()
+    if path != name.encode() or kind != b"blob" or mode not in (b"100644", b"100755"):
+        raise ValueError(f"unexpected Git entry for {name}")
+    return git("cat-file", "blob", oid.decode())
+
+
+def build(commit):
+    if not re.fullmatch("[0-9a-f]{40}", commit) or git("cat-file", "-t", commit) != b"commit\n":
+        raise ValueError("a full lowercase commit object ID is required")
+    git("merge-base", "--is-ancestor", BASE, commit)
+    baseline_sync = blob(BASE, SYNC)
+    if not baseline_sync or baseline_sync != blob(commit, SYNC):
+        raise ValueError(f"target commit must retain {SYNC} from the production baseline")
+    manifest = []
+    payload = {}
+    for name in FILES:
+        old = blob(BASE, name)
+        new = blob(commit, name)
+        if (old is None) != (name == FILES[-1]) or not new or b"\r" in new or b"\0" in new:
+            raise ValueError(f"unexpected baseline or missing/non-LF release script: {name}")
+        old_sha = hashlib.sha256(old).hexdigest() if old is not None else "absent"
+        manifest.append(f"{name}\t{old_sha}\t{hashlib.sha256(new).hexdigest()}\n")
+        payload["release/" + name] = new
+    payload["manifest.tsv"] = "".join(manifest).encode()
+    driver = blob(commit, DRIVER)
+    if not driver or b"\r" in driver or b"\0" in driver:
+        raise ValueError(f"missing or non-LF transaction driver in target commit: {DRIVER}")
+    payload["transaction.sh"] = driver
+    lines = [
+        "set -eu", "umask 077", 'test "$(id -u)" = 0',
+        'stage=$(mktemp -d /tmp/cfip-release.XXXXXXXX)',
+        """trap 'rm -rf -- "$stage"' EXIT""",
+        "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM",
+        'mkdir -p "$stage/release/tools"',
+    ]
+    for name, data in payload.items():
+        lines.append(f'base64 -d > "$stage/{name}" <<\'CFIP_B64\'')
+        lines.extend((base64.encodebytes(data).decode().rstrip(), "CFIP_B64"))
+        lines.append(f'test "$(sha256sum < "$stage/{name}")" = "{hashlib.sha256(data).hexdigest()}  -"')
+    # Keep the commit point on the last complete input line, including with a truncated upload.
+    lines.append(f'bash "$stage/transaction.sh" "$stage" {commit}')
+    return "".join(manifest), hashlib.sha256(driver).hexdigest(), ("\n".join(lines) + "\n").encode()
+
+
+def publish(commit, wire):
+    ssh_dir = Path.home() / ".ssh"
+    identity = ssh_dir / "openclaw_ubuntu_20261003"
+    known_hosts = ssh_dir / "known_hosts"
+    if not all(p.is_file() for p in (identity, known_hosts)):
+        raise ValueError("the fixed SSH identity or known_hosts is missing")
+    ssh = [
+        "ssh.exe", "-F", "NUL", "-T", "-i", str(identity),
+        "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
+        "-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={known_hosts}", "-o", "GlobalKnownHostsFile=NUL",
+        "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+        "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", HOP,
+    ]
+    check = subprocess.run([*ssh, ENTRY + " --check"], input=b"", stdout=subprocess.PIPE, check=True)
+    if check.stdout.splitlines() != [b"VM36_KEY_AUTH=PASS"]:
+        raise ValueError("fixed VM36 entry failed authentication preflight")
+    # No file is uploaded to the jump host. Keep a nonzero transport status distinct from PASS.
+    result = subprocess.run([*ssh, ENTRY + " --stdin"], input=wire, stdout=subprocess.PIPE)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.buffer.flush()
+    result.check_returncode()
+    if result.stdout.splitlines()[-1:] != [f"VM36_RELEASE=PASS commit={commit}".encode()]:
+        raise ValueError("missing final VM36 release receipt; inspect before retrying")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("commit", help="full target commit (default action is offline)")
+    parser.add_argument("--publish-approved-commit", metavar="SHA", help="explicit main-thread green commit")
+    args = parser.parse_args()
+    if args.publish_approved_commit is not None and args.publish_approved_commit != args.commit:
+        parser.error("approved commit must match the requested commit")
+    manifest, driver_sha, wire = build(args.commit)
+    print(f"baseline={BASE}\ntarget={args.commit}\ntransaction_sha256={driver_sha}\n"
+          f"file\told_sha256\tnew_sha256\n{manifest}", end="", flush=True)
+    if args.publish_approved_commit is not None:
+        publish(args.commit, wire)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

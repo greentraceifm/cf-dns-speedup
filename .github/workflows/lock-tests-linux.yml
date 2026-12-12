@@ -49,6 +49,18 @@ jobs:
         shell: bash
         run: bash tests/run-lock-tests.sh
 
+      - name: Verify VM36 release package and transaction with BusyBox
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if ! command -v busybox >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y busybox
+          fi
+          busybox awk 'BEGIN {exit mktime("2026 12 12 00 00 00") <= 0}'
+          python3 -B tests/test-vm36-release-package.py
+          bash tests/test-vm36-release.sh
+
       - name: Run nested sidecar lock bridge test
         shell: bash
         run: bash -x tests/test-sidecar-gate-lock-bridge.sh

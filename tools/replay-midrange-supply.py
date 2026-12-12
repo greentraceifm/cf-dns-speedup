@@ -31,7 +31,7 @@ def read_cycles(path):
 def replay(cycles):
     """Compare two choices for the one discovery slot left after two retained probes."""
     all_extra, repeated, confirmed, baseline, alternative = set(), set(), set(), set(), set()
-    previous = set()
+    previous, rediscovered = set(), set()
     previous_day = None
     for day, samples in sorted(cycles.items()):
         ranked = sorted(samples, key=lambda row: (-row[0], -row[1], row[2]))
@@ -51,6 +51,7 @@ def replay(cycles):
         ids = {row[2] for row in extras}
         if previous_day == day - timedelta(days=1):
             repeated |= previous & ids
+            rediscovered |= previous & {row[2] for row in samples}
         previous, previous_day = ids, day
         all_extra |= ids
         confirmed |= {row[2] for row in extras if row[5]}
@@ -63,7 +64,8 @@ def replay(cycles):
               f"outside_three={len(ids)}", f"extra_pick={extras[0][2] if extras else '-'}")
     print(f"extra_unique={len(all_extra)} extra_consecutive={len(repeated)} "
           f"extra_with_verified_full_download={len(confirmed)} "
-          f"discovery_slot_unique_top={len(baseline)} discovery_slot_unique_extra={len(alternative)}")
+          f"discovery_slot_unique_top={len(baseline)} discovery_slot_unique_extra={len(alternative)} "
+          f"extra_seen_anywhere_next_day={len(rediscovered)}")
 
 
 if __name__ == "__main__":

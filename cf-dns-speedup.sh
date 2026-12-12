@@ -3288,54 +3288,109 @@ passwall_recent_low_resolved_ips() {
   local recent_rows
   recent_rows="${CFST_PASSWALL_LOW_IP_RECENT_ROWS:-24}"
   tail -n "$recent_rows" "$PASSWALL_NODE_HISTORY_FILE" 2>/dev/null | awk -F '\t' \
+    -v now="$(date +%s)" -v ttl="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
     -v min_speed="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" '
     $12 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ($11 == "degraded" || ($9 + 0) < min_speed) {
-      print $12
+      stamp=$1; gsub(/[-:]/," ",stamp); epoch=mktime(stamp " -1")
+      if (epoch > 0 && epoch <= now && now-epoch <= ttl && strftime("%Y-%m-%d %H:%M:%S",epoch) == $1 && !seen[$12]++) print $12
     }
-  ' | awk '!seen[$1]++'
+  '
 }
 
 passwall_real_pass_diagnostics() {
-  local recent_rows now max_age
-  recent_rows="${CFST_PASSWALL_REAL_PASS_RECENT_ROWS:-200}"
-  now="${1:-$(date +%s 2>/dev/null || echo 0)}"
-  max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}"
+  local now="${1:-$(date +%s 2>/dev/null || echo 0)}" recent="${CFST_PASSWALL_REAL_PASS_RECENT_ROWS:-200}"
   printf 'resolved_ip\tlatest_observed_at\tlatest_observed_epoch\tage_seconds\tspeed_MBps\thttp\tstatus\treason\n'
   [ -s "$PASSWALL_NODE_HISTORY_FILE" ] || return 0
-  tail -n "$recent_rows" "$PASSWALL_NODE_HISTORY_FILE" 2>/dev/null | awk -F '\t' \
-    -v now="$now" \
-    -v max_age="$max_age" \
+  LC_ALL=C awk -F '\t' -v now="$now" -v recent="$recent" \
+    -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
+    -v path="${CFST_PASSWALL_REAL_PATH_ID:-}" -v profile="${CFST_PASSWALL_REAL_PROFILE_SHA256:-}" \
     -v min_speed="${CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED:-6.5}" '
+    BEGIN {
+      base="observed_at section remarks address port bytes total_s speed_bps speed_MBps http status resolved_ip"
+      header=base " path_mode peer_source peer_ip connection_id peer_connection_id path_id config_fingerprint expected_bytes curl_exit expires_epoch task_id"
+      gsub(/ /,"\t",header)
+    }
+    # Keep memory bounded by the configured window. Search the full history
+    # only for IPs and evidence identifiers that could affect this decision.
+    FILENAME == ARGV[1] {
+      wanted_ip[$12]=1
+      if (NF == 23) {wanted_conn["#" $16]=1; wanted_task["#" $23]=1}
+      next
+    }
+    FNR == 1 {trusted_schema=($0 == header); next}
+    function ipv4(ip, a,i) {
+      if (split(ip,a,/[.]/) != 4) return 0
+      for (i=1;i<=4;i++) if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0 > 255) return 0
+      return 1
+    }
+    function id(s) {return s ~ /^[A-Za-z0-9][A-Za-z0-9_.:@\/-]*$/ && tolower(s) !~ /^(unknown|none|null|unavailable)$/}
+    function decimal(s) {return length(s) <= 24 && s ~ /^[0-9]+([.][0-9]+)?$/}
+    function abs(x) {return x < 0 ? -x : x}
     function parse_epoch(value, parts, count, epoch) {
       if (value !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) return 0
       count=split(value, parts, /[- :]/)
       if (count != 6) return 0
-      epoch=mktime(parts[1] " " parts[2] " " parts[3] " " parts[4] " " parts[5] " " parts[6])
+      epoch=mktime(parts[1] " " parts[2] " " parts[3] " " parts[4] " " parts[5] " " parts[6] " -1")
       if (epoch <= 0 || strftime("%Y-%m-%d %H:%M:%S", epoch) != value) return 0
       return epoch
     }
-    $12 !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {next}
+    function assess(   bps) {
+      speed="unknown"
+      if ($10 != "200") return "http_not_200"
+      if ($11 != "ok") return "status_not_ok"
+      if ($6 !~ /^20971520$/) return "incomplete_transfer"
+      if (!decimal($7) || $7+0 <= 0 || (index($7,".") && length($7)-index($7,".")>6)) return "invalid_elapsed"
+      bps=$6/$7; speed=sprintf("%.6f",bps/1048576)
+      if (bps/1048576 < min_speed+0) return "speed_below_min"
+      # Existing writers round B/s to an integer and MiB/s to two decimals.
+      if (!decimal($8) || !decimal($9) || abs($8-bps)>1 || abs($9-bps/1048576)>0.005001) return "inconsistent_speed"
+      if (NF == 12) return "unverified_legacy_path"
+      if (!trusted_schema || NF != 23) return "invalid_evidence_schema"
+      if ($20 !~ /^20971520$/ || $21 !~ /^0$/) return "incomplete_transfer"
+      if ($13 != "production_passwall" || $14 != "outbound_connection" || $4 != ip || $15 != ip ||
+          !id($16) || ("#" $16) != ("#" $17) || !id($23)) return "unverified_peer"
+      if (!id(path) || ("#" $18) != ("#" path) || length(profile) != 64 || profile !~ /^[0-9a-f]+$/ ||
+          ("#" $19) != ("#" profile)) return "untrusted_path_profile"
+      if (!(conn in wanted_conn) || !(task in wanted_task)) return "history_changed"
+      if ($22 !~ /^[1-9][0-9]*$/ || length($22)>11 || $22+0 < now+0) return "expired_evidence"
+      return "qualified"
+    }
     {
+      conn="#" $16; task="#" $23
+      if (trusted_schema && NF == 23) {
+        if (conn in wanted_conn) {
+          if (conn in connections && connections[conn] != $0) bad_connection[conn]=1
+          connections[conn]=$0
+        }
+        if (task in wanted_task) {
+          if (task in tasks && tasks[task] != $0) bad_task[task]=1
+          tasks[task]=$0
+        }
+      }
       ip=$12
+      if (!(ip in wanted_ip) || !ipv4(ip)) next
       row_epoch=parse_epoch($1)
-      seen[ip]=1
-      if (row_epoch <= 0) invalid_nr[ip]=NR
+      if (row_epoch <= 0) invalid_nr[ip]=FNR
       if (!(ip in latest_nr) || row_epoch > latest_epoch[ip]) {
         conflict[ip]=0
-        latest_nr[ip]=NR
+        latest_nr[ip]=FNR
         latest_epoch[ip]=row_epoch
         latest_observed[ip]=$1
-        latest_speed[ip]=$9
+        latest_reason[ip]=assess()
+        latest_speed[ip]=speed
         latest_http[ip]=$10
         latest_status[ip]=$11
+        latest_row[ip]=$0
+        latest_connection[ip]=conn
+        latest_task[ip]=task
       } else if (row_epoch == latest_epoch[ip]) {
-        latest_nr[ip]=NR
-        if (latest_speed[ip] != $9 || latest_http[ip] != $10 || latest_status[ip] != $11) conflict[ip]=1
+        if (latest_row[ip] != $0) conflict[ip]=1
       }
     }
     END {
       OFS="\t"
-      for (ip in seen) {
+      for (ip in latest_nr) {
+        if (latest_nr[ip] <= FNR-recent) continue
         epoch=latest_epoch[ip]+0
         observed=latest_observed[ip]
         age="unknown"
@@ -3344,7 +3399,7 @@ passwall_real_pass_diagnostics() {
           reason="invalid_timestamp"
         } else if (epoch <= 0) {
           reason="invalid_timestamp"
-        } else if ((now+0) <= 0) {
+        } else if (now !~ /^[1-9][0-9]*$/ || max_age !~ /^[1-9][0-9]*$/) {
           reason="clock_unavailable"
         } else if (epoch > (now+0)) {
           reason="future_timestamp"
@@ -3352,15 +3407,14 @@ passwall_real_pass_diagnostics() {
           age=(now+0)-epoch
           if (age > (max_age+0)) reason="stale_timestamp"
           else if (conflict[ip]) reason="conflicting_observation"
-          else if (latest_http[ip] != "200") reason="http_not_200"
-          else if (latest_status[ip] != "ok") reason="status_not_ok"
-          else if (latest_speed[ip] !~ /^[0-9]+([.][0-9]+)?$/ || (latest_speed[ip]+0) < (min_speed+0)) reason="speed_below_min"
-          else reason="qualified"
+          else if (latest_reason[ip] == "qualified" &&
+                   (bad_connection[latest_connection[ip]] || bad_task[latest_task[ip]])) reason="reused_observation"
+          else reason=latest_reason[ip]
         }
         print ip, observed, epoch, age, latest_speed[ip], latest_http[ip], latest_status[ip], reason
       }
     }
-  ' | sort -t "$(printf '\t')" -k1,1
+  ' <(tail -n "$recent" -- "$PASSWALL_NODE_HISTORY_FILE") "$PASSWALL_NODE_HISTORY_FILE" | LC_ALL=C sort -t "$(printf '\t')" -k1,1
 }
 
 passwall_real_qualified_ips() {
@@ -3404,7 +3458,11 @@ passwall_stable_repair_evaluate() (
   [[ -r $slots ]] || slots=/dev/null
   [[ -e $pool ]] || pool=/dev/null
   passwall_stable_repair_quarantine_ips > "$work/blocked" || return 1
-  passwall_recent_low_resolved_ips >> "$work/blocked" || return 1
+  # With real evidence required the latest observation already vetoes an older
+  # pass, and a fresh verified recovery supersedes an older low.
+  if [[ ${CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS:-1} == 0 ]]; then
+    passwall_recent_low_resolved_ips >> "$work/blocked" || return 1
+  fi
   passwall_real_pass_diagnostics "$now" > "$work/diagnostics" || return 1
   awk -F '\t' -v target="$target" -v names="${CF_RECORD_NAMES:-}" -v now="$now" \
     -v summary="$work/summary" -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
@@ -3452,7 +3510,7 @@ passwall_stable_repair_evaluate() (
         split(rows[ip], f, FS)
         stamp=f[7]; gsub(/[-:]/," ",stamp); epoch=mktime(stamp)
         if (epoch <= 0 || strftime("%Y-%m-%d %H:%M:%S",epoch) != f[7] || epoch > now || now-epoch > max_age) {expired++; continue}
-        if (require_real == "1" && real[ip] != "qualified") continue
+        if (require_real != "0" && real[ip] != "qualified") continue
         after_real++
         if (f[9] != "stable") continue
         stable++

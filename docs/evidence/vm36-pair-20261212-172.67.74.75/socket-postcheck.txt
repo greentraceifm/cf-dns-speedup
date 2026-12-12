@@ -1,0 +1,15 @@
+diagnostic_time=2026-12-12 10:06:58 +0800
+readable_pid_header=1
+tcp_rows=101
+production_state=ESTABLISHED rows=42
+diagnostic_repeat_time=2026-12-12 10:07:20 +0800
+snapshot_pid_header=1 malformed=0 owner_rows=41
+pipeline_exit_codes=0 0
+snapshot_pid_header=1 malformed=0 owner_rows=44
+pipeline_exit_codes=0 0
+snapshot_pid_header=1 malformed=0 owner_rows=46
+pipeline_exit_codes=0 0
+same_parser_passive_time=2026-12-12 10:08:02 +0800
+same_parser_rc=0 netstat_rc=0 baseline=busy owner_rows=38 malformed=0
+same_parser_rc=0 netstat_rc=0 baseline=busy owner_rows=38 malformed=0
+same_parser_rc=0 netstat_rc=0 baseline=busy owner_rows=38 malformed=0

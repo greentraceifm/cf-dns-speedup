@@ -1,0 +1,72 @@
+fixed_route=windows-openclaw140-vm36
+router_time_before=2026-12-12 10:05:56 +0800
+8e48f51265a80eb25b7ecb5708e671f4d62503257e658339ba8f6f22fd04fd7c  router-candidate-gate.sh
+e0a95de3bb9d3a5b5f261beeeabb75b4a2f0d254b0ec90fa2f2066a47e88666b  tools/vm36-paired-probe.sh
+expected_sha_check=pass
+slot_pre auto authoritative=162.159.237.251 local_dns=162.159.237.251
+slot_pre auto1 authoritative=104.26.1.38 local_dns=104.26.1.38
+slot_pre auto2 authoritative=104.17.129.81 local_dns=104.17.129.81
+slot_pre auto3 authoritative=104.21.37.100 local_dns=104.21.37.100
+slot_pre auto4 authoritative=104.17.131.246 local_dns=104.17.131.246
+xray_pids=27791
+listener=tcp 127.0.0.1:1070 27791/xray
+listener=tcp 127.0.0.1:11400 27948/dnsmasq_defau
+listener=tcp [vm36-lan-v4]:11400 27948/dnsmasq_defau
+listener=tcp ::1:11400 27948/dnsmasq_defau
+listener=tcp :::1041 27791/xray
+listener=tcp :::15353 27901/chinadns-ng
+listener=tcp [link-local-v6]:11400 27948/dnsmasq_defau
+listener=udp 127.0.0.1:11400 27948/dnsmasq_defau
+listener=udp [vm36-lan-v4]:11400 27948/dnsmasq_defau
+listener=udp ::1:11400 27948/dnsmasq_defau
+listener=udp :::1041 27791/xray
+listener=udp :::15353 27901/chinadns-ng
+listener=udp [link-local-v6]:11400 27948/dnsmasq_defau
+2c70294761eed7d456422c54e2bb2b7b57f758b02dc84ec3a7198129231547e7  /etc/config/passwall
+e1b1ec1be6457d4a1304d1bbc2e0d4d167ed2b4545712e7a05cc7428b0457fe9  /tmp/etc/passwall/acl/default/global.json
+638910ecb54a10481aa9e4e97f6d66b39d6665eb9a0a31f34ff0c75d89933567  /root/cf-dns-speedup/router-candidate-gate.sh
+b5576224e6f26d81bdf49ee5239e4e26be0cef138cd7deea3af64441d83987e4  /root/cf-dns-speedup/sidecar-auto-sync.latest.tsv
+675e3e57fed760660c38091c9de3632b2f8bb361da8232f69965b109d41030de  /root/cf-dns-speedup/champion-pool.tsv
+2ab3cf45237ed53423ec494089f4339c662f04477ba704ab2acfafb6066db100  /root/cf-dns-speedup/passwall-node-observation-history.tsv
+cron_sha=9b92cb9cdc4f88802e47fc3387e84c35375bd97dbfb92b38f7192ff43d5a8a9b
+production_tcp_before=48
+2026-12-12 10:06:01 using PassWall runtime JSON fallback: global.json
+shadow_report=/tmp/cfip-peer-pair.20261212T020605Z.XXKoMKBo/samples.tsv
+probe_exit=3
+xray_pids=27791
+listener=tcp 127.0.0.1:1070 27791/xray
+listener=tcp 127.0.0.1:11400 27948/dnsmasq_defau
+listener=tcp [vm36-lan-v4]:11400 27948/dnsmasq_defau
+listener=tcp ::1:11400 27948/dnsmasq_defau
+listener=tcp :::1041 27791/xray
+listener=tcp :::15353 27901/chinadns-ng
+listener=tcp [link-local-v6]:11400 27948/dnsmasq_defau
+listener=udp 127.0.0.1:11400 27948/dnsmasq_defau
+listener=udp [vm36-lan-v4]:11400 27948/dnsmasq_defau
+listener=udp ::1:11400 27948/dnsmasq_defau
+listener=udp :::1041 27791/xray
+listener=udp :::15353 27901/chinadns-ng
+listener=udp [link-local-v6]:11400 27948/dnsmasq_defau
+2c70294761eed7d456422c54e2bb2b7b57f758b02dc84ec3a7198129231547e7  /etc/config/passwall
+e1b1ec1be6457d4a1304d1bbc2e0d4d167ed2b4545712e7a05cc7428b0457fe9  /tmp/etc/passwall/acl/default/global.json
+638910ecb54a10481aa9e4e97f6d66b39d6665eb9a0a31f34ff0c75d89933567  /root/cf-dns-speedup/router-candidate-gate.sh
+b5576224e6f26d81bdf49ee5239e4e26be0cef138cd7deea3af64441d83987e4  /root/cf-dns-speedup/sidecar-auto-sync.latest.tsv
+675e3e57fed760660c38091c9de3632b2f8bb361da8232f69965b109d41030de  /root/cf-dns-speedup/champion-pool.tsv
+2ab3cf45237ed53423ec494089f4339c662f04477ba704ab2acfafb6066db100  /root/cf-dns-speedup/passwall-node-observation-history.tsv
+cron_sha=9b92cb9cdc4f88802e47fc3387e84c35375bd97dbfb92b38f7192ff43d5a8a9b
+post_snapshot_equal=yes
+post_authoritative_equal=yes
+post_lock=cfip-candidate-gate.lock free
+post_lock=cfip-sidecar-auto-sync.lock free
+post_lock=cf-dns-speedup.lock free
+post_lock=cf-dns-speedup-passwall-node-observe.lock free
+post_private_listeners=0
+post_canary_dirs=0
+STATUS_BEGIN
+task_id	status	started_legs	reason
+cfip-peer-pair.20261212T020605Z.XXKoMKBo	skipped	0	production_baseline_invalid
+STATUS_END
+SAMPLES_BEGIN
+task_id	sequence	path_mode	start_epoch	expires_epoch	requested_candidate	proxy_pid	socks_port	curl_local	outbound_local	actual_peer	attribution	profile_sha256	url	expected_bytes	http	received_bytes	elapsed_s	MiBps	body_sha256	curl_rc	transfer	corroborated_peer	corroboration
+SAMPLES_END
+router_time_after=2026-12-12 10:06:13 +0800

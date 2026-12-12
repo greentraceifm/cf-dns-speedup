@@ -15,6 +15,8 @@ SCHEMA_VERSION_V1="cfip-sidecar-candidates-v1"
 SCHEMA_VERSION_V2="cfip-sidecar-candidates-v2"
 EXPECTED_HEADER_V1=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\tpath_mode'
 EXPECTED_HEADER_V2=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\tpath_mode\tcandidate_tier'
+CANARY_HISTORY_HEADER=$'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode'
+CLOUDFLARE_IPV4_RANGES='173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22'
 HARD_OBSERVATION_MIN_MBPS="3.5"
 HARD_EXCELLENT_MIN_MBPS="6.5"
 MAX_FILE_BYTES="65536"
@@ -333,8 +335,8 @@ reserve_candidate_source_epoch() {
   printf '%s\n' "$epoch"
 }
 
-assert_reserve_candidate_not_active() {
-  local candidate="$1" names name response content
+read_active_slot_ips() {
+  local names name response content seen=" "
   local -a slots=()
   [ -n "${CF_API_TOKEN:-}" ] && [ -n "${CF_ZONE_ID:-}" ] \
     || die "reserve canary requires Cloudflare credentials for read-only active-slot exclusion"
@@ -345,16 +347,24 @@ assert_reserve_candidate_not_active() {
   [ "${#slots[@]}" -eq 5 ] || die "reserve canary requires exactly five configured active DNS slots"
   for name in "${slots[@]}"; do
     [[ "$name" =~ ^[A-Za-z0-9.-]+$ ]] || die "active DNS slot name is invalid"
-    response="$(curl -sS --connect-timeout 10 --max-time 30 \
-      -H "Authorization: Bearer $CF_API_TOKEN" \
+    [[ "$seen" != *" ${name,,} "* ]] || die "active DNS slot names are duplicated"
+    seen+="${name,,} "
+    response="$(printf 'Authorization: Bearer %s\n' "$CF_API_TOKEN" | curl -q -sSf --connect-timeout 10 --max-time 30 \
+      -H @- \
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$name" 2>/dev/null)" \
       || die "Cloudflare read-only active-slot lookup failed"
     printf '%s' "$response" | jq -e '.success == true and (.result | length == 1)' >/dev/null 2>&1 \
       || die "Cloudflare active-slot lookup did not return exactly one A record"
     content="$(printf '%s' "$response" | jq -r '.result[0].content' 2>/dev/null)"
     is_cloudflare_ipv4 "$content" || die "Cloudflare active slot returned an invalid IPv4 address"
-    [ "$content" != "$candidate" ] || die "reserve canary candidate is already used by an active DNS slot"
+    printf '%s\n' "$content"
   done
+}
+
+assert_reserve_candidate_not_active() {
+  local slots
+  slots="$(read_active_slot_ips)" || die "cannot verify active DNS slots"
+  ! grep -Fxq -- "$1" <<<"$slots" || die "reserve canary candidate is already used by an active DNS slot"
 }
 
 proxy_tag_from_runtime() {
@@ -410,13 +420,14 @@ render_canary_config() {
   CANARY_TMP_DIR="$(mktemp -d /tmp/cfip-router-canary.XXXXXX)"
   chmod 700 "$CANARY_TMP_DIR"
   CANARY_CONFIG="$CANARY_TMP_DIR/config.json"
-  jq --arg ip "$candidate" --arg tag "$proxy_tag" --argjson port "$CANARY_PORT" '
+  jq --arg ip "$candidate" --arg tag "$proxy_tag" --argjson port "$CANARY_PORT" --arg scope "${3:-all}" '
     .outbounds as $outbounds
     | {
         log: {loglevel: "warning"},
         inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks",
           settings: {auth: "noauth", udp: false}, tag: "cfip-isolated-canary"}],
-        outbounds: ($outbounds | map(if .tag == $tag then .settings.address = $ip else . end)),
+        outbounds: ($outbounds | map(select($scope == "all" or .tag == $tag)
+          | if .tag == $tag then .settings.address = $ip else . end)),
         routing: {domainStrategy: "AsIs", rules: [{type: "field",
           inboundTag: ["cfip-isolated-canary"], outboundTag: $tag}]}
       }
@@ -437,7 +448,7 @@ start_canary() {
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     kill -0 "$CANARY_PID" 2>/dev/null || die "isolated Xray exited before its SOCKS port opened"
     if netstat -lntp 2>/dev/null | awk -v port=":$CANARY_PORT" -v pid="$CANARY_PID" \
-      '$4 ~ port "$" && $7 ~ pid "/xray" {found=1} END {exit found ? 0 : 1}'; then
+      '$4 ~ port "$" && $7 == pid "/xray" {found=1} END {exit found ? 0 : 1}'; then
       return 0
     fi
     sleep 1
@@ -460,7 +471,8 @@ speed_from_bps() {
 
 refresh_qualified_report() {
   local history_file="$1" qualified_file="$2" minimum="$3" qualified_status="$4" path_mode="$5" error_label="$6"
-  local temporary="$qualified_file.tmp.$$"
+  local temporary="$qualified_file.tmp.$$" emit_probes="${7:-}" source_age="${CFIP_SIDECAR_EXPORT_MAX_AGE_SECONDS:-172800}"
+  [ "$path_mode" != router_reserve_isolated_xray ] || source_age="$RESERVE_SOURCE_MAX_AGE_SECONDS"
   mkdir -p "$(dirname "$qualified_file")"
   if [ ! -s "$history_file" ]; then
     printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n' >"$temporary"
@@ -471,7 +483,41 @@ refresh_qualified_report() {
   awk -F '\t' -v required="$CANARY_REQUIRED_DAYS" -v minimum="$minimum" \
       -v min_bytes="$CANARY_MIN_BYTES" -v now="$(date +%s)" \
       -v max_age="$CANARY_QUALIFICATION_MAX_AGE_SECONDS" -v qualified_status="$qualified_status" \
-      -v path_mode="$path_mode" '
+      -v path_mode="$path_mode" -v header="$CANARY_HISTORY_HEADER" -v ranges="$CLOUDFLARE_IPV4_RANGES" \
+      -v source_age="$source_age" -v report="$temporary" -v emit_probes="$emit_probes" '
+    BEGIN {
+      OFS="\t"
+      n=split(ranges,cidrs," ")
+      for (i=1;i<=n;i++) {
+        split(cidrs[i],cidr,"/"); start[i]=ipv4(cidr[1]); limit[i]=start[i]+2^(32-cidr[2])
+      }
+    }
+    function ipv4(ip, parts,i,v) {
+      if (split(ip,parts,"[.]") != 4) return -1
+      for (i=1;i<=4;i++) {
+        if (parts[i] !~ /^(0|[1-9][0-9]*)$/ || length(parts[i])>3 || parts[i]+0>255) return -1
+        v=v*256+parts[i]
+      }
+      return v
+    }
+    function allowed(ip, v,i) {
+      v=ipv4(ip)
+      for (i=1;i<=n;i++) if (v>=start[i] && v<limit[i]) return 1
+      return 0
+    }
+    function speed(v) { return length(v)<=12 && v ~ /^[0-9]+([.][0-9][0-9]?)?$/ }
+    function bytes(v) { return length(v)<=15 && v ~ /^(0|[1-9][0-9]*)$/ }
+    function probe_result(  avg_error,transport_ok) {
+      if (NF!=13 || !speed($4) || !speed($5) || !speed($6) || !speed($7) ||
+          !bytes($10) || !bytes($11) || $8 !~ /^(000|[1-5][0-9][0-9])$/ || $9 !~ /^(000|[1-5][0-9][0-9])$/) return "invalid"
+      avg_error=2*$7-$4-$5
+      if ($6+0 != ($4+0<$5+0 ? $4+0 : $5+0) || avg_error < -0.010001 || avg_error > 0.010001) return "invalid"
+      transport_ok=($8 ~ /^200$/ && $9 ~ /^200$/ && $10+0>=min_bytes && $11+0>=min_bytes)
+      if ($12=="pass" && transport_ok && $6+0>=minimum) return "pass"
+      if ($12=="low" && !transport_ok) return "hard_failure"
+      if ($12=="low" && $6+0<minimum) return "low"
+      return "invalid"
+    }
     function leap_year(year) {
       return (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))
     }
@@ -492,19 +538,23 @@ refresh_qualified_report() {
       }
       return days + day
     }
-    NR == 1 {next}
-    ($3 + 0) <= now + 300 && now - ($3 + 0) <= max_age {
+    NR == 1 {schema_ok=($0==header); next}
+    schema_ok && $13==path_mode {
       ip=$2; date=substr($1, 1, 10); day=day_ordinal(date)
-      if (day < 0) next
+      if (day < 0 || length($1)!=19 || substr($1,11) !~ /^ [0-2][0-9]:[0-5][0-9]:[0-5][0-9]$/) next
+      stamp=$1; gsub(/[-:]/," ",stamp); observed=mktime(stamp)
+      if (observed>now || now-observed>max_age || strftime("%Y-%m-%d %H:%M:%S",observed)!=$1 || !allowed(ip)) next
+      valid_source=($3 ~ /^[1-9][0-9]+$/ && length($3)==10 && $3+0<=observed &&
+                    observed-$3<=source_age && now-$3<=max_age)
+      result=valid_source ? probe_result() : "invalid"
+      if (emit_probes=="--emit-probes") print $1,ip,$3,$6,result
       ips[ip]=1
       key=ip SUBSEP day
       if (!(key in day_initialized)) {
         day_initialized[key]=1; day_ok[key]=1; day_rows[key]=0; day_min[key]=""; day_avg_sum[key]=0; day_exports[key]=0
       }
       if (!(ip in max_day) || day > max_day[ip]) max_day[ip]=day
-      row_ok=($12 == "pass" && $8 == "200" && $9 == "200" && ($6 + 0) >= minimum \
-        && ($10 + 0) >= min_bytes && ($11 + 0) >= min_bytes)
-      if (!row_ok) day_ok[key]=0
+      if (result!="pass") {day_ok[key]=0; next}
       day_rows[key]++
       if (day_min[key] == "" || ($6 + 0) < day_min[key]) day_min[key]=$6+0
       day_avg_sum[key]+=$7+0
@@ -516,7 +566,7 @@ refresh_qualified_report() {
       }
     }
     END {
-      print "candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode"
+      print "candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode" > report
       for (ip in ips) {
         streak=0; streak_min=""; streak_avg_sum=0; streak_rows=0; latest=""
         day=max_day[ip]
@@ -547,10 +597,10 @@ refresh_qualified_report() {
         if (streak >= required && selected_exports >= required && streak_rows > 0)
           printf "%s\t%d\t%d\t%.2f\t%.2f\t%s\t%s\t%s\n", \
             ip, streak, selected_exports, streak_min, streak_avg_sum / streak_rows, \
-            latest, qualified_status, path_mode
+            latest, qualified_status, path_mode > report
       }
     }
-  ' "$history_file" 2>/dev/null > "$temporary" || {
+  ' "$history_file" || {
     rm -f "$temporary"
     die "cannot refresh $error_label qualification report"
   }
@@ -560,12 +610,12 @@ refresh_qualified_report() {
 
 refresh_competition_qualified() {
   refresh_qualified_report "$CANARY_HISTORY_FILE" "$CANARY_QUALIFIED_FILE" \
-    "$CFIP_ROUTER_CANARY_MIN_MBPS" competition_qualified router_isolated_xray competition
+    "$CFIP_ROUTER_CANARY_MIN_MBPS" competition_qualified router_isolated_xray competition "${1:-}"
 }
 
 refresh_primary_qualified() {
   refresh_qualified_report "$PRIMARY_CANARY_HISTORY_FILE" "$PRIMARY_CANARY_QUALIFIED_FILE" \
-    "$CFIP_ROUTER_PRIMARY_CANARY_MIN_MBPS" primary_baseline_qualified router_primary_isolated_xray primary
+    "$CFIP_ROUTER_PRIMARY_CANARY_MIN_MBPS" primary_baseline_qualified router_primary_isolated_xray primary "${1:-}"
 }
 
 run_isolated_canary() {
@@ -673,14 +723,14 @@ run_isolated_canary() {
   observed_at="$(date '+%F %T')"
   mkdir -p "$(dirname "$report_file")"
   report_tmp="$report_file.tmp.$$"
-  printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' > "$report_tmp"
+  printf '%s\n' "$CANARY_HISTORY_HEADER" > "$report_tmp"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$observed_at" "$candidate" "$source_epoch" "$speed1" "$speed2" "$min_speed" "$avg_speed" \
     "$http1" "$http2" "$bytes1" "$bytes2" "$status" "$path_mode" >> "$report_tmp"
   chmod 600 "$report_tmp"
   mv -f "$report_tmp" "$report_file"
   if [ ! -f "$history_file" ]; then
-    printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' > "$history_file"
+    printf '%s\n' "$CANARY_HISTORY_HEADER" > "$history_file"
     chmod 600 "$history_file"
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -744,27 +794,15 @@ canary_plan() {
 
 refresh_qualification_command() {
   load_config
-  mkdir -p "$(dirname "$CANARY_QUALIFIED_FILE")"
-  if [ -s "$CANARY_HISTORY_FILE" ]; then
-    refresh_competition_qualified
-  else
-    printf 'candidate_ip\tpass_days\tpass_exports\tlatest_min_MBps\tlatest_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n' \
-      > "$CANARY_QUALIFIED_FILE"
-    chmod 600 "$CANARY_QUALIFIED_FILE"
-  fi
+  refresh_competition_qualified "${1:-}"
+  [ "${1:-}" != --emit-probes ] || return 0
   awk 'NR > 1 {count++} END {print "competition_qualified_count=" (count + 0)}' "$CANARY_QUALIFIED_FILE"
 }
 
 refresh_primary_qualification_command() {
   load_config
-  mkdir -p "$(dirname "$PRIMARY_CANARY_QUALIFIED_FILE")"
-  if [ -s "$PRIMARY_CANARY_HISTORY_FILE" ]; then
-    refresh_primary_qualified
-  else
-    printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n' \
-      > "$PRIMARY_CANARY_QUALIFIED_FILE"
-    chmod 600 "$PRIMARY_CANARY_QUALIFIED_FILE"
-  fi
+  refresh_primary_qualified "${1:-}"
+  [ "${1:-}" != --emit-probes ] || return 0
   awk 'NR > 1 {count++} END {print "primary_baseline_qualified_count=" (count + 0)}' \
     "$PRIMARY_CANARY_QUALIFIED_FILE"
 }
@@ -798,11 +836,7 @@ refresh_reserve_qualification_command() {
 is_cloudflare_ipv4() {
   local ip="$1" cidr base bits
   ipv4_to_int "$ip" >/dev/null || return 1
-  for cidr in \
-    173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 \
-    141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 \
-    197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 \
-    104.24.0.0/14 172.64.0.0/13 131.0.72.0/22; do
+  for cidr in $CLOUDFLARE_IPV4_RANGES; do
     base="${cidr%/*}"
     bits="${cidr#*/}"
     ip_in_cidr "$ip" "$base" "$bits" && return 0
@@ -941,8 +975,8 @@ main() {
     canary) canary_candidate "${2:-}" ;;
     primary-canary) primary_canary_candidate "${2:-}" ;;
     reserve-canary) reserve_canary_candidate "${2:-}" ;;
-    qualify) refresh_qualification_command ;;
-    primary-qualify) refresh_primary_qualification_command ;;
+    qualify) refresh_qualification_command "${2:-}" ;;
+    primary-qualify) refresh_primary_qualification_command "${2:-}" ;;
     reserve-qualify) refresh_reserve_qualification_command ;;
     validate-candidate) is_cloudflare_ipv4 "${2:-}" || exit 1 ;;
     *) echo "Usage: $0 {import FILE|list|canary-plan [IP]|canary [IP]|primary-canary IP|reserve-canary IP|qualify|primary-qualify|reserve-qualify|validate-candidate IP}" >&2; exit 2 ;;

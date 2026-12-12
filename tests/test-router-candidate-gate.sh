@@ -94,12 +94,24 @@ bash "$SCRIPT" import "$TMP_DIR/empty.tsv" | grep -q 'count=0; staging only'
 
 HISTORY="$APP_DIR/router-candidate-canary-history.tsv"
 QUALIFIED="$APP_DIR/router-candidate-competition-qualified.tsv"
+export TZ=UTC
+export REAL_DATE="$(command -v date)"
+cat >"$TMP_DIR/bin/date" <<'EOF'
+#!/bin/sh
+if [ "$1" = +%s ] && [ -n "${TEST_NOW:-}" ]; then echo "$TEST_NOW"; else exec "$REAL_DATE" "$@"; fi
+EOF
+chmod +x "$TMP_DIR/bin/date"
+freeze_history_clock() {
+  NOW="$(date -d "$1" +%s)"
+  export TEST_NOW="$NOW"
+}
+freeze_history_clock '2024-01-06 03:40:00'
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
 add_history() {
   printf '%s\t104.17.1.10\t%s\t%s\t%s\t%s\t%s\t200\t200\t20000000\t20000000\t%s\trouter_isolated_xray\n' \
     "$1" "$2" "$3" "$4" "$5" "$6" "$7" >>"$HISTORY"
 }
-REPEATED_EPOCH="$((NOW-100))"
+REPEATED_EPOCH="$((NOW-432000))"
 add_history "2024-01-01 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
 add_history "2024-01-02 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
 add_history "2024-01-03 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
@@ -111,8 +123,8 @@ printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps
 add_history "2024-01-01 03:40:00" "$((NOW-432000))" 4.10 4.00 4.00 4.05 pass
 add_history "2024-01-02 03:40:00" "$((NOW-345600))" 4.20 4.10 4.10 4.15 pass
 add_history "2024-01-03 03:40:00" "$((NOW-259200))" 3.40 3.30 3.30 3.35 low
-add_history "2024-01-04 03:40:00" "$((NOW-172000))" 4.10 4.00 4.00 4.05 pass
-add_history "2024-01-05 03:40:00" "$((NOW-86000))" 4.20 4.10 4.10 4.15 pass
+add_history "2024-01-04 03:40:00" "$((NOW-172800))" 4.10 4.00 4.00 4.05 pass
+add_history "2024-01-05 03:40:00" "$((NOW-86400))" 4.20 4.10 4.10 4.15 pass
 bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
 add_history "2024-01-06 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
 bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=1'
@@ -134,6 +146,7 @@ awk -F '\t' '$1=="104.17.1.10" && $2==6 && $3==6 {ok=1} END{exit ok?0:1}' "$QUAL
   || { echo "qualification did not recover after the missing day was restored" >&2; exit 1; }
 
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+freeze_history_clock '2024-03-01 03:40:00'
 add_history "2024-02-28 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
 add_history "2024-02-29 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
 add_history "2024-03-01 03:40:00" "$NOW" 4.30 4.20 4.20 4.25 pass
@@ -142,6 +155,7 @@ awk -F '\t' '$1=="104.17.1.10" && $2==3 {ok=1} END{exit ok?0:1}' "$QUALIFIED" \
   || { echo "valid leap day did not count as a calendar day" >&2; exit 1; }
 
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+freeze_history_clock '2026-03-02 03:40:00'
 add_history "2026-02-27 03:40:00" "$((NOW-259200))" 4.30 4.20 4.20 4.25 pass
 add_history "2026-02-28 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
 add_history "2026-02-29 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
@@ -151,6 +165,7 @@ bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
   || { echo "non-leap February 29 incorrectly contributed to qualification" >&2; exit 1; }
 
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
+freeze_history_clock '2026-05-02 03:40:00'
 add_history "2026-04-29 03:40:00" "$((NOW-259200))" 4.30 4.20 4.20 4.25 pass
 add_history "2026-04-30 03:40:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
 add_history "2026-04-31 03:40:00" "$((NOW-86400))" 4.30 4.20 4.20 4.25 pass
@@ -174,13 +189,54 @@ add_primary_history() {
   printf '%s\t104.17.2.20\t%s\t%s\t%s\t%s\t%s\t200\t200\t20000000\t20000000\t%s\trouter_primary_isolated_xray\n' \
     "$1" "$2" "$3" "$4" "$5" "$6" "$7" >>"$PRIMARY_HISTORY"
 }
-add_primary_history "2024-01-01 04:20:00" "$((NOW-172000))" 4.30 4.20 4.20 4.25 pass
-add_primary_history "2024-01-02 04:20:00" "$((NOW-86000))" 4.40 4.30 4.30 4.35 pass
+freeze_history_clock '2024-01-03 04:20:00'
+add_primary_history "2024-01-01 04:20:00" "$((NOW-172800))" 4.30 4.20 4.20 4.25 pass
+add_primary_history "2024-01-02 04:20:00" "$((NOW-86400))" 4.40 4.30 4.30 4.35 pass
 bash "$SCRIPT" primary-qualify | grep -q 'primary_baseline_qualified_count=0'
 add_primary_history "2024-01-03 04:20:00" "$NOW" 4.50 4.40 4.40 4.45 pass
 bash "$SCRIPT" primary-qualify | grep -q 'primary_baseline_qualified_count=1'
 awk -F '\t' '$1=="104.17.2.20" && $2==3 && $3==3 && $4==4.20 && $7=="primary_baseline_qualified" && $8=="router_primary_isolated_xray" {ok=1} END{exit ok?0:1}' "$PRIMARY_QUALIFIED" \
   || { echo "primary three-day baseline qualification failed" >&2; exit 1; }
+
+cp "$PRIMARY_HISTORY" "$TMP_DIR/three-days.tsv"
+for command in qualify primary-qualify reserve-qualify; do
+  case "$command" in
+    qualify) history="$HISTORY"; path=router_isolated_xray; table="$QUALIFIED" ;;
+    primary-qualify) history="$PRIMARY_HISTORY"; path=router_primary_isolated_xray; table="$PRIMARY_QUALIFIED" ;;
+    reserve-qualify) history="$APP_DIR/router-reserve-canary-history.tsv"; path=router_reserve_isolated_xray; table="$APP_DIR/router-reserve-passwall-qualified.tsv" ;;
+  esac
+  sed "s/router_primary_isolated_xray/$path/g" "$TMP_DIR/three-days.tsv" >"$TMP_DIR/control.tsv"
+  for defect in control mixed_path header columns status http bytes round min avg nan negative epoch future_source stale_source future_observation bad_clock bad_ip; do
+    awk -F '\t' -v OFS='\t' -v defect="$defect" '
+      NR==1 && defect=="header" {$8="http2"}
+      NR==2 || NR==3 {
+        if (defect=="mixed_path") $13="sidecar_proxy"
+        if (defect=="columns") $14="extra"
+        if (defect=="status") $12="low"
+        if (defect=="http") $8="0200"
+        if (defect=="bytes") $11="20000000x"
+        if (defect=="round") $4="4.3junk"
+        if (defect=="min") $6=$4
+        if (defect=="avg") $7="7.00"
+        if (defect=="nan") $4="NaN"
+        if (defect=="negative") $5="-4.2"
+        if (defect=="epoch") $3=$3 "x"
+        if (defect=="future_source") $3=sprintf("%.0f",$3+60)
+        if (defect=="stale_source") $3=sprintf("%.0f",$3-172801)
+        if (defect=="future_observation") $1="2024-01-04 04:20:00"
+        if (defect=="bad_clock") sub(/04:20/,"28:20",$1)
+      }
+      NR>1 && defect=="bad_ip" {$2="203.0.113.5"}
+      {print}
+    ' "$TMP_DIR/control.tsv" >"$history"
+    bash "$SCRIPT" "$command" >/dev/null
+    wanted=1; [ "$defect" != control ] || wanted=2
+    [ "$(wc -l <"$table")" -eq "$wanted" ] || { echo "$command: $defect gave unexpected qualification" >&2; exit 1; }
+  done
+done
+unset TEST_NOW
+NOW="$(date +%s)"
+OBSERVED_AT="$(date '+%F %T')"
 
 printf 'CFIP_ROUTER_PRIMARY_CANARY_MIN_MBPS=3.9\n' >"$TMP_DIR/unsafe-primary.env"
 if CONFIG_FILE="$TMP_DIR/unsafe-primary.env" bash "$SCRIPT" primary-qualify >"$TMP_DIR/unsafe-primary.out" 2>&1; then

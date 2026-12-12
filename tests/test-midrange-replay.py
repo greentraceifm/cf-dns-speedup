@@ -20,6 +20,7 @@ class MidrangeReplay(unittest.TestCase):
         self.assertIn("extra_unique=45 extra_consecutive=0 extra_with_verified_full_download=0", output.getvalue())
         self.assertEqual(output.getvalue().count("formal=rank_model"), 4)
         self.assertEqual(output.getvalue().count("formal=observed"), 1)
+        self.assertIn("extra_seen_anywhere_next_day=0", output.getvalue())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+task_id	sequence	path_mode	start_epoch	expires_epoch	requested_candidate	proxy_pid	socks_port	curl_local	outbound_local	actual_peer	attribution	profile_sha256	url	expected_bytes	http	received_bytes	elapsed_s	MiBps	body_sha256	curl_rc	transfer	corroborated_peer	corroboration

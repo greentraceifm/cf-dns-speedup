@@ -24,6 +24,7 @@ pass() {
 mkdir -p "$TMP_DIR"
 
 sh "$ROOT_DIR/tests/test_operational_hardening.sh"
+bash "$ROOT_DIR/tests/test-stable-real-evidence.sh"
 
 MAIN_LINE="$(grep -n '^main ' "$SCRIPT" | tail -n 1 | cut -d: -f1)"
 [ -n "$MAIN_LINE" ] || fail "cannot find main entrypoint"
@@ -406,7 +407,24 @@ pass "candidate cultivation validates high-throughput challengers without duplic
 # Replay this historical fixture at its observation time with the production age limit.
 fixture_epoch=$(date -d '2026-07-05 15:05:01' +%s)
 date() { if [[ $* == '+%s' ]]; then echo "$fixture_epoch"; else command date "$@"; fi; }
-cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
+CFST_PASSWALL_REAL_PATH_ID=vm36-production
+CFST_PASSWALL_REAL_PROFILE_SHA256=$(printf '%064d' 1)
+# Build attributed fixtures only from explicitly selected simulated transfers.
+# Ordinary observer rows keep the twelve fields produced in production.
+fixture_real_history() {
+  awk -F '\t' -v OFS='\t' -v section="$1" -v path="$CFST_PASSWALL_REAL_PATH_ID" -v profile="$CFST_PASSWALL_REAL_PROFILE_SHA256" '
+    NR == 1 {print $0,"path_mode","peer_source","peer_ip","connection_id","peer_connection_id","path_id","config_fingerprint","expected_bytes","curl_exit","expires_epoch","task_id"; next}
+    $2 == section {
+      stamp=$1; gsub(/[-:]/," ",stamp); expiry=mktime(stamp " -1")+21600
+      $4=$12
+      conn=$12 "-" NR
+      print $0,"production_passwall","outbound_connection",$12,conn,conn,path,profile,"20971520","0",sprintf("%.0f",expiry),"task-" conn
+      next
+    }
+    {print}
+  '
+}
+fixture_real_history testNode > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
 2026-07-05 09:05:00	sectionA	auto3	auto3.example.test	443	5242880	3.0	1700000	1.62	200	degraded	104.17.10.1
 2026-07-05 09:10:00	testNode	auto4	auto4.example.test	443	20971520	2.4	8738133	8.33	200	ok	104.17.10.2
@@ -448,7 +466,7 @@ pass "passwall stable repair plans bounded replacement from stable pool"
   PASSWALL_NODE_HISTORY_FILE="$TMP_DIR/degradation-trigger.tsv"
   CHAMPION_POOL_FILE="$TMP_DIR/degradation-champions.tsv"
   awk -F '\t' -v OFS='\t' 'NR > 1 {$7="2026-12-11 09:05:00"} {print}' "$pool_source" > "$CHAMPION_POOL_FILE"
-  awk -F '\t' -v OFS='\t' 'NR == 1 {print} $2 == "testNode" {$1="2026-12-11 09:05:00"; print}' "$history_source" > "$TMP_DIR/fresh-alternatives.tsv"
+  awk -F '\t' -v OFS='\t' -v expiry="$((fixture_epoch+21600-60))" 'NR == 1 {print} $2 == "testNode" {$1="2026-12-11 09:05:00"; $22=expiry; print}' "$history_source" > "$TMP_DIR/fresh-alternatives.tsv"
   check_trigger_plan() {
     local expected=$1 stamp report
     shift
@@ -482,8 +500,8 @@ awk -F '\t' '$1 == "104.17.10.5" {bad=1} $1 == "104.17.10.2" {good=1} END {exit 
 pass "passwall stable repair requires real-path qualification"
 
 sed -i 's/^auto1.example.test\t.*/auto1.example.test\t104.17.10.5/' "$CFST_GUARD_REPAIR_CURRENT_FILE"
-printf '%s\tsectionA\toccupied-candidate\tauto.example.test\t443\t20971520\t2.0\t10485760\t10.00\t200\tok\t104.17.10.5\n' \
-  "$(date -d "@$((fixture_epoch - 1800))" '+%F %T')" >> "$PASSWALL_NODE_HISTORY_FILE"
+printf '%s\tsectionA\toccupied-candidate\t104.17.10.5\t443\t20971520\t2.0\t10485760\t10.00\t200\tok\t104.17.10.5\tproduction_passwall\toutbound_connection\t104.17.10.5\tocc\tocc\t%s\t%s\t20971520\t0\t%s\ttask-occ\n' \
+  "$(date -d "@$((fixture_epoch - 1800))" '+%F %T')" "$CFST_PASSWALL_REAL_PATH_ID" "$CFST_PASSWALL_REAL_PROFILE_SHA256" "$((fixture_epoch+19800))" >> "$PASSWALL_NODE_HISTORY_FILE"
 stable_repair_candidate_rows auto3.example.test "$CFST_GUARD_REPAIR_CURRENT_FILE" > "$TMP_DIR/stable-repair-candidates.occupied.tsv"
 awk -F '\t' '$1 == "104.17.10.5" {bad=1} END {exit bad ? 1 : 0}' "$TMP_DIR/stable-repair-candidates.occupied.tsv" \
   || fail "passwall stable repair should exclude IPs already used by another DNS slot"
@@ -581,7 +599,7 @@ older_pass="$(date -d "@$((fixture_epoch - 7200))" '+%F %T')"
 stale_pass="$(date -d "@$((fixture_epoch - 172800))" '+%F %T')"
 future_pass="$(date -d "@$((fixture_epoch + 3600))" '+%F %T')"
 cp "$PASSWALL_NODE_HISTORY_FILE" "$TMP_DIR/passwall-node-history.before-freshness.tsv"
-cat > "$PASSWALL_NODE_HISTORY_FILE" <<EOF
+fixture_real_history sectionA > "$PASSWALL_NODE_HISTORY_FILE" <<EOF
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
 $recent_pass	sectionA	recent	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.20
 $older_pass	sectionA	older	auto.example.test	443	20971520	2.0	10485760	10.00	200	degraded	104.17.10.20
@@ -590,7 +608,7 @@ $future_pass	sectionA	future	auto.example.test	443	20971520	2.0	10485760	10.00	2
 2026-02-30 12:00:00	sectionA	invalid	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.23
 $recent_pass	sectionA	http-fail	auto.example.test	443	20971520	2.0	10485760	10.00	500	ok	104.17.10.24
 $recent_pass	sectionA	status-fail	auto.example.test	443	20971520	2.0	10485760	10.00	200	degraded	104.17.10.25
-$recent_pass	sectionA	speed-fail	auto.example.test	443	20971520	2.0	1048576	1.00	200	ok	104.17.10.26
+$recent_pass	sectionA	speed-fail	auto.example.test	443	20971520	20.0	1048576	1.00	200	ok	104.17.10.26
 $recent_pass	sectionA	failed-tie	auto.example.test	443	20971520	2.0	10485760	10.00	500	ok	104.17.10.27
 $recent_pass	sectionA	passed-tie	auto.example.test	443	20971520	2.0	10485760	10.00	200	ok	104.17.10.27
 EOF
@@ -630,7 +648,7 @@ awk -F '\t' '$1 == "104.17.10.1" || $1 == "104.17.10.2" {bad=1} $1 == "104.17.10
 rm -f "$PASSWALL_STABLE_REPAIR_STATE_FILE"
 pass "passwall stable repair cooldown prevents immediate flapping"
 
-cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
+fixture_real_history testNode > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
 2026-07-05 09:06:00	testNode	auto4	auto4.example.test	443	20971520	2.4	8738133	8.33	200	ok	104.17.10.2
 2026-07-05 09:05:00	sectionA	auto2	auto2.example.test	443	5242880	3.0	1700000	1.62	200	degraded	104.17.10.3
@@ -722,9 +740,9 @@ awk -F '\t' '$1 == "104.17.10.6" {found=1} END {exit found ? 1 : 0}' "$CHAMPION_
 stable_repair_candidate_rows > "$TMP_DIR/stable-repair-candidates.tsv"
 awk -F '\t' '$1 == "104.17.10.5" {found=1} END {exit found ? 1 : 0}' "$TMP_DIR/stable-repair-candidates.tsv" \
   || fail "stable repair candidates should exclude direct-only promoted IPs before real-path validation"
-cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
+fixture_real_history testNode > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
-2026-07-07 11:00:00	testNode	auto4	auto4.example.test	443	20971520	2.7	7767229	7.41	200	ok	104.17.10.5
+2026-07-07 11:00:00	testNode	auto4	auto4.example.test	443	20971520	2.7	7767230	7.41	200	ok	104.17.10.5
 EOF
 stable_repair_candidate_rows > "$TMP_DIR/stable-repair-candidates.tsv"
 awk -F '\t' '$1 == "104.17.10.5" && ($3 + 0) >= 7.40 {found=1} END {exit found ? 0 : 1}' "$TMP_DIR/stable-repair-candidates.tsv" \
@@ -1103,9 +1121,9 @@ ip	latency_ms	cfst_speed_mbps	min_speed_mbps	avg_speed_mbps	ok_rounds	source
 104.17.20.1	120.00	11.00	11.00	11.20	2	new
 104.17.20.2	121.00	10.00	10.00	10.30	2	new
 EOF
-cat > "$PASSWALL_NODE_HISTORY_FILE" <<'EOF'
+cat > "$PASSWALL_NODE_HISTORY_FILE" <<EOF
 observed_at	section	remarks	address	port	bytes	total_s	speed_bps	speed_MBps	http	status	resolved_ip
-2026-07-09 09:00:00	testNode	test	auto4.example.test	443	20971520	5.0	4194304	4.00	200	degraded	104.17.20.1
+$(date '+%F %T')	testNode	test	auto4.example.test	443	20971520	5.0	4194304	4.00	200	degraded	104.17.20.1
 EOF
 CFST_PASSWALL_CANDIDATE_LIMIT=1
 CFST_PASSWALL_CANDIDATE_RAW_LIMIT=2
