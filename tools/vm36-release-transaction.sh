@@ -75,9 +75,11 @@ snapshot() {
     [[ $sha != absent ]]
     printf '%s\n' "$sha" >> "$phase_dir/protected"
   done
-  step="${phase}_dns"
   for name in auto auto1 auto2 auto3 auto4; do
-    nslookup "$name.greentraceifm.top" 127.0.0.1 | awk -v name="$name.greentraceifm.top" '
+    step="${phase}_dns_${name}_query"
+    nslookup -type=A "$name.greentraceifm.top" 127.0.0.1 > "$phase_dir/dns-answer"
+    step="${phase}_dns_${name}_answer"
+    awk -v name="$name.greentraceifm.top" '
       $1=="Name:" {answer=($2==name); next}
       answer && /^Address([[:space:]][0-9]+)?:/ {
         sub(/^Address([[:space:]][0-9]+)?:[[:space:]]*/, "")
@@ -86,7 +88,7 @@ snapshot() {
         print name,ip; count++
       }
       END {if(count!=1) exit 1}
-    ' >> "$phase_dir/dns"
+    ' "$phase_dir/dns-answer" >> "$phase_dir/dns"
   done
   step="${phase}_http"
   for route in default socks; do

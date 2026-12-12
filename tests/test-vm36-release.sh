@@ -26,7 +26,8 @@ netstat() {
     'tcp 0 0 :::11400 :::* LISTEN 31/dnsmasq_defau' 'tcp 0 0 :::15353 :::* LISTEN 32/chinadns-ng'
 }
 nslookup() {
-  printf 'Server: 127.0.0.1\nAddress: 127.0.0.1:53\n\nName: %s\nAddress: 192.0.2.%s\n' "$1" "${#1}"
+  [[ $# == 3 && $1 == -type=A && $3 == 127.0.0.1 ]] || return 1
+  printf 'Server: 127.0.0.1\nAddress: 127.0.0.1:53\n\nName: %s\nAddress: 192.0.2.%s\n' "$2" "${#2}"
 }
 curl() {
   [[ ${*: -1} == https://www.google.com/generate_204 || ${*: -1} == https://www.youtube.com/generate_204 ]] || return 1
