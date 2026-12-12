@@ -17,6 +17,7 @@ OBS = ROOT / "tests/fixtures/midrange-sidecar-20261208-12.tsv"
 # Dec 9 five-slot audit and Dec 10-12 single auto3 transitions documented in
 # docs/cfip-stable-reserve-implementation-2026-12-12.zh-CN.md (pre-sync values).
 SLOTS = ROOT / "tests/fixtures/midrange-slots-before-sync-20261208-12.tsv"
+DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-sanitized.txt"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(supply)
@@ -64,6 +65,69 @@ class MidrangeReplay(unittest.TestCase):
         self.assertEqual(output.getvalue().count("formal=rank_model"), 4)
         self.assertEqual(output.getvalue().count("formal=observed"), 1)
         self.assertIn("extra_seen_anywhere_next_day=0", output.getvalue())
+
+    def test_discovery_comparison_drops_failed_transfers_but_keeps_unknowns(self):
+        records = [sample(formal_top3="1", bytes2="1"), sample(ip=B, http1="503"),
+                   sample(ip="104.17.1.11", bytes1="unknown"), sample(ip="104.17.1.12", bytes2="0")]
+        observations = self.tsv("failed.tsv", supply.OBS_FIELDS, records)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            supply.replay(supply.read_cycles(observations))
+        self.assertIn("free_mid=1 outside_three=1 extra_pick=104.17.1.11", output.getvalue())
+        self.assertIn("extra_with_verified_full_download=0 discovery_slot_unique_top=0 "
+                      "discovery_slot_unique_extra=1", output.getvalue())
+        self.assertEqual(ips(self.plans(records, snapshots(1))[0]), [None, None, "104.17.1.11"])
+
+    def test_dec12_isolated_measurement_only_affects_next_decision(self):
+        # Dec 12 15:18 VM36 drill, see docs/cfip-paired-path-followup-2026-12-12.zh-CN.md.
+        # Simulate the next decision with the 15:23 slots, not a Dec 13 observation.
+        ip = "104.17.142.200"
+        with SLOTS.open(encoding="utf-8-sig", newline="") as f:
+            slots = list(csv.DictReader(f, delimiter="\t"))
+        slots.append({**slots[-1], "beijing_day": day(5), "auto3": "104.21.37.100"})
+        simulated = self.tsv("simulated.tsv", supply.SLOT_FIELDS, slots)
+        args = [OBS, "--slots", simulated, "--drill", DRILL, day(5), "--queue-day"]
+        self.assertEqual(self.cli(*args, day(4)), self.cli(OBS, "--slots", SLOTS, "--queue-day", day(4)))
+        report = json.loads(self.cli(*args, day(5)))
+        self.assertEqual(ips(report), [ip, "162.159.131.3", None])
+        self.assertEqual([r.get("verified_probe_days", []) for r in report["queue"]], [[day(4)], [], []])
+        self.assertEqual(report["three_verified_days"], [])
+        self.assertEqual(report["planned_bytes"], 4 * FULL)
+        slots[-1]["auto3"] = ip
+        self.tsv("simulated.tsv", supply.SLOT_FIELDS, slots)
+        self.assertNotIn(ip, ips(json.loads(self.cli(*args, day(5)))))
+
+    def test_drill_needs_all_legs_and_restoration_and_cannot_double_count(self):
+        source = DRILL.read_text(encoding="utf-8")
+        later = date.fromisoformat(day(5))
+        drill = self.tmp / "drill.txt"
+        for old, new in (("http=200", "http=502"), ("20971520", "20971519"),
+                         ("peer=104.17.142.200", "peer=104.17.142.201"),
+                         ("peer=162.159.237.251", "peer=unknown"), ("3.506", "3.526"),
+                         ("ae0701", "000000"), ("1797059907", "1797059900"),
+                         ("1797059934", "1797060934"), ("live_pid_unchanged=1", "live_pid_unchanged=0"),
+                         ("production_candidate_samples=0", "production_candidate_samples=1"),
+                         (source.splitlines()[2] + "\n", ""), (source.splitlines()[-1] + "\n", "")):
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                drill.write_text(source.replace(old, new, 1), encoding="utf-8")
+                supply.add_drill({}, drill, later)
+        with self.assertRaises(ValueError):
+            supply.add_drill({}, DRILL, date.fromisoformat(day(4)))
+        results = supply.read_results(self.tsv("result.tsv", supply.RESULT_FIELDS,
+                                               [result(4, "104.17.142.200")]))
+        with self.assertRaises(ValueError):
+            supply.add_drill(results, DRILL, later)
+
+    def test_drill_recomputes_unrounded_rate_at_midrange_floor(self):
+        source = DRILL.read_text(encoding="utf-8")
+        drill = self.tmp / "near-floor.txt"
+        for elapsed, ok in (("5.714285", True), ("5.714286", False)):
+            with self.subTest(elapsed=elapsed):
+                drill.write_text(source.replace("5.704845 MiBps=3.506", elapsed + " MiBps=3.500"),
+                                 encoding="utf-8")
+                results = {}
+                supply.add_drill(results, drill, date.fromisoformat(day(5)))
+                self.assertEqual(results[date.fromisoformat(day(4))][supply.IPv4Address("104.17.142.200")].passed, ok)
 
     def test_real_five_day_queues_and_budget(self):
         reports = [json.loads(line) for line in self.cli(OBS, "--slots", SLOTS).splitlines()]

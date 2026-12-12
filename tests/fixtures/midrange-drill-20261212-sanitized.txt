@@ -1,0 +1,7 @@
+sample=1797059900 mode=production_socks_1070 peer=unknown local=unknown http=200 bytes=20971520 elapsed=5.679056 MiBps=3.522 body_sha256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+sample=1797059907 mode=isolated_fixed_incumbent peer=162.159.237.251:443 local=redacted http=200 bytes=20971520 elapsed=4.872741 MiBps=4.104 body_sha256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+sample=1797059913 mode=isolated_fixed_candidate peer=104.17.142.200:443 local=redacted http=200 bytes=20971520 elapsed=5.538786 MiBps=3.611 body_sha256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+sample=1797059921 mode=isolated_fixed_candidate peer=104.17.142.200:443 local=redacted http=200 bytes=20971520 elapsed=5.704845 MiBps=3.506 body_sha256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+sample=1797059928 mode=isolated_fixed_incumbent peer=162.159.237.251:443 local=redacted http=200 bytes=20971520 elapsed=5.702915 MiBps=3.507 body_sha256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+sample=1797059934 mode=production_socks_1070 peer=unknown local=unknown http=200 bytes=20971520 elapsed=5.639544 MiBps=3.546 body_sha256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
+VM36_PROFILE_DRILL=PASS auto_A_record=162.159.237.251 candidate=104.17.142.200 parsed=3 malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 production_candidate_samples=0

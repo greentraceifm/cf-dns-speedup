@@ -2,9 +2,10 @@
 import argparse
 import csv
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -19,6 +20,8 @@ MAX_AGE = 2  # Beijing calendar days after an actual, eligible measurement
 PASS_DAYS = 3
 PASS_WINDOW = 5  # number of preceding Beijing dates used for shadow follow-up
 ONE_DAY = timedelta(days=1)
+BEIJING = timezone(timedelta(hours=8))
+OBJECT_SHA = "ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3"
 
 
 def rows(path, headers):
@@ -69,7 +72,7 @@ class Sample:
         return -self.minimum, -self.average, self.ip
 
     def free_mid(self):
-        return not self.occupied and MINIMUM <= self.minimum < EXCELLENT
+        return not self.occupied and self.transfer != "failed" and MINIMUM <= self.minimum < EXCELLENT
 
 
 def read_cycles(path):
@@ -171,6 +174,51 @@ def read_results(path):
     return results
 
 
+def add_drill(results, path, available):
+    """Import one completed VM36 isolated drill for shadow scheduling only."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    if len(lines) != 7:
+        raise ValueError("expected six samples and one VM36 drill receipt")
+    receipt = re.fullmatch(
+        r"VM36_PROFILE_DRILL=PASS auto_A_record=([0-9.]+) candidate=([0-9.]+) parsed=3 "
+        r"malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 "
+        r"live_pid_unchanged=1 production_candidate_samples=0", lines[-1])
+    if not receipt:
+        raise ValueError("missing isolated drill completion or recovery checks")
+    incumbent, ip = map(IPv4Address, receipt.groups())
+    if incumbent == ip:
+        raise ValueError("occupied drill candidate")
+    ordinary = ("production_socks_1070", "unknown")
+    control = ("isolated_fixed_incumbent", f"{incumbent}:443")
+    candidate = ("isolated_fixed_candidate", f"{ip}:443")
+    times, rates = [], []
+    previous_end = 0
+    for line, expected in zip(lines, (ordinary, control, candidate, candidate, control, ordinary)):
+        sample = re.fullmatch(
+            r"sample=([0-9]{10}) mode=(\w+) peer=([0-9.:]+|unknown) local=(?:unknown|redacted|[0-9.]+:[0-9]+) "
+            r"http=200 bytes=20971520 elapsed=([0-9]{1,2}\.[0-9]{6}) MiBps=([0-9]+\.[0-9]{3}) "
+            r"body_sha256=" + OBJECT_SHA, line)
+        if not sample or (sample[2], sample[3]) != expected:
+            raise ValueError("invalid VM36 isolated drill sample or peer order")
+        start, elapsed = int(sample[1]), Decimal(sample[4])
+        # Start timestamps are whole seconds. Reject overlapping or reused legs.
+        if not 0 < elapsed <= 35 or (times and (start <= times[-1] or start < int(previous_end))):
+            raise ValueError("invalid drill elapsed time or sequence")
+        times.append(start)
+        previous_end = start + elapsed
+        rate = Decimal(20) / elapsed
+        if abs(rate - Decimal(sample[5])) > Decimal("0.0005"):
+            raise ValueError("inconsistent isolated drill speed")
+        if expected == candidate:
+            rates.append(rate)
+    day = datetime.fromtimestamp(times[0], BEIJING).date()
+    end = datetime.fromtimestamp(times[-1], BEIJING) + timedelta(microseconds=int(elapsed * 1000000))
+    if (end.date() != day or end.timestamp() - times[0] > 300 or available <= day
+            or ip in results.get(day, {})):
+        raise ValueError("invalid VM36 drill window, visibility or duplicate result")
+    results.setdefault(day, {})[ip] = Result(available, MINIMUM <= min(rates) < EXCELLENT)
+
+
 @dataclass
 class Candidate:
     known_since: date
@@ -192,7 +240,7 @@ def candidates_at(decision, cycles, slots, issued, results):
         samples, formal = cycles.get(day, ([], []))
         if samples and samples[0].available <= decision:
             for row in samples:
-                if row.ip in formal or not row.free_mid() or row.transfer == "failed":
+                if row.ip in formal or not row.free_mid():
                     pool.pop(row.ip, None)
                 elif row.ip in pool:
                     pool[row.ip].known_since = min(pool[row.ip].known_since, row.available)
@@ -294,6 +342,11 @@ matching queued IP with two HTTP 200/full 20971520-byte rounds in the midrange
 earns one verified day. An unsuccessful or incomplete returned probe ends that
 seed's follow-up. Three distinct passing dates in the preceding five Beijing days
 finish shadow follow-up. Plans and Sidecar observations alone earn zero days.
+
+--drill FILE YYYY-MM-DD adds the six sample lines and final PASS receipt from
+rehearse-vm36-probe-profile.sh --measure-isolated. Only local= may be redacted.
+Supply the first later decision date. The transfer day comes from the samples.
+The receipt is a trusted operator input, never proof of a production path.
 """
 
 
@@ -303,15 +356,19 @@ def main():
     parser.add_argument("observations", type=Path)
     parser.add_argument("--slots", type=Path, help="dated pre-probe five-slot TSV")
     parser.add_argument("--results", type=Path, help="optional sanitized shadow probe results TSV")
+    parser.add_argument("--drill", nargs=2, action="append", metavar=("FILE", "AVAILABLE_DAY"),
+                        help="completed isolated drill and its first visible decision date")
     parser.add_argument("--queue-day", type=date.fromisoformat, help="Beijing decision date YYYY-MM-DD")
     args = parser.parse_args()
-    if (args.queue_day or args.results) and not args.slots:
-        parser.error("--queue-day and --results require --slots")
+    if (args.queue_day or args.results or args.drill) and not args.slots:
+        parser.error("--queue-day, --results and --drill require --slots")
     try:
         cycles = read_cycles(args.observations)
         if args.slots:
             slots = read_slots(args.slots)
             results = read_results(args.results) if args.results else {}
+            for path, available in args.drill or ():
+                add_drill(results, Path(path), date.fromisoformat(available))
             for report in shadow_queues(cycles, slots, results, args.queue_day):
                 if args.queue_day is None or report["decision_day"] == str(args.queue_day):
                     print(json.dumps(report))
