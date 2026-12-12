@@ -31,6 +31,40 @@ auto3.example.test	104.17.137.93
 auto4.example.test	104.17.153.15
 DATA
 QUALIFIED="$TEST_TMP/qualified.tsv"; TARGETS="$TEST_TMP/targets.tsv"; PENDING="$TEST_TMP/pending.tsv"
+(
+  plan="$TEST_TMP/plan"
+  probes="$TEST_TMP/probes"
+  QUALIFIED_FILE="$TEST_TMP/qualified-pair"
+  started="2026-12-12 04:35:00"
+  printf 'candidate_ip\tsource_export_epoch\tsource\n104.21.37.100\t1797020000\tretained\n172.67.74.75\t1797020000\tretained\n' >"$plan"
+  check_retention() {
+    local expected=$1 current=$2 new=$3 now_current=$4 now_new=$5 result=${6-pass} epoch=${7-1797020000}
+    printf 'auto3\t104.21.37.100\t172.67.74.75\t%s\t5.50\tchallenger\n' "$new" >"$PENDING"
+    printf 'header\n104.21.37.100\t5\t5\t%s\t5.50\t2026-12-12 04:35:03\tcompetition_qualified\trouter_isolated_xray\n172.67.74.75\t5\t5\t%s\t5.50\t2026-12-12 04:35:08\tcompetition_qualified\trouter_isolated_xray\n' "$new" "$current" >"$QUALIFIED_FILE"
+    printf '2026-12-12 04:35:03\t104.21.37.100\t1797020000\t%s\tpass\n2026-12-12 04:35:08\t172.67.74.75\t%s\t%s\t%s\n' "$now_new" "$epoch" "$now_current" "$result" >"$probes"
+    case "$expected" in
+      missing) sed -i '2d' "$probes";;
+      stale) started="2026-12-12 04:35:09";;
+      duplicate) tail -n 1 "$probes" >"$probes.extra"; cat "$probes.extra" >>"$probes";;
+      unqualified) sed -i '3d' "$QUALIFIED_FILE";;
+    esac
+    reason=$(competition_retention "$PENDING" "$plan" "$probes" "$started")
+    if [[ $expected == retain ]]; then
+      [[ $reason == measured_incumbent_retained* ]]
+    else
+      [[ -z $reason ]] || { echo "unexpected retention: $expected" >&2; exit 1; }
+    fi
+  }
+  check_retention retain 4.22 4.25 4.27 4.63
+  check_retention threshold 4.00 5.00 4.40 5.00
+  check_retention fast_now 4.00 4.01 4.00 5.00
+  check_retention failure 4.22 4.25 0 4.63 hard_failure
+  check_retention low 4.22 4.25 3.42 4.63 low
+  check_retention wrong_epoch 4.22 4.25 4.27 4.63 pass 1797020001
+  for scenario in missing duplicate unqualified stale; do
+    check_retention "$scenario" 4.22 4.25 4.27 4.63
+  done
+)
 printf '104.17.9.9\t9\t3.60\t3.90\n104.17.1.1\t3\t4.50\t4.60\n104.17.8.8\t5\t4.20\t4.70\n' \
   | rank_candidate_rows 2 >"$TEST_TMP/portable-ranking.tsv"
 awk -F '\t' 'NR==1 && $1=="104.17.1.1"{a=1} NR==2 && $1=="104.17.8.8"{b=1} END{exit(a&&b)?0:1}' \

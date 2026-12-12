@@ -1,4 +1,4 @@
-"""Prepare the three-script VM36 release from Git, or publish an explicitly approved commit."""
+"""Prepare a VM36 release from Git, or publish an explicitly approved commit."""
 
 import argparse
 import base64
@@ -23,6 +23,8 @@ CURRENT_OLD = {
     "cf-dns-speedup.sh": "190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3",
 }
 SYNC_SHA256 = "dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e"
+RETENTION_SHA256 = "d25b045a2916b005d6ace96248ff66067ed5ebc840ee69a411616c1afe96024b"
+RETENTION_DRIVER = "70e83795ea3f82e22abf03fc053af5b59432742195c6ec085c8675ec2ab3ad30"
 FILES = (
     "cf-dns-speedup.sh",
     "router-candidate-gate.sh",
@@ -32,6 +34,7 @@ DRIVER = "tools/vm36-release-transaction.sh"
 # Only reviewed transaction implementations may receive a third (baseline) argument.
 # Never execute the target commit's shell code to discover its capabilities.
 DRIVER_BASELINES = {
+    RETENTION_DRIVER: (ACCEPTED_BASE, CURRENT_BASE),
     "0d0136d4760a29832276f54794ead4ed428df5aa2a65b3b8952e058a5339f620": (ACCEPTED_BASE,),
     "26ac7d3ffd55df15234f228a2c56cb3cedc8edb522c8d64c8512ac80231bb511": (ACCEPTED_BASE, CURRENT_BASE),
 }
@@ -55,7 +58,7 @@ def blob(commit, name):
     return git("cat-file", "blob", oid.decode())
 
 
-def build(commit, baseline=None):
+def build(commit, baseline=None, *, retention_only=False):
     if baseline is None:
         baseline = BASE
     if baseline not in (BASE, ACCEPTED_BASE, CURRENT_BASE):
@@ -64,9 +67,13 @@ def build(commit, baseline=None):
         raise ValueError("a full lowercase commit object ID is required")
     git("merge-base", "--is-ancestor", baseline, commit)
     baseline_sync = blob(baseline, SYNC)
+    target_sync = blob(commit, SYNC)
     if (not baseline_sync or hashlib.sha256(baseline_sync).hexdigest() != SYNC_SHA256
-            or baseline_sync != blob(commit, SYNC)):
+            or (not retention_only and baseline_sync != target_sync)):
         raise ValueError(f"target commit must retain {SYNC} from the production baseline")
+    if retention_only and (baseline != CURRENT_BASE or not target_sync
+                           or hashlib.sha256(target_sync).hexdigest() != RETENTION_SHA256):
+        raise ValueError("retention release requires the exact installed baseline and reviewed sync")
     manifest = []
     payload = {}
     pins = {ACCEPTED_BASE: ACCEPTED_OLD, CURRENT_BASE: CURRENT_OLD}.get(baseline)
@@ -78,13 +85,22 @@ def build(commit, baseline=None):
         old_sha = hashlib.sha256(old).hexdigest() if old is not None else "absent"
         if pins is not None and old_sha != pins[name]:
             raise ValueError(f"accepted baseline SHA-256 mismatch for {name}")
+        if retention_only:
+            if new != old:
+                raise ValueError(f"retention release must preserve {name}")
+            continue
         manifest.append(f"{name}\t{old_sha}\t{hashlib.sha256(new).hexdigest()}\n")
         payload["release/" + name] = new
+    if retention_only:
+        manifest.append(f"{SYNC}\t{SYNC_SHA256}\t{RETENTION_SHA256}\n")
+        payload["release/" + SYNC] = target_sync
     payload["manifest.tsv"] = "".join(manifest).encode()
     driver = blob(commit, DRIVER)
     if not driver or b"\r" in driver or b"\0" in driver:
         raise ValueError(f"missing or non-LF transaction driver in target commit: {DRIVER}")
     driver_sha = hashlib.sha256(driver).hexdigest()
+    if retention_only and driver_sha != RETENTION_DRIVER:
+        raise ValueError("unverified retention transaction")
     if baseline != BASE and baseline not in DRIVER_BASELINES.get(driver_sha, ()):
         raise ValueError("target transaction driver is not verified for the selected production baseline")
     payload["transaction.sh"] = driver
@@ -102,6 +118,8 @@ def build(commit, baseline=None):
     # Keep the commit point on the last complete input line, including with a truncated upload.
     # Historical target drivers accept exactly two arguments for the original baseline.
     selector = "" if baseline == BASE else f" {baseline}"
+    if retention_only:
+        selector += ":retention"
     lines.append(f'bash "$stage/transaction.sh" "$stage" {commit}{selector}')
     return "".join(manifest), driver_sha, ("\n".join(lines) + "\n").encode()
 
@@ -141,10 +159,11 @@ def main():
     parser.add_argument("--baseline", choices=(BASE, ACCEPTED_BASE, CURRENT_BASE), default=BASE,
                         help="exact installed production commit (default: %(default)s)")
     parser.add_argument("--publish-approved-commit", metavar="SHA", help="explicit main-thread green commit")
+    parser.add_argument("--retention-only", action="store_true", help="only the pinned competition retention update")
     args = parser.parse_args()
     if args.publish_approved_commit is not None and args.publish_approved_commit != args.commit:
         parser.error("approved commit must match the requested commit")
-    manifest, driver_sha, wire = build(args.commit, args.baseline)
+    manifest, driver_sha, wire = build(args.commit, args.baseline, retention_only=args.retention_only)
     print(f"baseline={args.baseline}\ntarget={args.commit}\ntransaction_sha256={driver_sha}\n"
           f"file\told_sha256\tnew_sha256\n{manifest}", end="", flush=True)
     if args.publish_approved_commit is not None:

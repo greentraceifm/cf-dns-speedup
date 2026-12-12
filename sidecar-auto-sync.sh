@@ -1082,6 +1082,43 @@ choose_pending_target() {
   COMPETITION_TRANSITION_STATE=blocked
 }
 
+# Veto only a routine swap. Missing or degraded incumbents keep the existing plan.
+competition_retention() {
+  local pending=$1 plan=$2 probes=$3 started=$4 slot next_ip incumbent minimum avg source
+  IFS=$'\t' read -r slot next_ip incumbent minimum avg source <"$pending"
+  [[ $source == challenger && $next_ip != "$incumbent" ]] || return 0
+  awk -F '\t' -v a="$incumbent" -v b="$next_ip" -v start="$started" \
+      -v floor="$CFIP_AUTO_SYNC_MIN_MBPS" -v proposed="$minimum" '
+    FILENAME==ARGV[1] {
+      if (FNR>1) { planned[$1]++; epoch[$1]=$2 }
+      next
+    }
+    FILENAME==ARGV[2] {
+      if ($1>=start && ($2==a || $2==b)) {
+        seen[$2]++
+        if (NF==5 && $5=="pass" && $3==epoch[$2]) { at[$2]=$1; speed[$2]=$4 }
+      }
+      next
+    }
+    FNR>1 && ($1==a || $1==b) {
+      rows[$1]++
+      if (NF==8 && $7=="competition_qualified" && $8=="router_isolated_xray" &&
+          $6==at[$1] && $2>=3 && $3>=3) window[$1]=$4
+    }
+    function comparable(ip) {
+      return planned[ip]==1 && seen[ip]==1 && rows[ip]==1 &&
+             window[ip]+0>=floor && speed[ip]+0>=window[ip]+0
+    }
+    END {
+      if (!comparable(a) || !comparable(b) || epoch[a]!=epoch[b] || window[b]+0!=proposed+0) exit
+      # Work in hundredths, the precision recorded by the gate. An exact 25% gain qualifies.
+      if (int(window[b]*100+.5)*4 < int(window[a]*100+.5)*5 &&
+          int(speed[b]*100+.5)*4 < int(speed[a]*100+.5)*5)
+        printf "measured_incumbent_retained,challenger=%s,window=%.2f/%.2f,round=%.2f/%.2f,gain_pct=25", b,window[a],window[b],speed[a],speed[b]
+    }
+  ' "$plan" "$probes" "$QUALIFIED_FILE"
+}
+
 assert_competition_update_safe() {
   local current_records="$1" target="$2" candidate="$3"
   local name current configured="${CF_RECORD_NAMES:-${CF_RECORD_NAME:-}}"
@@ -1233,6 +1270,7 @@ rollback_snapshot_matches() {
 }
 
 run_sync() {
+  local canary_started retention
   local export_file qualified_file current_records competition_targets primary_targets pending row_count canary_plan
   local target candidate previous_content candidate_min candidate_avg target_source target_kind=""
   local current_response record_id baseline_pids baseline_listeners baseline_passwall verify_response apply_enabled
@@ -1285,8 +1323,9 @@ run_sync() {
   : >"$qualified_file"
   if [ "$row_count" -gt 0 ]; then
     build_canary_plan "$current_records" "$canary_plan"
+    canary_started="$(date '+%F %T')"
     run_canaries "$canary_plan"
-    "$GATE_SCRIPT" qualify >/dev/null
+    "$GATE_SCRIPT" qualify --emit-probes >"$TMP_DIR/competition-probes.tsv"
     refresh_watchlist "$canary_plan"
     choose_qualified_candidates "$qualified_file" "$canary_plan"
   fi
@@ -1335,7 +1374,17 @@ run_sync() {
   if [ ! -s "$pending" ] && [ "$PRIMARY_REPAIR_REQUIRED" -eq 0 ]; then
     build_competition_targets "$current_records" "$qualified_file" "$competition_targets"
     choose_pending_target "$current_records" "$competition_targets" "$pending"
-    [ ! -s "$pending" ] || target_kind=competition
+    if [ -s "$pending" ]; then
+      target_kind=competition
+      if [ "$row_count" -gt 0 ]; then
+        retention="$(competition_retention "$pending" "$canary_plan" "$TMP_DIR/competition-probes.tsv" "$canary_started")"
+        if [ -n "$retention" ]; then
+          IFS=$'\t' read -r target candidate previous_content _ <"$pending"
+          write_report already_present "$previous_content" "$target" "" "$retention"
+          return 0
+        fi
+      fi
+    fi
   fi
   if [ ! -s "$pending" ] && [ "$PRIMARY_BASELINE_READY" -eq 1 ]; then
     choose_pending_primary_target "$current_records" "$primary_targets" "$pending"

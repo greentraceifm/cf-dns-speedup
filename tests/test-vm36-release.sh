@@ -61,6 +61,7 @@ nslookup() {
   printf 'Server: 127.0.0.1\nAddress: 127.0.0.1:53\n\nName: %s\nAddress: 192.0.2.%s\n' "$2" "${#2}"
 }
 curl() {
+  if [[ $case_name == retention_http && -d $stage/after ]]; then printf 503; return; fi
   [[ ${*: -1} == https://www.google.com/generate_204 || ${*: -1} == https://www.youtube.com/generate_204 ]] || return 1
   if [[ $case_name == http && -e $app_fixture/tools/vm36-paired-probe.sh ]]; then printf 503; else printf 204; fi
 }
@@ -146,6 +147,39 @@ prepare() {
     printf '%s\t%s\t%s\n' "$name" "$sha" "$(file_sha "$stage/release/$name")" >> "$stage/manifest.tsv"
   done
 }
+
+if [[ $accepted_base == "$current_base" && $# == 0 ]]; then
+  selected_base=$current_base
+  for case_name in retention_ok retention_http retention_drift retention_wrong retention_default; do
+    prepare
+    cp "$repo/sidecar-auto-sync.sh" "$stage/release/"
+    [[ $(file_sha "$stage/release/sidecar-auto-sync.sh") == "$retention_sha" ]]
+    selector="$current_base:retention"
+    case $case_name in
+      retention_drift) echo changed >>"$app_fixture/${files[0]}";;
+      retention_wrong) echo changed >>"$stage/release/sidecar-auto-sync.sh";;
+      retention_default) selector=$current_base;;
+    esac
+    printf 'sidecar-auto-sync.sh\t%s\t%s\n' "$sync_sha" "$(file_sha "$stage/release/sidecar-auto-sync.sh")" >"$stage/manifest.tsv"
+    rc=0
+    bash -c 'source "$1"; shift; release "$@"' _ "$driver" \
+      "$stage" "$commit" "$fixture" "$selector" >"$fixture/result" 2>&1 || rc=$?
+    if [[ $case_name == retention_ok ]]; then
+      if ((rc)); then cat "$fixture/result"; exit 1; fi
+      grep -Fxq "VM36_RELEASE=PASS commit=$commit" "$fixture/result"
+      cmp "$app_fixture/sidecar-auto-sync.sh" "$repo/sidecar-auto-sync.sh"
+      cmp "$work/production-sync" "$fixture"/root/openwrt-backup/vm36-release-*/sidecar-auto-sync.sh
+    else
+      ((rc != 0))
+      cmp "$work/production-sync" "$app_fixture/sidecar-auto-sync.sh"
+      if [[ $case_name == retention_http ]]; then grep -Fxq rollback=verified "$fixture/result"; fi
+    fi
+    for name in "${files[@]}"; do
+      [[ $case_name == retention_drift && $name == "${files[0]}" ]] || cmp "$work/accepted/$name" "$app_fixture/$name"
+    done
+  done
+  echo 'retention release: single script, HTTP rollback, drift, wrong target and default rejection passed'
+fi
 
 for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http sync_drift foreign \
     upgrade upgrade_old_{0,1,2} upgrade_manifest_{0,1,2} upgrade_payload_{0,1,2} \

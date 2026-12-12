@@ -17,6 +17,7 @@ current_old=(
   aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348
 )
 sync_sha=dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e
+retention_sha=d25b045a2916b005d6ace96248ff66067ed5ebc840ee69a411616c1afe96024b
 lock_names=(cfip-sidecar-auto-sync.lock cfip-candidate-gate.lock cf-dns-speedup.lock cf-dns-speedup-passwall-node-observe.lock)
 
 file_sha() {
@@ -44,14 +45,22 @@ verify_held() {
 }
 
 snapshot() {
-  local phase=$1 name path config sha code host route phase_dir
+  local phase=$1 name path config sha code host route phase_dir i
   local -a opts
   phase_dir="$stage/$phase"
   mkdir "$phase_dir"
   step="${phase}_production_sync_sha"
   sha=$(file_sha "$app/sidecar-auto-sync.sh")
   printf 'production_sync_%s_sha256=%s\n' "$phase" "$sha"
-  [[ $sha == "$sync_sha" && -x $app/sidecar-auto-sync.sh ]]
+  [[ -x $app/sidecar-auto-sync.sh ]]
+  if [[ $baseline == "$current_base:retention" ]]; then
+    if [[ $phase == before ]]; then [[ $sha == "$sync_sha" ]]; else [[ $sha == "$retention_sha" ]]; fi
+    for i in "${!current_old[@]}"; do
+      [[ $(file_sha "$app/${protected_scripts[i]}") == "${current_old[i]}" && -x $app/${protected_scripts[i]} ]]
+    done
+  else
+    [[ $sha == "$sync_sha" ]]
+  fi
   step="${phase}_cron"
   pidof crond | tr ' ' '\n' | sort -n > "$phase_dir/crond"
   [[ -s $phase_dir/crond ]]
@@ -234,11 +243,15 @@ release() (
   local step=manifest backup='' made_tools=0 i fd name old_sha new_sha extra path dir actual tmp leaf
   local -a old=() new=() prior=() temps=() armed=() fds=()
   [[ $commit =~ ^[0-9a-f]{40}$ && -d $app && ! -L $app && ! -L $app/tools ]]
-  local -a pins=()
+  local -a pins=() protected_scripts=("${files[@]}")
   case $baseline in
     "$legacy_base") ;;
     "$accepted_base") pins=("${accepted_old[@]}");;
     "$current_base") pins=("${current_old[@]}");;
+    "$current_base:retention")
+      files=(sidecar-auto-sync.sh)
+      pins=("$sync_sha")
+      ;;
     *) return 1;;
   esac
   [[ ! -e $app/tools || -d $app/tools ]]
@@ -249,6 +262,7 @@ release() (
   while IFS=$'\t' read -r name old_sha new_sha extra; do
     i=${#old[@]}
     [[ $name == "${files[i]:-INVALID}" && $new_sha =~ ^[0-9a-f]{64}$ && -z $extra ]]
+    [[ $baseline != "$current_base:retention" || $new_sha == "$retention_sha" ]]
     if [[ $baseline != "$legacy_base" ]]; then
       [[ $old_sha == "${pins[i]}" ]]
     elif [[ $name == tools/vm36-paired-probe.sh ]]; then

@@ -167,6 +167,20 @@ class CurrentBaselineSelection(BaselineSelection):
     baseline = deploy.CURRENT_BASE
     pin_field = "CURRENT_OLD"
 
+    def test_retention_only(self):
+        self.new.update(self.old)
+        self.new[deploy.SYNC] = (root / deploy.SYNC).read_bytes().replace(b"\r\n", b"\n")
+        build = lambda: deploy.build(self.target, self.baseline, retention_only=True)
+        manifest, driver, wire = build()
+        self.assertEqual(manifest, f"{deploy.SYNC}\t{deploy.SYNC_SHA256}\t{deploy.RETENTION_SHA256}\n")
+        self.assertEqual(driver, deploy.RETENTION_DRIVER)
+        self.assertTrue(wire.endswith(f"{self.baseline}:retention\n".encode()))
+        with self.assertRaisesRegex(ValueError, "must retain"):
+            deploy.build(self.target, self.baseline)
+        for name in (*deploy.FILES, deploy.DRIVER, deploy.SYNC):
+            with self.subTest(name=name), patch.dict(self.new, {name: b"other\n"}), self.assertRaises(ValueError):
+                build()
+
 
 if __name__ == "__main__":
     unittest.main()
