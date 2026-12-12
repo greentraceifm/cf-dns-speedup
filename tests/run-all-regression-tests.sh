@@ -33,6 +33,7 @@ bash "$ROOT/tests/test-profile-drill-limits.sh"
 bash "$ROOT/tests/test-sidecar-auto-sync-plan.sh"
 "$PYTHON_BIN" -B "$ROOT/tests/test-midrange-replay.py"
 "$PYTHON_BIN" -B "$ROOT/tests/test_replay_emergency_decision.py"
+"$PYTHON_BIN" -B "$ROOT/tests/test_cfip_v2.py"
 bash "$ROOT/sidecar/tests/run-tests.sh"
 
 echo "all project regression tests passed"

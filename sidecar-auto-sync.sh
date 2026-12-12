@@ -39,6 +39,9 @@ CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY="${CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY
 
 TMP_DIR=""
 UPDATE_APPLIED=0
+WRITE_PHASE=idle
+WRITE_PENDING="$APP_DIR/dns-write.pending"
+WRITE_STOP="$APP_DIR/dns-write.stop"
 ROLLBACK_RECORD_ID=""
 ROLLBACK_RECORD_NAME=""
 ROLLBACK_CONTENT=""
@@ -78,14 +81,16 @@ cf_request() {
     status=""
     if [ -n "$payload" ]; then
       status="$(printf 'silent\nshow-error\nrequest = "%s"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nurl = "%s"\noutput = "%s"\nwrite-out = "%%{http_code}"\n' \
-        "$method" "$CF_API_TOKEN" "$url" "$output" | curl --config - --data-binary "@$payload")" || status=""
+        "$method" "$CF_API_TOKEN" "$url" "$output" | curl -q --connect-timeout 10 --max-time 30 --config - --data-binary "@$payload")" || status=""
     else
       status="$(printf 'silent\nshow-error\nrequest = "%s"\nheader = "Authorization: Bearer %s"\nurl = "%s"\noutput = "%s"\nwrite-out = "%%{http_code}"\n' \
-        "$method" "$CF_API_TOKEN" "$url" "$output" | curl --config -)" || status=""
+        "$method" "$CF_API_TOKEN" "$url" "$output" | curl -q --connect-timeout 10 --max-time 30 --config -)" || status=""
     fi
     if [ "$status" = 200 ] && jq -e '.success == true' "$output" >/dev/null 2>&1; then
       return 0
     fi
+    # A lost response does not establish that a mutation failed.
+    [ "$method" = GET ] || return 1
     case "$status" in
       ""|408|429|500|502|503|504) ;;
       *) return 1 ;;
@@ -101,33 +106,112 @@ cf_request() {
 cf_get_record() {
   local name="$1" output="$2"
   cf_request GET "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$name" "$output" || return 1
-  jq -e '.result | length == 1' "$output" >/dev/null
+  jq -e --arg name "$name" '
+    .result | type == "array" and length == 1 and
+    (.[0] | .name == $name and .type == "A" and
+      ([.id,.content,.modified_on] | all(type == "string" and length > 0)))' "$output" >/dev/null
 }
 
 cf_patch_content() {
   local record_id="$1" content="$2" output="$3" payload="$TMP_DIR/payload.json"
-  jq -n --arg content "$content" '{content: $content}' >"$payload"
+  jq -n --arg content "$content" '{content: $content}' >"$payload" || return 1
   cf_request PATCH "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records/$record_id" "$output" "$payload" || return 1
-  jq -e --arg content "$content" '.result.content == $content' "$output" >/dev/null
+  jq -e --arg content "$content" --arg id "$record_id" --arg name "$ROLLBACK_RECORD_NAME" '
+    .result | .id == $id and .name == $name and .type == "A" and .content == $content
+    and (.modified_on | type == "string" and length > 0)' "$output" >/dev/null
+}
+
+writer_enabled() {
+  [ -f "$APP_DIR/dns-write.owner" ] && [ ! -L "$APP_DIR/dns-write.owner" ] &&
+    [ "$(cat "$APP_DIR/dns-write.owner")" = sidecar-auto-sync ] &&
+    [ ! -e "$WRITE_STOP" ] && [ ! -L "$WRITE_STOP" ]
+}
+
+write_phase() {
+  local version=- now
+  case "$1" in
+    sending) version=$(jq -er '.result[0].modified_on' "$TMP_DIR/before-write.json") || return 1 ;;
+    confirmed) version=$(jq -er '.result.modified_on' "$TMP_DIR/update.json") || return 1 ;;
+    restored) version=$(jq -er '.result.modified_on' "$TMP_DIR/rollback.json") || return 1 ;;
+  esac
+  now=$(date +%s) || return 1
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$SYNC_TASK_ID" "$1" "$ROLLBACK_RECORD_NAME" \
+    "$ROLLBACK_CONTENT" "$APPLIED_CONTENT" "$now" "$ROLLBACK_RECORD_ID" "$version" >>"$WRITE_PENDING" || return 1
+  WRITE_PHASE="$1"
+}
+
+archive_write() {
+  local archive="$APP_DIR/dns-write-history/$SYNC_TASK_ID.tsv"
+  # Publish the complete transaction without replacing any earlier audit.
+  [ ! -e "$archive" ] && [ ! -L "$archive" ] &&
+    ln "$WRITE_PENDING" "$archive" && rm -f "$WRITE_PENDING"
+}
+
+matches_receipt() {
+  local receipt="$1" record="$TMP_DIR/owner.json"
+  cf_get_record "$ROLLBACK_RECORD_NAME" "$record" || return 1
+  jq -e --slurpfile saved "$receipt" '
+    def identity: [.id,.name,.type,.content,.modified_on,.ttl,.proxied];
+    (.result[0] | identity) == ($saved[0].result | identity)' "$record" >/dev/null
+}
+
+begin_write() {
+  local lock="$APP_DIR/dns-write.lock"
+  [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || die "unsafe DNS lock"
+  exec 7>>"$lock" || die "cannot open DNS write lock"
+  flock -n 7 || die "DNS write lock busy"
+  writer_enabled || die "DNS writes stopped or exclusive writer not confirmed"
+  [ ! -e "$WRITE_PENDING" ] && [ ! -L "$WRITE_PENDING" ] || die "unresolved DNS transaction"
+  [ ! -L "$APP_DIR/dns-write-history" ] && mkdir -p "$APP_DIR/dns-write-history" \
+    || die "cannot prepare DNS audit directory"
+  [ ! -e "$APP_DIR/dns-write-history/$SYNC_TASK_ID.tsv" ] && [ ! -L "$APP_DIR/dns-write-history/$SYNC_TASK_ID.tsv" ] \
+    || die "duplicate DNS transaction id"
+  collect_current_records_safe "$TMP_DIR/locked.tsv" &&
+    rollback_snapshot_matches "$ROLLBACK_SNAPSHOT_FILE" "$TMP_DIR/locked.tsv" \
+    || die "five-slot snapshot changed before write"
+  cf_get_record "$ROLLBACK_RECORD_NAME" "$TMP_DIR/before-write.json" || die "cannot recheck target"
+  jq -e --slurpfile original "$TMP_DIR/target-current.json" \
+    '.result[0] == $original[0].result[0]' "$TMP_DIR/before-write.json" >/dev/null \
+    || die "target version changed before write"
+  # Exclusive creation persists across process death. Never reclaim on a timer.
+  (set -C; : >"$WRITE_PENDING") || die "unresolved DNS transaction"
+  write_phase sending || die "cannot persist DNS write intent"
+  writer_enabled || die "DNS writes stopped"
+  cf_patch_content "$ROLLBACK_RECORD_ID" "$APPLIED_CONTENT" "$TMP_DIR/update.json" \
+    || die "Cloudflare update unconfirmed; reconcile before resuming"
+  write_phase confirmed || die "cannot persist DNS confirmation"
+  UPDATE_APPLIED=1
+}
+
+owns_transition() {
+  local snapshot="$TMP_DIR/ownership.tsv"
+  writer_enabled && [ -f "$WRITE_PENDING" ] && [ ! -L "$WRITE_PENDING" ] || return 1
+  [ "$(tail -n 1 "$WRITE_PENDING" | cut -f1)" = "$SYNC_TASK_ID" ] || return 1
+  collect_current_records_safe "$snapshot" || return 1
+  ( verify_record_transition "$ROLLBACK_SNAPSHOT_FILE" "$snapshot" "$ROLLBACK_RECORD_NAME" "$APPLIED_CONTENT" ) || return 1
+  matches_receipt "$TMP_DIR/update.json"
 }
 
 cleanup() {
   local rc=$?
   local rollback_status=not_required rollback_check="" failure_detail
   trap - EXIT INT TERM
-  failure_detail="stage=$SYNC_FAILURE_STAGE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE"
+  failure_detail="stage=$SYNC_FAILURE_STAGE;write=$WRITE_PHASE;http_google=$HTTP_GATE_GOOGLE;http_youtube=$HTTP_GATE_YOUTUBE"
   if [ -n "$SYNC_FAILURE_DETAIL" ]; then
     failure_detail="$failure_detail;reason=$SYNC_FAILURE_DETAIL"
   fi
   if [ "$rc" -ne 0 ] && [ "$SYNC_EVENT_REPORTING" -eq 1 ]; then
-    if [ "$UPDATE_APPLIED" -eq 1 ] && [ -n "$ROLLBACK_RECORD_ID" ] && [ -n "$TMP_DIR" ]; then
-      rollback_status=rollback_failed
-      log "failure after Cloudflare update; restoring $ROLLBACK_RECORD_NAME"
-      if cf_patch_content "$ROLLBACK_RECORD_ID" "$ROLLBACK_CONTENT" "$TMP_DIR/rollback.json"; then
+    if [ "$UPDATE_APPLIED" -eq 1 ] && [ "$WRITE_PHASE" = confirmed ] && [ -n "$ROLLBACK_RECORD_ID" ] && [ -n "$TMP_DIR" ]; then
+      if ! owns_transition; then
+        rollback_status=ownership_unknown
+        log "ERROR: rollback blocked; DNS ownership unknown, subsequent writes suspended"
+      elif write_phase restoring && writer_enabled && cf_patch_content "$ROLLBACK_RECORD_ID" "$ROLLBACK_CONTENT" "$TMP_DIR/rollback.json"; then
+        rollback_status=rollback_failed
         rollback_check="$TMP_DIR/rollback-records.tsv"
         if collect_current_records_safe "$rollback_check" \
           && [ -n "$ROLLBACK_SNAPSHOT_FILE" ] \
-          && rollback_snapshot_matches "$ROLLBACK_SNAPSHOT_FILE" "$rollback_check"; then
+          && rollback_snapshot_matches "$ROLLBACK_SNAPSHOT_FILE" "$rollback_check" \
+          && matches_receipt "$TMP_DIR/rollback.json"; then
           rollback_status=verified
           UPDATE_APPLIED=0
           log "Cloudflare rollback verified against the pre-update five-slot snapshot"
@@ -135,24 +219,30 @@ cleanup() {
           log "ERROR: Cloudflare rollback verification failed for $ROLLBACK_RECORD_NAME"
         fi
       else
+        rollback_status=rollback_failed
         log "ERROR: Cloudflare rollback request failed for $ROLLBACK_RECORD_NAME"
       fi
+    elif [ "$WRITE_PHASE" != idle ]; then
+      rollback_status=manual_review
     fi
     if [ "$rollback_status" = verified ]; then
       append_history_event failed_rolled_back "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=verified_five_slot_snapshot"
+      write_phase restored && archive_write
     elif [ "$rollback_status" = rollback_failed ]; then
       append_history_event rollback_failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=not_verified"
     else
-      append_history_event failed "" "" "" \
-        "$failure_detail;rollback=not_required"
+      append_history_event failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
+        "$failure_detail;rollback=$rollback_status"
     fi
   fi
   [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
   exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 load_config() {
   [ -r "$CONFIG_FILE" ] || die "missing config: $CONFIG_FILE"
@@ -1269,6 +1359,30 @@ rollback_snapshot_matches() {
   done
 }
 
+commit_verified_update() {
+  local target_kind="$1" target="$ROLLBACK_RECORD_NAME" candidate="$APPLIED_CONTENT"
+  local previous_content="$ROLLBACK_CONTENT" target_source="$2" candidate_min="$3" candidate_avg="$4"
+  if ! owns_transition; then
+    UPDATE_APPLIED=0
+    die "DNS ownership changed during verification"
+  fi
+  # Reporting failures must not undo a verified update.
+  UPDATE_APPLIED=0
+  write_phase verified
+  printf 'last_record=%s\nlast_candidate=%s\nlast_source=%s\nupdated_at=%s\n' \
+    "$target" "$candidate" "$target_source" "$(date '+%F %T')" >"$STATE_FILE.tmp.$$"
+  chmod 600 "$STATE_FILE.tmp.$$"
+  mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE"
+  local status=updated
+  if [ "$target_kind" = primary ]; then status=primary_updated; fi
+  write_report "$status" "$candidate" "$target" "$previous_content" \
+    "source=${target_source}_min=${candidate_min:-n/a}_avg=${candidate_avg:-n/a}"
+  SYNC_EVENT_REPORTING=0
+  write_phase committed
+  archive_write
+  log "Cloudflare $target_kind slot sync complete: record=$target; PassWall was not stopped or restarted"
+}
+
 run_sync() {
   local canary_started retention
   local export_file qualified_file current_records competition_targets primary_targets pending row_count canary_plan
@@ -1280,11 +1394,12 @@ run_sync() {
   SYNC_EVENT_REPORTING=1
   SYNC_FAILURE_STAGE=config
   load_config
-  for command in awk bash curl flock jq netstat pidof sha256sum ssh timeout; do need_cmd "$command"; done
+  for command in awk bash curl flock jq ln netstat pidof sha256sum ssh timeout; do need_cmd "$command"; done
   [ -x "$GATE_SCRIPT" ] || die "router candidate gate is not executable"
   validate_target_records
   mkdir -p "$APP_DIR"
-  exec 9>"$LOCK_FILE"
+  [ ! -L "$LOCK_FILE" ] && { [ ! -e "$LOCK_FILE" ] || [ -f "$LOCK_FILE" ]; } || die "unsafe sync lock"
+  exec 9>>"$LOCK_FILE"
   flock -n 9 || die "another sidecar auto sync is running"
   SYNC_FAILURE_STAGE=preflight
   if main_project_lock_busy; then
@@ -1477,10 +1592,8 @@ run_sync() {
   ROLLBACK_RECORD_NAME="$target"
   ROLLBACK_CONTENT="$previous_content"
   APPLIED_CONTENT="$candidate"
-  UPDATE_APPLIED=1
   SYNC_FAILURE_STAGE=cloudflare_patch
-  cf_patch_content "$record_id" "$candidate" "$TMP_DIR/update.json" \
-    || die "Cloudflare record update failed"
+  begin_write
   SYNC_FAILURE_STAGE=postpatch_record_verification
   postpatch_records="$TMP_DIR/postpatch-records.tsv"
   collect_current_records "$postpatch_records"
@@ -1495,22 +1608,12 @@ run_sync() {
   http_gate || die "HTTP gate failed after Cloudflare update"
 
   SYNC_FAILURE_STAGE=success_finalize
-  printf 'last_record=%s\nlast_candidate=%s\nlast_source=%s\nupdated_at=%s\n' \
-    "$target" "$candidate" "$target_source" "$(date '+%F %T')" >"$STATE_FILE.tmp.$$"
-  chmod 600 "$STATE_FILE.tmp.$$"
-  mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE"
-  if [ "$target_kind" = primary ]; then
-    write_report primary_updated "$candidate" "$target" "$previous_content" \
-      "source=${target_source}_min=${candidate_min:-n/a}_avg=${candidate_avg:-n/a}"
-  else
-    write_report updated "$candidate" "$target" "$previous_content" \
-      "source=${target_source}_min=${candidate_min:-n/a}_avg=${candidate_avg:-n/a}"
-  fi
-  UPDATE_APPLIED=0
-  SYNC_EVENT_REPORTING=0
-  log "Cloudflare $target_kind slot sync complete: record=$target; PassWall was not stopped or restarted"
+  commit_verified_update "$target_kind" "$target_source" "${candidate_min:-}" "${candidate_avg:-}"
 }
 status_command() {
+  if ! writer_enabled; then echo dns_writer=disabled
+  elif [ -e "$WRITE_PENDING" ] || [ -L "$WRITE_PENDING" ]; then echo dns_writer=manual_review
+  else echo dns_writer=ready; fi
   [ -r "$AUTO_CONFIG_FILE" ] && echo auto_config=present || echo auto_config=missing
   [ -r "$REPORT_FILE" ] && tail -n 1 "$REPORT_FILE" || echo report=missing
   (crontab -l 2>/dev/null || true) | grep -F "$APP_DIR/sidecar-auto-sync.sh" || true

@@ -2,6 +2,8 @@
 
 Cloudflare 优选 IP 自动更新脚本，面向 OpenWrt 使用。
 
+V2.0 处于离线研发阶段。请先阅读[路线图](docs/cfip-roadmap-v2.zh-CN.md)、[工程约束](docs/cfip-engineering-constraints.zh-CN.md)和[验收记录](docs/cfip-v2-implementation-tracker.zh-CN.md)。本分支的同步器要求独占写入声明，直接替换生产脚本会阻止既有任务写入。
+
 这是对原 `cdnopw` 思路的安全修正版：尽量保留中文菜单和原项目使用流程，同时修正混淆代码、测速卡死、危险 DNS 操作和日志刷屏等问题。
 
 ## 核心改进

@@ -612,6 +612,13 @@ observe() {
   export_candidates "$report"
   if [ "$SIDECAR_RESERVE_ENABLED" = "1" ]; then
     export_reserve_candidates "$reserve_report"
+    # Shadow inventory is local only; failures never replace either legacy export.
+    if [ "${SIDECAR_INVENTORY_SHADOW:-0}" = 1 ]; then
+      "$PYTHON_BIN" -B "$SCRIPT_DIR/cfip_inventory.py" "$reserve_report" \
+        "$SIDECAR_DATA_DIR/observations/inventory-$run_id.json" \
+        --cycle "$run_id" --formal "$EXPORT_FILE" --reserve "$RESERVE_EXPORT_FILE" \
+        || log "inventory shadow failed: cycle=$run_id"
+    fi
   else
     printf 'observed_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\n' >"$reserve_report"
     export_reserve_candidates "$reserve_report"

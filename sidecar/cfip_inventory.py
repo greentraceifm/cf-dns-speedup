@@ -1,0 +1,124 @@
+"""Versioned, private, offline-only handoff of all sidecar observations."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import runpy
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+reserve = runpy.run_path(str(Path(__file__).with_name("export-reserve-candidates.py")))
+SCHEMA = "cfip-shadow-inventory-v1"
+LIMIT = reserve["MAX_SOURCE_BYTES"]
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def bounded(path):
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > LIMIT:
+        raise ValueError("missing or oversized input")
+    return path.read_bytes()
+
+
+def grade(speed):
+    for floor, letter in (("6.5", "S"), ("4", "A"), ("3.5", "B"), ("2", "C")):
+        if speed >= Decimal(floor):
+            return letter
+    return "D"
+
+
+def classify(row):
+    minimum = min(Decimal(row[f"round{i}_MBps"]) for i in (1, 2))
+    if minimum != Decimal(row["min_MBps"]):
+        raise ValueError("inconsistent minimum")
+    if row["http1"] != "200" or row["http2"] != "200":
+        return "http_failed"
+    if min(int(row["bytes1"]), int(row["bytes2"])) < reserve["MIN_COMPLETE_BYTES"]:
+        return "short_transfer"
+    if minimum < 2:
+        return "below_floor"
+    return "observed" if row["status"] == "observation" else "source_failed"
+
+
+def make(source, cycle, formal, emergency, now):
+    local_start = datetime.strptime(cycle, "%Y%m%d-%H%M%S").astimezone()
+    started = int(local_start.timestamp())
+    if not 0 <= now - started <= 4500:
+        raise ValueError("cycle timing mismatch")
+    reader = csv.DictReader(io.StringIO(bounded(source).decode()), delimiter="\t")
+    if reader.fieldnames != reserve["SOURCE_FIELDS"]:
+        raise ValueError("bad observation header")
+    rows = []
+    for i, row in enumerate(reader, 2):
+        if i > reserve["MAX_SOURCE_ROWS"] + 1:
+            raise ValueError("too many observations")
+        reserve["validate_row"](row, i)
+        epoch = int(datetime.strptime(row["observed_at"], "%Y-%m-%d %H:%M:%S").timestamp())
+        rows.append(dict(row, epoch=epoch, reason=classify(row)))
+    payload = dict(schema=SCHEMA, cycle=cycle, started=started, completed=now, count=len(rows),
+                   offset_seconds=int(local_start.utcoffset().total_seconds()),
+                   rows=rows, formal_sha256=digest(bounded(formal)), reserve_sha256=digest(bounded(emergency)))
+    manifest = dict(payload, sha256=digest(encode(payload)))
+    verify(manifest, now)
+    return manifest
+
+
+def verify(manifest, now, *, formal=None, emergency=None):
+    data = dict(manifest)
+    if data.pop("sha256") != digest(encode(data)) or data["schema"] != SCHEMA:
+        raise ValueError("inventory integrity failure")
+    for key, file in (("formal_sha256", formal), ("reserve_sha256", emergency)):
+        if not re.fullmatch("[a-f0-9]{64}", data[key]) or (file and digest(bounded(file)) != data[key]):
+            raise ValueError("mixed export cycles")
+    zone = timezone(timedelta(seconds=data["offset_seconds"]))
+    if data["cycle"] != datetime.fromtimestamp(data["started"], zone).strftime("%Y%m%d-%H%M%S") or not (
+            0 <= data["completed"] - data["started"] <= 4500 and data["completed"] <= now
+            and len(data["rows"]) == data["count"] <= reserve["MAX_SOURCE_ROWS"]):
+        raise ValueError("invalid cycle")
+    seen = set()
+    for i, row in enumerate(data["rows"], 2):
+        if set(row) != set(reserve["SOURCE_FIELDS"]) | {"epoch", "reason"}:
+            raise ValueError("invalid observation fields")
+        reserve["validate_row"](row, i)
+        if (not data["started"] <= row["epoch"] <= data["completed"]
+                or row["observed_at"] != datetime.fromtimestamp(row["epoch"], zone).strftime("%Y-%m-%d %H:%M:%S")
+                or row["candidate_ip"] in seen or row["reason"] != classify(row)):
+            raise ValueError("mixed or conflicting observations")
+        seen.add(row["candidate_ip"])
+    return data
+
+
+def save(destination, manifest):
+    fd, tmp = tempfile.mkstemp(dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encode(manifest) + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Publish once. Never replace an existing cycle, even on a rerun.
+        os.link(tmp, destination)
+    finally:
+        os.unlink(tmp)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("source", type=Path)
+    ap.add_argument("destination", type=Path)
+    ap.add_argument("--cycle", required=True)
+    ap.add_argument("--formal", required=True, type=Path)
+    ap.add_argument("--reserve", required=True, type=Path)
+    args = ap.parse_args()
+    save(args.destination, make(args.source, args.cycle, args.formal, args.reserve, int(time.time())))
