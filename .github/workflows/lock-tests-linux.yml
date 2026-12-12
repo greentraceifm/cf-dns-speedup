@@ -60,6 +60,25 @@ jobs:
           busybox awk 'BEGIN {exit mktime("2026 12 12 00 00 00") <= 0}'
           python3 -B tests/test-vm36-release-package.py
           bash tests/test-vm36-release.sh
+          git diff --exit-code HEAD -- cf-dns-speedup.sh router-candidate-gate.sh sidecar-auto-sync.sh tools/vm36-paired-probe.sh
+          sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+            unshare --net -- bash tests/test-router-canary-mock.sh --production-sync
+
+      - name: Verify eligibility for the three-file VM36 release
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          baseline=e074e4bf7ea2e15187a384f79078b4caa0c0e7b1
+          target=$(git rev-parse HEAD)
+          old_sync=$(git --no-replace-objects rev-parse "$baseline:sidecar-auto-sync.sh")
+          target_sync=$(git --no-replace-objects ls-tree --format='%(objectname)' "$target" -- sidecar-auto-sync.sh)
+          if [[ $old_sync == "$target_sync" ]]; then
+            python3 -B tools/deploy_vm36.py "$target"
+          else
+            rc=0
+            reason=$(python3 -B tools/deploy_vm36.py "$target" 2>&1) || rc=$?
+            [[ $rc == 1 && $reason == 'target commit must retain sidecar-auto-sync.sh from the production baseline' ]]
+          fi
 
       - name: Run nested sidecar lock bridge test
         shell: bash

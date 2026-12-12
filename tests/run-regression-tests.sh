@@ -25,6 +25,7 @@ mkdir -p "$TMP_DIR"
 
 sh "$ROOT_DIR/tests/test_operational_hardening.sh"
 bash "$ROOT_DIR/tests/test-stable-real-evidence.sh"
+bash "$ROOT_DIR/tests/test-delete-records-lock.sh"
 
 MAIN_LINE="$(grep -n '^main ' "$SCRIPT" | tail -n 1 | cut -d: -f1)"
 [ -n "$MAIN_LINE" ] || fail "cannot find main entrypoint"

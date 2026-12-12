@@ -4051,6 +4051,8 @@ run_once() {
 delete_records_command() {
   local name="${DELETE_RECORD_NAME:-$CF_RECORD_NAME}"
   require_cloudflare_config
+  # A manual delete never owns the PassWall observer's lock.
+  CFST_PASSWALL_NODE_OBSERVE_OWNER=0 acquire_lock
   delete_dns_records_by_name "$name"
 }
 

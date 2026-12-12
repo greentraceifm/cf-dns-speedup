@@ -91,6 +91,7 @@ CONFIG_FILE="$TMP_DIR/unsafe.env" expect_reject unsafe_threshold "$V2"
 printf '%s\n' "$V2_HEADER" >"$TMP_DIR/empty.tsv"
 bash "$SCRIPT" import "$TMP_DIR/empty.tsv" | grep -q 'count=0; staging only'
 [ "$(wc -l < "$STAGED")" -eq 1 ] || { echo "empty staging queue must contain only header" >&2; exit 1; }
+bash "$SCRIPT" import "$V2" >/dev/null
 
 HISTORY="$APP_DIR/router-candidate-canary-history.tsv"
 QUALIFIED="$APP_DIR/router-candidate-competition-qualified.tsv"
@@ -118,6 +119,10 @@ add_history "2024-01-03 03:40:00" "$REPEATED_EPOCH" 4.30 4.20 4.20 4.25 pass
 bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0'
 [ "$(awk 'END {print NR}' "$QUALIFIED")" -eq 1 ] \
   || { echo "one Sidecar export was counted as three qualification days" >&2; exit 1; }
+add_history "2024-01-03 03:41:00" "$((REPEATED_EPOCH+172800))" 4.30 4.20 4.20 4.25 pass
+add_history "2024-01-03 03:42:00" "$((REPEATED_EPOCH+172860))" 4.30 4.20 4.20 4.25 pass
+bash "$SCRIPT" qualify | grep -q 'competition_qualified_count=0' \
+  || { echo "extra exports on day three supplied day twos missing independent export" >&2; exit 1; }
 
 printf 'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode\n' >"$HISTORY"
 add_history "2024-01-01 03:40:00" "$((NOW-432000))" 4.10 4.00 4.00 4.05 pass
@@ -232,6 +237,19 @@ for command in qualify primary-qualify reserve-qualify; do
     bash "$SCRIPT" "$command" >/dev/null
     wanted=1; [ "$defect" != control ] || wanted=2
     [ "$(wc -l <"$table")" -eq "$wanted" ] || { echo "$command: $defect gave unexpected qualification" >&2; exit 1; }
+    if [[ $command == qualify && ( $defect == control || $defect == mixed_path ) ]]; then
+      (
+        fixture="$TMP_DIR"
+        source "$ROOT/sidecar-auto-sync.sh"
+        trap - EXIT INT TERM
+        current_epoch() { echo "$TEST_NOW"; }
+        printf 'candidate_ip\tsource_export_epoch\tsource\n104.17.2.20\t%s\tstaging\n' "$TEST_NOW" >"$fixture/plan"
+        bash "$SCRIPT" qualify --emit-probes >"$fixture/probes"
+        choose_qualified_candidates "$fixture/chosen" "$fixture/plan" "$fixture/reviewed" "$fixture/baselines" \
+          "$fixture/probes" "$TEST_NOW"
+        [ "$(wc -l <"$fixture/chosen")" -eq "$((wanted-1))" ] || { echo "$defect: unexpected planner ranking" >&2; exit 1; }
+      )
+    fi
   done
 done
 unset TEST_NOW

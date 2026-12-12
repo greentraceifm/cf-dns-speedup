@@ -16,6 +16,7 @@ SCHEMA_VERSION_V2="cfip-sidecar-candidates-v2"
 EXPECTED_HEADER_V1=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\tpath_mode'
 EXPECTED_HEADER_V2=$'schema_version\texported_epoch\tobserved_at\tcandidate_ip\tdirect_MBps\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\tpath_mode\tcandidate_tier'
 CANARY_HISTORY_HEADER=$'observed_at\tcandidate_ip\tsource_export_epoch\tround1_MBps\tround2_MBps\tmin_MBps\tavg_MBps\thttp1\thttp2\tbytes1\tbytes2\tstatus\tpath_mode'
+QUALIFIED_HEADER=$'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode'
 CLOUDFLARE_IPV4_RANGES='173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22'
 HARD_OBSERVATION_MIN_MBPS="3.5"
 HARD_EXCELLENT_MIN_MBPS="6.5"
@@ -469,27 +470,36 @@ speed_from_bps() {
   awk -v bps="$1" 'BEGIN {printf "%.2f", (bps + 0) / 1048576}'
 }
 
+publish_empty_qualification() (
+  local destination="$1" temporary
+  mkdir -p "$(dirname "$destination")"
+  temporary="$(mktemp "$destination.tmp.XXXXXX")"
+  trap 'rm -f -- "$temporary"' EXIT
+  printf '%s\n' "$QUALIFIED_HEADER" > "$temporary"
+  mv -fT "$temporary" "$destination"
+)
+
 refresh_qualified_report() {
   local history_file="$1" qualified_file="$2" minimum="$3" qualified_status="$4" path_mode="$5" error_label="$6"
   local temporary="$qualified_file.tmp.$$" emit_probes="${7:-}" source_age="${CFIP_SIDECAR_EXPORT_MAX_AGE_SECONDS:-172800}"
   [ "$path_mode" != router_reserve_isolated_xray ] || source_age="$RESERVE_SOURCE_MAX_AGE_SECONDS"
-  mkdir -p "$(dirname "$qualified_file")"
   if [ ! -s "$history_file" ]; then
-    printf 'candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode\n' >"$temporary"
-    chmod 600 "$temporary"
-    mv -f "$temporary" "$qualified_file"
-    return 0
+    publish_empty_qualification "$qualified_file"
+    return
   fi
+  mkdir -p "$(dirname "$qualified_file")"
   awk -F '\t' -v required="$CANARY_REQUIRED_DAYS" -v minimum="$minimum" \
       -v min_bytes="$CANARY_MIN_BYTES" -v now="$(date +%s)" \
       -v max_age="$CANARY_QUALIFICATION_MAX_AGE_SECONDS" -v qualified_status="$qualified_status" \
       -v path_mode="$path_mode" -v header="$CANARY_HISTORY_HEADER" -v ranges="$CLOUDFLARE_IPV4_RANGES" \
-      -v source_age="$source_age" -v report="$temporary" -v emit_probes="$emit_probes" '
+      -v source_age="$source_age" -v report="$temporary" -v report_header="$QUALIFIED_HEADER" -v emit_probes="$emit_probes" '
     BEGIN {
       OFS="\t"
       n=split(ranges,cidrs," ")
       for (i=1;i<=n;i++) {
-        split(cidrs[i],cidr,"/"); start[i]=ipv4(cidr[1]); limit[i]=start[i]+2^(32-cidr[2])
+        split(cidrs[i],cidr,"/"); start[i]=ipv4(cidr[1]); size=1
+        for (bit=cidr[2];bit<32;bit++) size*=2
+        limit[i]=start[i]+size
       }
     }
     function ipv4(ip, parts,i,v) {
@@ -560,13 +570,17 @@ refresh_qualified_report() {
       day_avg_sum[key]+=$7+0
       if (!(key in day_latest) || $1 > day_latest[key]) day_latest[key]=$1
       day_export_key=key SUBSEP $3
-      if (!(day_export_key in day_export_seen)) {
-        day_export_seen[day_export_key]=1
-        day_exports[key]++
-      }
+      day_export_seen[day_export_key]=1
+      source_key=ip SUBSEP $3
+      if (!(source_key in first_day) || day<first_day[source_key]) first_day[source_key]=day
     }
     END {
-      print "candidate_ip\tconsecutive_pass_days\tpass_exports\twindow_min_MBps\twindow_avg_MBps\tlast_observed_at\tstatus\tpath_mode" > report
+      print report_header > report
+      # Reprobing one export tomorrow cannot supply an independent business day.
+      for (source_key in first_day) {
+        split(source_key,parts,SUBSEP)
+        day_exports[parts[1] SUBSEP first_day[source_key]]++
+      }
       for (ip in ips) {
         streak=0; streak_min=""; streak_avg_sum=0; streak_rows=0; latest=""
         day=max_day[ip]
@@ -793,7 +807,21 @@ canary_plan() {
 }
 
 refresh_qualification_command() {
+  local staged_lines
   load_config
+  acquire_lock
+  # A published empty export revokes competition eligibility until a nonempty import.
+  # Historical analysis before the first import remains available.
+  if [[ -e "$STAGING_FILE" || -L "$STAGING_FILE" ]]; then
+    [[ -f "$STAGING_FILE" && ! -L "$STAGING_FILE" ]] || die "invalid candidate staging file"
+    staged_lines="$(wc -l < "$STAGING_FILE")"
+    if (( staged_lines <= 1 )); then
+      validate_export_file "$STAGING_FILE"
+      publish_empty_qualification "$CANARY_QUALIFIED_FILE"
+      [ "${1:-}" = --emit-probes ] || printf 'competition_qualified_count=0\n'
+      return 0
+    fi
+  fi
   refresh_competition_qualified "${1:-}"
   [ "${1:-}" != --emit-probes ] || return 0
   awk 'NR > 1 {count++} END {print "competition_qualified_count=" (count + 0)}' "$CANARY_QUALIFIED_FILE"
@@ -922,7 +950,7 @@ validate_export_file() {
     [ -z "${extra:-}" ] || die "candidate row contains extra fields"
     VALIDATED_COUNT=$((VALIDATED_COUNT + 1))
   done < <(tail -n +2 "$source")
-  [ "$VALIDATED_COUNT" -le "$row_limit" ] || die "candidate export exceeds the row limit"
+  [ "$VALIDATED_COUNT" -eq "$((line_count - 1))" ] || die "candidate export row count changed during validation"
   [ -z "$first_epoch" ] || VALIDATED_EPOCH="$first_epoch"
 }
 acquire_lock() {
@@ -931,30 +959,33 @@ acquire_lock() {
   flock -n 9 || die "another candidate gate operation is running"
 }
 
-import_candidates() {
-  local source="${1:-}" temporary report_tmp digest imported_at
+import_candidates() (
+  local source="${1:-}" temporary report_tmp="" digest imported_at
   [ -n "$source" ] || die "import requires a candidate export file"
   load_config
   prepare_dirs
   acquire_lock
-  validate_export_file "$source"
+  [ -f "$source" ] && [ ! -L "$source" ] || die "candidate export must be a regular non-symlink file"
   temporary="$(mktemp "$STAGING_DIR/.sidecar-candidates.XXXXXX")"
+  trap 'rm -f -- "$temporary" "${report_tmp:-}"' EXIT
+  head -c "$((MAX_FILE_BYTES + 1))" "$source" > "$temporary"
+  validate_export_file "$temporary"
   report_tmp="$(mktemp "$STAGING_DIR/.import-report.XXXXXX")"
-  trap 'rm -f "${temporary:-}" "${report_tmp:-}"' RETURN
-  cp "$source" "$temporary"
-  chmod 600 "$temporary"
   digest="$(sha256sum "$temporary" | awk '{print $1}')"
   imported_at="$(date '+%F %T')"
   printf 'imported_at\tsource_export_epoch\tcandidate_count\tsource_sha256\tstatus\n' > "$report_tmp"
   printf '%s\t%s\t%s\t%s\taccepted_staging_only\n' \
     "$imported_at" "$VALIDATED_EPOCH" "$VALIDATED_COUNT" "$digest" >> "$report_tmp"
   chmod 600 "$report_tmp"
-  mv -f "$temporary" "$STAGING_FILE"
-  mv -f "$report_tmp" "$IMPORT_REPORT_FILE"
+  # The deployed sync reads this derived file even when it skips candidate canaries.
+  if [ "$VALIDATED_COUNT" -eq 0 ]; then
+    publish_empty_qualification "$CANARY_QUALIFIED_FILE"
+  fi
+  mv -fT "$temporary" "$STAGING_FILE"
+  mv -fT "$report_tmp" "$IMPORT_REPORT_FILE"
   sync "$STAGING_FILE" "$IMPORT_REPORT_FILE" 2>/dev/null || sync
-  trap - RETURN
   log "candidate import complete: count=$VALIDATED_COUNT; staging only; no PassWall or DNS change"
-}
+)
 
 list_candidates() {
   load_config

@@ -76,6 +76,7 @@ def build(commit):
 
 
 def publish(commit, wire):
+    git("merge-base", "--is-ancestor", commit, "refs/heads/main")
     ssh_dir = Path.home() / ".ssh"
     identity = ssh_dir / "openclaw_ubuntu_20261003"
     known_hosts = ssh_dir / "known_hosts"

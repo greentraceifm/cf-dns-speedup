@@ -6,7 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 commit=1111111111111111111111111111111111111111
 busybox awk 'BEGIN{exit mktime("2026 12 12 00 00 00")<=0}'
-git -C "$repo" --no-replace-objects cat-file blob HEAD:sidecar-auto-sync.sh > "$work/production-sync"
+git -C "$repo" --no-replace-objects cat-file blob \
+  e074e4bf7ea2e15187a384f79078b4caa0c0e7b1:sidecar-auto-sync.sh > "$work/production-sync"
 [[ $(file_sha "$work/production-sync") == "$sync_sha" ]]
 export REAL_FLOCK
 REAL_FLOCK=$(command -v flock)
@@ -43,6 +44,9 @@ mv() {
 ln() {
   busybox ln "$@" || return 1
   if [[ $case_name == term && $2 == "$app_fixture/tools/" ]]; then kill -TERM "$BASHPID"; fi
+  if [[ $case_name == sync_drift && $2 == "$app_fixture/tools/" ]]; then
+    printf '# concurrent change\n' >> "$app_fixture/sidecar-auto-sync.sh"
+  fi
 }
 flock() {
   if [[ $case_name == fake ]]; then return 0; fi
@@ -100,7 +104,7 @@ prepare() {
   done
 }
 
-for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http foreign; do
+for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http sync_drift foreign; do
   prepare
   case $case_name in
     same_probe|preexisting|symlink)
@@ -162,7 +166,13 @@ for case_name in success same_probe empty_history empty_pool missing_history mal
       done
       ;;
   esac
-  [[ $case_name == wrong_sync ]] || cmp "$work/production-sync" "$app_fixture/sidecar-auto-sync.sh"
+  case $case_name in
+    wrong_sync) ;;
+    sync_drift)
+      grep -Fq 'failure_step=after_production_sync_sha' "$fixture/result"
+      [[ $(tail -n 1 "$app_fixture/sidecar-auto-sync.sh") == '# concurrent change' ]];;
+    *) cmp "$work/production-sync" "$app_fixture/sidecar-auto-sync.sh";;
+  esac
   for name in "${lock_names[@]}"; do "$REAL_FLOCK" -n "$fixture/tmp/$name" -c true; done
   [[ -z $(find "$app_fixture" -name '.cfip-release.*') ]]
   printf 'PASS %s (rc=%d)\n' "$case_name" "$rc"
