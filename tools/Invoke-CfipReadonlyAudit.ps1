@@ -391,14 +391,33 @@ for name in auto.greentraceifm.top auto1.greentraceifm.top auto2.greentraceifm.t
     done
     printf '\n'
 done
+# BEGIN HTTP AUDIT
 http_status() {
-    code=$(curl -q -L -sS -o /dev/null --connect-timeout 8 --max-time 15 -w '%{http_code}' "$@" 2>/dev/null) || code=000
-    case "$code" in [1-5][0-9][0-9]) printf '%s\n' "$code" ;; *) echo 000 ;; esac
+    route=$1
+    target=$2
+    shift 2
+    rc=0
+    metrics=$(curl -q -L -sS -o /dev/null --connect-timeout 8 --max-time 15 \
+        -w '%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}' \
+        "$@" "$target" 2>/dev/null) || rc=$?
+    # Keep the existing status line. Only emit numeric fields from the same request.
+    printf '%s\n' "$metrics" | awk -v route="$route" -v url="$target" -v rc="$rc" '
+        NR==1 && NF==6 && $1 ~ /^(000|[1-5][0-9][0-9])$/ {
+            for (i=2;i<=6;i++) if ($i !~ /^[0-9]+[.][0-9]+$/ || length($i)>16) next
+            code=$1
+            detail=sprintf("dns_s=%s tcp_s=%s tls_s=%s first_s=%s total_s=%s",$2,$3,$4,$5,$6)
+        }
+        END {
+            valid=(NR==1 && detail!="")
+            printf "%s_HTTP %s=%s\n",route,url,(valid && rc==0 ? code : "000")
+            printf "HTTP_TIMING route=%s url=%s rc=%d %s\n",route,url,rc,(valid ? detail : "timing=unknown")
+        }'
 }
 for url in https://www.google.com/generate_204 https://www.youtube.com/generate_204; do
-    printf 'DEFAULT_HTTP %s=%s\n' "$url" "$(http_status --noproxy '*' "$url")"
-    printf 'SOCKS_HTTP %s=%s\n' "$url" "$(http_status --noproxy '' --socks5-hostname 127.0.0.1:1070 "$url")"
+    http_status DEFAULT "$url" --noproxy '*'
+    http_status SOCKS "$url" --noproxy '' --socks5-hostname 127.0.0.1:1070
 done
+# END HTTP AUDIT
 '@
 
 $payload = [Convert]::ToBase64String($utf8.GetBytes($remoteAudit.Replace("`r", "")))

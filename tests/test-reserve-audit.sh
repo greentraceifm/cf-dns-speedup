@@ -21,6 +21,7 @@ extract_block() {
 extract_block 'RESERVE AUDIT' > audit.sh
 extract_block 'VM36 SUMMARY' > summary.sh
 extract_block 'DNS LOOKUP' > dns.sh
+extract_block 'HTTP AUDIT' > http.sh
 
 now=1797026400 # 2026-12-12 06:00:00 BJT
 date() { [ "$#" = 1 ] && [ "$1" = +%s ] || exit 1; printf '%s\n' "$now"; }
@@ -286,6 +287,36 @@ dns_check INVALID_ANSWER 'Address: 192.0.2.1'
 for ip in 256.1.1.1 1.2.3.04 1.2.3 1.2.3.4.5 ::1 1.1.1.1:53 '1.2.3.4 PRIVATE' 'PRIVATE'; do
     dns_check INVALID_ANSWER "Name: auto.example.test\nAddress: $ip"
 done
+
+curl() {
+    printf '%s\n' "$*" >> http_calls
+    printf 'PRIVATE_STDERR\n' >&2
+    printf '%b' "$receipt"
+    return "$curl_rc"
+}
+http_check() {
+    receipt=$1 curl_rc=$2
+    : > http_calls
+    . ./http.sh > output 2> errors
+    [ ! -s errors ] && [ "$(wc -l < http_calls)" = 4 ] && [ "$(wc -l < output)" = 8 ] || exit 1
+    for host in www.google.com www.youtube.com; do
+        for method in DEFAULT SOCKS; do
+            url="https://$host/generate_204"
+            grep -Fxq "${method}_HTTP $url=$3" output || exit 1
+            grep -Fxq "HTTP_TIMING route=$method url=$url rc=$2 $4" output || exit 1
+        done
+    done
+    passed=$((passed+1))
+}
+times='dns_s=0.02 tcp_s=0.08 tls_s=1.14 first_s=1.23 total_s=1.24'
+http_check '204 0.02 0.08 1.14 1.23 1.24' 0 204 "$times"
+http_check '503 0.02 0.08 1.14 1.23 1.24' 0 503 "$times"
+http_check '204 0.02 0.08 1.14 1.23 1.24' 28 000 "$times"
+http_check '000 0.00 0.00 0.00 0.00 8.00' 6 000 'dns_s=0.00 tcp_s=0.00 tls_s=0.00 first_s=0.00 total_s=8.00'
+http_check '204 0.02 0.08 1.14 1.23 PRIVATE' 0 000 'timing=unknown'
+http_check '204 0.02 0.08 1.14 1.23 1.24\nPRIVATE' 0 000 'timing=unknown'
+http_check '' 127 000 'timing=unknown'
+unset -f curl
 
 # Run the complete summary against private fixtures and fake process/cron output.
 baseline
