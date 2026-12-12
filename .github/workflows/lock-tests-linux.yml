@@ -67,6 +67,8 @@ jobs:
             python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 \
             python -B /lab/test.py
           install -m 0555 "$lab/xray" "$RUNNER_TEMP/cfip-generator-xray"
+          python3 -B tests/test-passwall-generator-fullsystem.py --test-guard \
+            python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
       - name: Rehearse stock PassWall generation and withdrawal offline
         shell: bash
