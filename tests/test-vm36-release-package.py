@@ -83,6 +83,7 @@ class BaselineSelection(unittest.TestCase):
     def setUp(self):
         self.old = {name: f"# installed {name}\n".encode() for name in deploy.FILES}
         self.new = {name: f"# selected {name}\n".encode() for name in (*deploy.FILES, deploy.DRIVER)}
+        self.new[deploy.DRIVER] = (root / deploy.DRIVER).read_bytes().replace(b"\r\n", b"\n")
         self.old[deploy.SYNC] = self.new[deploy.SYNC] = b"# protected sync\n"
         self.pins = {name: hashlib.sha256(self.old[name]).hexdigest() for name in deploy.FILES}
         objects = {self.baseline: self.old, self.target: self.new,
@@ -114,6 +115,16 @@ class BaselineSelection(unittest.TestCase):
         manifest, _, wire = default
         self.assertIn(f"{deploy.FILES[-1]}\tabsent\t", manifest)
         self.assertEqual(wire.splitlines()[-1], f'bash "$stage/transaction.sh" "$stage" {self.target}'.encode())
+
+    def test_unsupported_driver_stops_before_transport(self):
+        changed = self.new[deploy.DRIVER] + b"# unreviewed change\n"
+        with (patch.dict(self.new, {deploy.DRIVER: changed}),
+              patch.object(sys, "argv", ["deploy_vm36", self.target, "--baseline", self.baseline,
+                                         "--publish-approved-commit", self.target]),
+              patch.object(deploy, "publish") as publish):
+            with self.assertRaisesRegex(ValueError, "driver is not verified"):
+                deploy.main()
+            publish.assert_not_called()
 
     def test_only_exact_baselines_and_descendants(self):
         for invalid in ("", "HEAD", self.target, self.baseline[:7], self.baseline.upper()):

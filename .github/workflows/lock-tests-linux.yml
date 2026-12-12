@@ -117,17 +117,25 @@ jobs:
         run: |
           set -Eeuo pipefail
           baseline=e074e4bf7ea2e15187a384f79078b4caa0c0e7b1
+          accepted=6234e8782ae3b7cd637bd66e7c71c3f929e90c5e
+          current=ad9de7372bafd3c23d5ea2a7713a4e73ac26439f
+          previous=892399596ede1d6b864ca999a6eb35b7784fc274
           target=$(git rev-parse HEAD)
-          old_sync=$(git --no-replace-objects rev-parse "$baseline:sidecar-auto-sync.sh")
           target_sync=$(git --no-replace-objects ls-tree --format='%(objectname)' "$target" -- sidecar-auto-sync.sh)
-          if [[ $old_sync == "$target_sync" ]]; then
-            python3 -B tools/deploy_vm36.py "$target"
-            python3 -B tools/deploy_vm36.py "$target" --baseline ad9de7372bafd3c23d5ea2a7713a4e73ac26439f
-          else
-            rc=0
-            reason=$(python3 -B tools/deploy_vm36.py "$target" 2>&1) || rc=$?
-            [[ $rc == 1 && $reason == 'target commit must retain sidecar-auto-sync.sh from the production baseline' ]]
-          fi
+          for installed in "$baseline" "$accepted" "$current"; do
+            old_sync=$(git --no-replace-objects rev-parse "$installed:sidecar-auto-sync.sh")
+            if [[ $old_sync == "$target_sync" ]]; then
+              python3 -B tools/deploy_vm36.py "$target" --baseline "$installed"
+            else
+              rc=0
+              reason=$(python3 -B tools/deploy_vm36.py "$target" --baseline "$installed" 2>&1) || rc=$?
+              [[ $rc == 1 && $reason == 'target commit must retain sidecar-auto-sync.sh from the production baseline' ]]
+            fi
+          done
+          python3 -B tools/deploy_vm36.py "$previous" --baseline "$accepted"
+          rc=0
+          reason=$(python3 -B tools/deploy_vm36.py "$previous" --baseline "$current" 2>&1) || rc=$?
+          [[ $rc == 1 && $reason == 'target transaction driver is not verified for the selected production baseline' ]]
 
       - name: Run nested sidecar lock bridge test
         shell: bash

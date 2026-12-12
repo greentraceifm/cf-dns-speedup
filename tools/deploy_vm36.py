@@ -29,6 +29,12 @@ FILES = (
     "tools/vm36-paired-probe.sh",
 )
 DRIVER = "tools/vm36-release-transaction.sh"
+# Only reviewed transaction implementations may receive a third (baseline) argument.
+# Never execute the target commit's shell code to discover its capabilities.
+DRIVER_BASELINES = {
+    "0d0136d4760a29832276f54794ead4ed428df5aa2a65b3b8952e058a5339f620": (ACCEPTED_BASE,),
+    "26ac7d3ffd55df15234f228a2c56cb3cedc8edb522c8d64c8512ac80231bb511": (ACCEPTED_BASE, CURRENT_BASE),
+}
 SYNC = "sidecar-auto-sync.sh"
 HOP = "ubuntu@192.168.1.140"
 ENTRY = "/home/ubuntu/.openclaw/tools/cfip-vm36-ssh.sh"
@@ -78,6 +84,9 @@ def build(commit, baseline=None):
     driver = blob(commit, DRIVER)
     if not driver or b"\r" in driver or b"\0" in driver:
         raise ValueError(f"missing or non-LF transaction driver in target commit: {DRIVER}")
+    driver_sha = hashlib.sha256(driver).hexdigest()
+    if baseline != BASE and baseline not in DRIVER_BASELINES.get(driver_sha, ()):
+        raise ValueError("target transaction driver is not verified for the selected production baseline")
     payload["transaction.sh"] = driver
     lines = [
         "set -eu", "umask 077", 'test "$(id -u)" = 0',
@@ -94,7 +103,7 @@ def build(commit, baseline=None):
     # Historical target drivers accept exactly two arguments for the original baseline.
     selector = "" if baseline == BASE else f" {baseline}"
     lines.append(f'bash "$stage/transaction.sh" "$stage" {commit}{selector}')
-    return "".join(manifest), hashlib.sha256(driver).hexdigest(), ("\n".join(lines) + "\n").encode()
+    return "".join(manifest), driver_sha, ("\n".join(lines) + "\n").encode()
 
 
 def publish(commit, wire):
