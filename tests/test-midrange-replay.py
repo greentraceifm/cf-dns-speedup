@@ -19,6 +19,7 @@ OBS = ROOT / "tests/fixtures/midrange-sidecar-20261208-12.tsv"
 SLOTS = ROOT / "tests/fixtures/midrange-slots-before-sync-20261208-12.tsv"
 DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-sanitized.txt"
 SLOW_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1630-sanitized.txt"
+DISCOVERY_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1744-sanitized.txt"
 DRILL_IP = "104.17.142.200"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
@@ -143,6 +144,24 @@ class MidrangeReplay(unittest.TestCase):
         self.assertIn(str(candidate), ips(plans[-2]))
         self.assertEqual(ips(plans[-1]), [DRILL_IP, "162.159.131.3", None])
         self.assertEqual(plans[-1]["queue"][0]["verified_probe_days"], [day(4)])
+        self.assertEqual(plans[-1]["three_verified_days"], [])
+        self.assertEqual(plans[-1]["isolated_pending_review"], [])
+
+    def test_dec12_full_queue_only_earns_two_first_days(self):
+        cycles, slots = supply.read_cycles(OBS), supply.read_slots(SLOTS)
+        later = date.fromisoformat(day(5))
+        # Freeze the Dec 12 post-sync slots for a simulated next decision.
+        slots[later] = {supply.IPv4Address(ip) for ip in (
+            "162.159.237.251", "104.26.1.38", "104.17.129.81", "104.21.37.100", "104.17.131.246")}
+        results = {}
+        for path in (DRILL, SLOW_DRILL, DISCOVERY_DRILL):
+            supply.add_drill(results, path, later)
+        plans = list(supply.shadow_queues(cycles, slots, results))
+        self.assertEqual(plans[:-1], list(supply.shadow_queues(cycles, slots, {}))[:-1])
+        self.assertEqual(ips(plans[-2]), [DRILL_IP, "104.26.14.168", "162.159.131.3"])
+        self.assertEqual(ips(plans[-1]), ["162.159.131.3", DRILL_IP, None])
+        self.assertEqual([r["verified_probe_days"] for r in plans[-1]["queue"][:2]], [[day(4)]] * 2)
+        self.assertEqual(plans[-1]["planned_bytes"], 4 * FULL)
         self.assertEqual(plans[-1]["three_verified_days"], [])
         self.assertEqual(plans[-1]["isolated_pending_review"], [])
 
@@ -279,6 +298,19 @@ class MidrangeReplay(unittest.TestCase):
         # Fractional carry into the second control pushes ABBA from 300 to 300.9 s.
         self.assertFalse(self.drill_result(self.synthetic_drill(
             [5, 90, 5, 4.9, 90, 5], offsets=[0, 10, 125, 216, 220, 350])).passed)
+
+    def test_normal_drill_cannot_credit_a_delayed_pair_under_group_budget(self):
+        for seconds in (3, 5):
+            def load(offsets):
+                return self.drill_result(self.synthetic_drill(
+                    [5, 5, seconds, seconds, 5, 5], marked=False, offsets=offsets))
+
+            boundary = load([0, 10, 130 - seconds, 140, 255, 265])
+            self.assertTrue(boundary.passed if seconds == 5 else boundary.review_minimum is not None)
+            for offsets in ([0, 10, 131 - seconds, 140, 255, 265],
+                            [0, 10, 130 - seconds, 140, 256, 265]):
+                with self.subTest(seconds=seconds, offsets=offsets):
+                    self.assertEqual(load(offsets), supply.Result(date.fromisoformat(day(5)), False))
 
     def test_low_speed_mode_preserves_legacy_and_comparison_windows(self):
         def load(durations, **kwargs):

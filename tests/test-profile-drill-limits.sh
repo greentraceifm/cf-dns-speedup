@@ -18,6 +18,15 @@ drill_limits --measure-low-speed
 [[ $leg_seconds == 90 && $group_seconds == 600 && $timing == ' timing=low_speed_v1' ]] || fail slow_limits
 if drill_limits --measure-unknown; then fail unknown_mode; fi
 
+[[ $(drill_transfer_phases 1.300000 1.650000 5.650000) == \
+  'tls_ready_s=1.300000 ttfb_s=1.650000 after_tls_s=0.350000 response_s=4.000000 response_MiBps=5.000' ]] ||
+  fail transfer_phases
+for first in unknown '' 0.000000 1.200000 5.650000 5.700000; do
+  [[ $(drill_transfer_phases 1.300000 "$first" 5.650000) == phases=unknown ]] || fail invalid_first_byte
+done
+[[ $(drill_transfer_phases 0.000000 1.000000 2.000000) == phases=unknown ]] || fail missing_tls
+[[ $(drill_transfer_phases 1.000000 1.000000 nan) == phases=unknown ]] || fail invalid_total
+
 midnight=$((20000 * 86400 - 28800))
 cutoff=$((midnight + 255 * 60))
 for minute in 254 305 900; do

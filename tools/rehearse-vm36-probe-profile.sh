@@ -497,6 +497,22 @@ drill_current_result() {
   fi
 }
 
+# Keep timings separate from the six-leg receipt. time_appconnect includes
+# SOCKS setup. The response interval starts at the first header byte.
+drill_transfer_phases() {
+  awk -v tls="$1" -v first="$2" -v total="$3" '
+    function duration(s) {return s ~ /^[0-9]+[.][0-9]+$/ && length(s)<=12}
+    BEGIN {
+      if (!duration(tls) || !duration(first) || !duration(total) ||
+          tls+0<=0 || tls+0>first+0 || first+0>=total+0) {
+        print "phases=unknown"
+        exit
+      }
+      printf "tls_ready_s=%s ttfb_s=%s after_tls_s=%.6f response_s=%.6f response_MiBps=%.3f\n",
+             tls,first,first-tls,total-first,20/(total-first)
+    }'
+}
+
 drill_finish() {
   local slot resolver answer digest
   drill_cleanup || die "private file cleanup failed"
@@ -679,7 +695,7 @@ if [[ -n $measure ]]; then
     drill_exec_child curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
       --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time "$budget" \
       --limit-rate 12M --max-filesize 20971520 -H 'Accept-Encoding: identity' -o "$tmp/body" \
-      -w '%{http_code} %{size_download} %{time_total} %{local_port}\n' \
+      -w '%{http_code} %{size_download} %{time_total} %{local_port} %{time_appconnect} %{time_starttransfer}\n' \
       'https://greentrace-speedtest.pages.dev/20mb.bin' >"$tmp/metrics" &
     curl_pid=$!
     drill_stat "$curl_pid" || die "download exited before registration"
@@ -730,7 +746,7 @@ if [[ -n $measure ]]; then
     done
     rc=0; wait "$curl_pid" || rc=$?; curl_pid=""
     drill_require_time
-    read -r http bytes elapsed local_port <"$tmp/metrics" || die "missing curl metrics"
+    read -r http bytes elapsed local_port tls_ready first_byte <"$tmp/metrics" || die "missing curl metrics"
     if [[ $port == 1070 ]]; then
       corroboration=$(drill_current_result)
     elif [[ -n $cl && $cl == "127.0.0.1:$local_port" ]]; then peer="$expected:443"; fi
@@ -746,6 +762,8 @@ if [[ -n $measure ]]; then
     rate=$(awk -v t="$elapsed" -v limit="$budget" 'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",20/t}')
     [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
     if [[ $port != 1070 ]]; then tuple=redacted; fi
+    printf 'leg=%d mode=%s %s\n' "$((completed_legs+1))" "$mode" \
+      "$(drill_transfer_phases "$tls_ready" "$first_byte" "$elapsed")" >&2
     printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \
       "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha" "$corroboration"
     completed_legs=$((completed_legs+1))

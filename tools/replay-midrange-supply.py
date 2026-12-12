@@ -236,8 +236,8 @@ def add_drill(results, path, available):
         raise ValueError("invalid VM36 drill window, visibility or duplicate result")
     # Extra time for the two ordinary downloads does not extend comparison
     # windows. A slow diagnostic alone cannot earn a shadow follow-up day.
-    comparable = not receipt[3] or (ends[4] - times[1] <= 300 and
-                                    ends[2] - times[1] <= 120 and ends[4] - times[3] <= 120)
+    comparable = (ends[4] - times[1] <= 300 and
+                  ends[2] - times[1] <= 120 and ends[4] - times[3] <= 120)
     minimum = min(rates)
     results.setdefault(day, {})[ip] = Result(
         available, comparable and MINIMUM <= minimum < EXCELLENT,
@@ -392,7 +392,7 @@ finish shadow follow-up. Plans and Sidecar observations alone earn zero days.
 --drill FILE YYYY-MM-DD adds the six sample lines and final PASS receipt from
 rehearse-vm36-probe-profile.sh --measure-isolated (35 s per leg, 300 s total)
 or --measure-low-speed (90 s per leg, 600 s total, timing=low_speed_v1).
-Slow-mode credit requires each isolated pair within 120 s and ABBA within
+Both modes require each isolated pair within 120 s and ABBA within
 300 s. Ordinary legs with unknown peer and local may append
 corroborated_peer=<auto_A_record>:443 socket_delta=1 after the body digest.
 This and legacy production_socks_1070_delta are diagnostic only.
