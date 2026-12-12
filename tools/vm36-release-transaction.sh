@@ -10,6 +10,12 @@ accepted_old=(
   fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4
   aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348
 )
+current_base=ad9de7372bafd3c23d5ea2a7713a4e73ac26439f
+current_old=(
+  190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3
+  fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4
+  aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348
+)
 sync_sha=dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e
 lock_names=(cfip-sidecar-auto-sync.lock cfip-candidate-gate.lock cf-dns-speedup.lock cf-dns-speedup-passwall-node-observe.lock)
 
@@ -228,7 +234,13 @@ release() (
   local step=manifest backup='' made_tools=0 i fd name old_sha new_sha extra path dir actual tmp leaf
   local -a old=() new=() prior=() temps=() armed=() fds=()
   [[ $commit =~ ^[0-9a-f]{40}$ && -d $app && ! -L $app && ! -L $app/tools ]]
-  [[ $baseline == "$legacy_base" || $baseline == "$accepted_base" ]]
+  local -a pins=()
+  case $baseline in
+    "$legacy_base") ;;
+    "$accepted_base") pins=("${accepted_old[@]}");;
+    "$current_base") pins=("${current_old[@]}");;
+    *) return 1;;
+  esac
   [[ ! -e $app/tools || -d $app/tools ]]
   trap finish_release EXIT
   trap 'exit 129' HUP
@@ -237,8 +249,8 @@ release() (
   while IFS=$'\t' read -r name old_sha new_sha extra; do
     i=${#old[@]}
     [[ $name == "${files[i]:-INVALID}" && $new_sha =~ ^[0-9a-f]{64}$ && -z $extra ]]
-    if [[ $baseline == "$accepted_base" ]]; then
-      [[ $old_sha == "${accepted_old[i]}" ]]
+    if [[ $baseline != "$legacy_base" ]]; then
+      [[ $old_sha == "${pins[i]}" ]]
     elif [[ $name == tools/vm36-paired-probe.sh ]]; then
       [[ $old_sha == absent ]]
     else

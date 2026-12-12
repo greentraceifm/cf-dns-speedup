@@ -6,6 +6,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 commit=1111111111111111111111111111111111111111
 driver="$repo/tools/vm36-release-transaction.sh"
+if [[ ${1-} == --current-baseline ]]; then
+  accepted_base=$current_base
+  accepted_old=("${current_old[@]}")
+  shift
+fi
 busybox awk 'BEGIN{exit mktime("2026 12 12 00 00 00")<=0}'
 fixture_blob() {
   local name=$1 expected=$2

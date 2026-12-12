@@ -17,6 +17,11 @@ ACCEPTED_OLD = {
     "router-candidate-gate.sh": "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4",
     "tools/vm36-paired-probe.sh": "aac6a3454d13e53c122d206254ce46d49e81658bcf3f8b9acfebf0b67a10d348",
 }
+CURRENT_BASE = "ad9de7372bafd3c23d5ea2a7713a4e73ac26439f"
+CURRENT_OLD = {
+    **ACCEPTED_OLD,
+    "cf-dns-speedup.sh": "190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3",
+}
 SYNC_SHA256 = "dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e"
 FILES = (
     "cf-dns-speedup.sh",
@@ -47,7 +52,7 @@ def blob(commit, name):
 def build(commit, baseline=None):
     if baseline is None:
         baseline = BASE
-    if baseline not in (BASE, ACCEPTED_BASE):
+    if baseline not in (BASE, ACCEPTED_BASE, CURRENT_BASE):
         raise ValueError("unknown production baseline")
     if not re.fullmatch("[0-9a-f]{40}", commit) or git("cat-file", "-t", commit) != b"commit\n":
         raise ValueError("a full lowercase commit object ID is required")
@@ -58,13 +63,14 @@ def build(commit, baseline=None):
         raise ValueError(f"target commit must retain {SYNC} from the production baseline")
     manifest = []
     payload = {}
+    pins = {ACCEPTED_BASE: ACCEPTED_OLD, CURRENT_BASE: CURRENT_OLD}.get(baseline)
     for name in FILES:
         old = blob(baseline, name)
         new = blob(commit, name)
         if (old is None) != (baseline == BASE and name == FILES[-1]) or not new or b"\r" in new or b"\0" in new:
             raise ValueError(f"unexpected baseline or missing/non-LF release script: {name}")
         old_sha = hashlib.sha256(old).hexdigest() if old is not None else "absent"
-        if baseline == ACCEPTED_BASE and old_sha != ACCEPTED_OLD[name]:
+        if pins is not None and old_sha != pins[name]:
             raise ValueError(f"accepted baseline SHA-256 mismatch for {name}")
         manifest.append(f"{name}\t{old_sha}\t{hashlib.sha256(new).hexdigest()}\n")
         payload["release/" + name] = new
@@ -123,7 +129,7 @@ def publish(commit, wire):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("commit", help="full target commit (default action is offline)")
-    parser.add_argument("--baseline", choices=(BASE, ACCEPTED_BASE), default=BASE,
+    parser.add_argument("--baseline", choices=(BASE, ACCEPTED_BASE, CURRENT_BASE), default=BASE,
                         help="exact installed production commit (default: %(default)s)")
     parser.add_argument("--publish-approved-commit", metavar="SHA", help="explicit main-thread green commit")
     args = parser.parse_args()

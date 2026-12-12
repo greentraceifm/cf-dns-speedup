@@ -107,6 +107,7 @@ jobs:
           bash tests/test-stable-supply-audit.sh
           python3 -B tests/test-vm36-release-package.py
           bash tests/test-vm36-release.sh
+          bash tests/test-vm36-release.sh --current-baseline
           git diff --exit-code HEAD -- cf-dns-speedup.sh router-candidate-gate.sh sidecar-auto-sync.sh tools/vm36-paired-probe.sh
           sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
             unshare --net -- bash tests/test-router-canary-mock.sh --production-sync
@@ -121,6 +122,7 @@ jobs:
           target_sync=$(git --no-replace-objects ls-tree --format='%(objectname)' "$target" -- sidecar-auto-sync.sh)
           if [[ $old_sync == "$target_sync" ]]; then
             python3 -B tools/deploy_vm36.py "$target"
+            python3 -B tools/deploy_vm36.py "$target" --baseline ad9de7372bafd3c23d5ea2a7713a4e73ac26439f
           else
             rc=0
             reason=$(python3 -B tools/deploy_vm36.py "$target" 2>&1) || rc=$?
