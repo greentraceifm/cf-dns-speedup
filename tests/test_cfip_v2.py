@@ -1,0 +1,164 @@
+import csv
+import json
+from datetime import datetime
+from pathlib import Path
+import tempfile
+import unittest
+
+from test_replay_emergency_decision import NOW, PROFILE, cycle, pair, streak
+import cfip_v2_shadow as v2
+from cfip_v2_shadow import inventory as inv
+
+
+SLOTS = {name: f"192.0.2.{n}" for n, name in enumerate(v2.replay.slot_names("auto"), 1)}
+IP = "104.17.1.1"
+
+
+def write_table(file, fields, rows):
+    with file.open("w", encoding="utf8", newline="") as stream:
+        writer = csv.DictWriter(stream, fields, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+class TestV2(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.source = self.path / "source"
+        self.formal = self.path / "formal"
+        self.reserve = self.path / "reserve"
+        self.formal.write_bytes(b"formal")
+        self.reserve.write_bytes(b"reserve")
+
+    def manifest(self, rates, now=NOW, **override):
+        stamp = datetime.fromtimestamp(now)
+        rows = []
+        for n, rate in enumerate(rates, 1):
+            values = [stamp.strftime("%Y-%m-%d %H:%M:%S"), f"104.17.1.{n}", 10,
+                      rate, rate, rate, rate, 200, 200, 20971520, 20971520, "observation"]
+            rows.append({**dict(zip(inv.reserve["SOURCE_FIELDS"], values)), **override})
+        write_table(self.source, inv.reserve["SOURCE_FIELDS"], rows)
+        return inv.make(self.source, stamp.strftime("%Y%m%d-%H%M%S"), self.formal, self.reserve, now)
+
+    def test_grades_and_cap(self):
+        m = self.manifest([2, 3.5, 4, 6.5, 1.9])
+        result = v2.pool([m], SLOTS, NOW)
+        self.assertEqual([r["tier"] for r in result["retained"]], list("SABC"))
+        self.assertEqual(result["observations"]["below_floor"], 1)
+        self.assertEqual(result["hot"], [])
+        self.assertEqual(len(v2.pool([self.manifest([4] * 30)], SLOTS, NOW)["retained"]), 25)
+
+    def test_verify_and_publish_once(self):
+        m = self.manifest([4] * 12)
+        dest = self.path / "manifest"
+        inv.save(dest, m)
+        with self.assertRaises(FileExistsError):
+            inv.save(dest, m)
+        self.assertEqual(len(v2.pool([json.loads(dest.read_bytes())], SLOTS, NOW)["retained"]), 12)
+        self.reserve.write_bytes(b"other")
+        with self.assertRaises(ValueError):
+            inv.verify(m, NOW, formal=self.formal, emergency=self.reserve)
+        with self.assertRaises(ValueError):
+            v2.pool([m, m], SLOTS, NOW)
+        altered = dict(m, cycle="20200101-100000")
+        del altered["sha256"]
+        altered["sha256"] = inv.digest(inv.encode(altered))
+        with self.assertRaises(ValueError):
+            inv.verify(altered, NOW)
+        m["rows"][0]["bytes2"] = "1"
+        with self.assertRaises(ValueError):
+            inv.verify(m, NOW)
+
+    def test_failure_overrides_history_and_empty_never_renews(self):
+        old = self.manifest([7], NOW - 600)
+        for key in (dict(bytes1=0), dict(http2=500), dict(status="failed")):
+            bad = self.manifest([7], **key)
+            self.assertFalse(v2.pool([old, bad], SLOTS, NOW, [IP])["retained"])
+        self.assertFalse(v2.pool([old, self.manifest([])], SLOTS, NOW, [IP])["hot"])
+        self.assertFalse(v2.pool([old], SLOTS, NOW + 21601, [IP])["hot"])
+        self.assertFalse(v2.pool([old], SLOTS, NOW + 2 * v2.DAY)["retained"])
+        self.assertFalse(v2.pool([old], dict(SLOTS, auto=IP), NOW)["retained"])
+        with self.assertRaises(ValueError):
+            v2.pool([old], dict(SLOTS, auto=SLOTS["auto1"]), NOW)
+
+    def test_hot_capacity(self):
+        m = self.manifest([7] * 6)
+        for n in (0, 1, 3, 5, 6):
+            ips = [r["candidate_ip"] for r in m["rows"]][:n]
+            self.assertEqual(len(v2.pool([m], SLOTS, NOW, ips)["hot"]), min(n, 5))
+
+    def test_fresh_and_verified_survive_capacity(self):
+        old = self.manifest([8] * 25, NOW - v2.DAY)
+        ip = "104.17.1.26"
+        fresh = self.manifest([4], candidate_ip=ip)
+        self.assertEqual(v2.pool([old, fresh], SLOTS, NOW)["available"], [ip])
+        many = self.manifest([8] * 25 + [7])
+        initial = v2.pool([many], SLOTS, NOW)
+        self.assertNotIn(ip, initial["available"])
+        history = [cycle(day, ip, "7") for day in (NOW - v2.DAY, NOW)]
+        decision = v2.compare(initial, SLOTS, NOW, pair("hot", NOW, ip, "7"), history, PROFILE)["v2"]
+        self.assertEqual(v2.pool([many], SLOTS, NOW, decision["high"])["hot"], [ip])
+
+    def test_gate_from_empty_history(self):
+        m = self.manifest([7] * 5)
+        pool = v2.pool([m], SLOTS, NOW)
+        for n in (0, 1, 3, 5):
+            ips = [r["candidate_ip"] for r in m["rows"]][:n]
+            pairs = [leg for i, ip in enumerate(ips) for leg in pair(f"hot-{i}", NOW-i*60, ip, "7")]
+            history = [cycle(day, ip, "7") for day in (NOW-86400, NOW) for ip in ips]
+            decision = v2.compare(pool, SLOTS, NOW, pairs, history, PROFILE)["v2"]
+            self.assertEqual(set(v2.pool([m], SLOTS, NOW, decision["high"])["hot"]), set(ips))
+
+    def test_shared_upstream_and_other_slot(self):
+        pool = v2.pool([self.manifest([4])], SLOTS, NOW)
+        rows = streak(ip=IP, current=SLOTS["auto3"])
+        self.assertEqual(v2.compare(pool, SLOTS, NOW, rows, [], PROFILE, "auto3")["v2"]["action"], "plan_enter")
+        rows.extend(pair("second", NOW-60, "104.17.1.2"))
+        result = v2.compare(pool, SLOTS, NOW, rows, [], PROFILE, "auto3")["v2"]
+        self.assertEqual((result["action"], result["reason"]), ("hold", "check_shared_upstream"))
+
+    def test_shadow_download_budget(self):
+        day = v2.day_budget(5)
+        self.assertEqual(day["planned"], dict(health=1440, screen=240, hot=120, peak_pair=5))
+        self.assertLess(day["bytes"], v2.LIMIT)
+        self.assertEqual(v2.day_budget(5, used=v2.LIMIT)["planned"], {})
+        self.assertEqual(v2.day_budget(5, busy=[0])["skipped"]["busy"], 15)
+
+    def test_evidence_and_gain_comparison(self):
+        pairs, cycles, trust = (self.path / name for name in ("pairs", "cycles", "trust"))
+        write_table(cycles, v2.replay.CYCLE_FIELDS, [])
+        pool = v2.pool([self.manifest([4])], SLOTS, NOW)
+        for speed, body, reference, v2_action in (
+                ("2", v2.BODY, "hold", "plan_enter"), ("4", v2.BODY, "plan_enter", "plan_enter"),
+                ("2", "0" * 64, "hold", "hold")):
+            rows = streak(ip=IP, old_speed="0.52", speed=speed)
+            for i, row in enumerate(rows):
+                row.update(target=v2.OBJECT, protocol="https/http1.1", body_sha256=body, peer_port=443,
+                           outbound_local=f"192.0.2.33:{11000+i}")
+            write_table(pairs, list(rows[0]), rows)
+            trust.write_bytes(inv.encode(dict(source="vm36_production_forwarding", path_id=PROFILE[0],
+                             profile_sha256=PROFILE[1], cycles_sha256=inv.digest(cycles.read_bytes()),
+                             evidence_sha256=inv.digest(pairs.read_bytes()))))
+            evidence = v2.load_evidence(pairs, cycles, trust, NOW)
+            result = v2.compare(pool, SLOTS, NOW, *evidence)
+            self.assertEqual(result["reference"]["action"], reference)
+            self.assertEqual(result["v2"]["action"], v2_action)
+            empty = v2.pool([self.manifest([4], NOW-10), self.manifest([])], SLOTS, NOW)
+            self.assertTrue(empty["retained"])
+            self.assertEqual(v2.compare(empty, SLOTS, NOW, *evidence)["v2"]["action"], "hold")
+        duplicate = dict(rows[-1], task_id="other", connection_id="other", peer_connection_id="other")
+        write_table(pairs, list(rows[0]), rows + [duplicate])
+        binding = json.loads(trust.read_bytes())
+        binding["evidence_sha256"] = inv.digest(pairs.read_bytes())
+        trust.write_bytes(inv.encode(binding))
+        with self.assertRaisesRegex(ValueError, "ambiguous outbound"):
+            v2.load_evidence(pairs, cycles, trust, NOW)
+        cycles.write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            v2.load_evidence(pairs, cycles, trust, NOW)
+
+
+if __name__ == "__main__":
+    unittest.main()

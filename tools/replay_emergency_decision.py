@@ -420,13 +420,15 @@ class Policy:
     max_gap: int = 1800
     pair_window: int = 120
     cooldown: int = 7200
+    include_midrange: int = 0
 
     @classmethod
     def load(cls, values):
         p = cls(**{k: Fraction(str(v)) if k in {"degraded_below", "min_gain", "min_ratio"} else uint(v)
                    for k, v in values.items()})
         if not (0 < p.degraded_below <= 2 and p.min_gain > 0 and p.min_ratio > 1
-                and 0 < p.pair_window <= p.min_span <= p.max_gap <= TTL and p.cooldown > 0):
+                and 0 < p.pair_window <= p.min_span <= p.max_gap <= TTL and p.cooldown > 0
+                and p.include_midrange in (0, 1)):
             raise ValueError("invalid offline policy")
         return p
 
@@ -470,7 +472,7 @@ def simulate(slots, target, desired, outcome):
     return "rolled_back"
 
 
-def replay(scenario, rows, cycles, *, trusted_profile=None):
+def replay(scenario, rows, cycles, *, trusted_profile=None, available=None):
     policy = Policy.load(scenario["policy"])
     target = scenario["target"]
     names = slot_names(target)
@@ -505,8 +507,11 @@ def replay(scenario, rows, cycles, *, trusted_profile=None):
         pairs, real = paired_history([] if untrusted else visible, now, policy.pair_window)
         high, counts = stable_gate(champion_history(cycles, now), real, slots, target, now,
                                    trusted_profile=trusted_profile)
+        if available is not None:
+            high = [ip for ip in high if ip in available]
         result.update(final=len(high), high=high, gate=counts)
-        options = sustained(pairs, current, lambda ip: ip not in slots.values(), now, policy, used, since)
+        options = sustained(pairs, current, lambda ip: ip not in slots.values()
+                            and (available is None or ip in available), now, policy, used, since)
         if blocked or (active and active[1] != current):
             blocked = blocked or "active_slot_changed"
             result["reason"] = blocked
@@ -521,7 +526,8 @@ def replay(scenario, rows, cycles, *, trusted_profile=None):
                     good = (ip in high or ip == active[0]) and all(
                         p.candidate_rate >= Fraction("6.5") and p.candidate_rate > p.current_rate for p in (a, b))
                 else:
-                    good = all(p.current_rate < policy.degraded_below and 2 <= p.candidate_rate < Fraction("3.5")
+                    good = all(p.current_rate < policy.degraded_below and 2 <= p.candidate_rate
+                               and (policy.include_midrange or p.candidate_rate < Fraction("3.5"))
                                and p.candidate_rate - p.current_rate >= policy.min_gain
                                and p.candidate_rate >= p.current_rate * policy.min_ratio for p in (a, b))
                     # The control may also have been probed against another

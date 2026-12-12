@@ -2823,10 +2823,23 @@ record_type_for_ip() {
   esac
 }
 
-cf_api() {
+cf_api() (
   local method="$1"
   local url="$2"
   local data="${3:-}"
+  if [ "$method" != GET ]; then
+    local lock="$APP_DIR/dns-write.lock"
+    [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || return 1
+    exec 7>>"$lock" || return 1
+    flock -n 7 || return 1
+    local marker
+    for marker in "$APP_DIR/dns-write.stop" "$APP_DIR/dns-write.pending" "$APP_DIR/dns-write.owner"; do
+      if [ -e "$marker" ] || [ -L "$marker" ]; then
+        echo "DNS writes suspended: ${marker##*/}" >&2
+        return 1
+      fi
+    done
+  fi
   if [ -n "$data" ]; then
     curl -sS --connect-timeout 10 --max-time 30 \
       -X "$method" "$url" \
@@ -2839,7 +2852,7 @@ cf_api() {
       -H "Authorization: Bearer $CF_API_TOKEN" \
       -H "Content-Type: application/json"
   fi
-}
+)
 
 delete_dns_records_by_name() {
   local name="$1"
