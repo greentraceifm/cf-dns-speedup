@@ -3,6 +3,13 @@ set -Eeuo pipefail
 umask 077
 
 files=(cf-dns-speedup.sh router-candidate-gate.sh tools/vm36-paired-probe.sh)
+legacy_base=e074e4bf7ea2e15187a384f79078b4caa0c0e7b1
+accepted_base=78c7d6b9b34cf40e4ce8490e1795d1394f00c0cc
+accepted_old=(
+  7c7c077d0410ee0bfbcc59e81ffab285582cba52b46bfea4e123c291447e094b
+  fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4
+  aee902ccb944d21dd4f8eb4c8f808ac61671a734dd0c0d75132a39ebe44d40dd
+)
 sync_sha=dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e
 lock_names=(cfip-sidecar-auto-sync.lock cfip-candidate-gate.lock cf-dns-speedup.lock cf-dns-speedup-passwall-node-observe.lock)
 
@@ -217,11 +224,12 @@ finish_release() {
 }
 
 release() (
-  local stage=$1 commit=$2 sysroot=$3
+  local stage=$1 commit=$2 sysroot=$3 baseline=${4-$legacy_base}
   local app="$sysroot/root/cf-dns-speedup" locks="$sysroot/tmp" archives="$sysroot/root/openwrt-backup"
   local step=manifest backup='' made_tools=0 i fd name old_sha new_sha extra path dir actual tmp leaf
   local -a old=() new=() prior=() temps=() armed=() fds=()
   [[ $commit =~ ^[0-9a-f]{40}$ && -d $app && ! -L $app && ! -L $app/tools ]]
+  [[ $baseline == "$legacy_base" || $baseline == "$accepted_base" ]]
   [[ ! -e $app/tools || -d $app/tools ]]
   trap finish_release EXIT
   trap 'exit 129' HUP
@@ -230,7 +238,13 @@ release() (
   while IFS=$'\t' read -r name old_sha new_sha extra; do
     i=${#old[@]}
     [[ $name == "${files[i]:-INVALID}" && $new_sha =~ ^[0-9a-f]{64}$ && -z $extra ]]
-    if [[ $name == tools/vm36-paired-probe.sh ]]; then [[ $old_sha == absent ]]; else [[ $old_sha =~ ^[0-9a-f]{64}$ ]]; fi
+    if [[ $baseline == "$accepted_base" ]]; then
+      [[ $old_sha == "${accepted_old[i]}" ]]
+    elif [[ $name == tools/vm36-paired-probe.sh ]]; then
+      [[ $old_sha == absent ]]
+    else
+      [[ $old_sha =~ ^[0-9a-f]{64}$ ]]
+    fi
     old+=("$old_sha")
     new+=("$new_sha")
     [[ $(file_sha "$stage/release/$name") == "$new_sha" ]]
@@ -251,7 +265,7 @@ release() (
     name=${files[i]}
     step="baseline_$name"
     actual=$(file_sha "$app/$name")
-    [[ $actual == "${old[i]}" || ( ${old[i]} == absent && $actual == "${new[i]}" ) ]]
+    [[ $actual == "${old[i]}" || ( $baseline == "$legacy_base" && ${old[i]} == absent && $actual == "${new[i]}" ) ]]
     [[ $actual == absent || -x $app/$name ]]
     prior+=("$actual")
   done
@@ -313,6 +327,6 @@ release() (
 )
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-  [[ $# == 2 && $EUID == 0 && $1 == /tmp/cfip-release.* ]]
-  release "$1" "$2" ''
+  [[ ( $# == 2 || $# == 3 ) && $EUID == 0 && $1 == /tmp/cfip-release.* ]]
+  release "$1" "$2" '' "${3-$legacy_base}"
 fi

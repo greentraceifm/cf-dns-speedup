@@ -11,6 +11,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e074e4bf7ea2e15187a384f79078b4caa0c0e7b1"
+ACCEPTED_BASE = "78c7d6b9b34cf40e4ce8490e1795d1394f00c0cc"
+ACCEPTED_OLD = {
+    "cf-dns-speedup.sh": "7c7c077d0410ee0bfbcc59e81ffab285582cba52b46bfea4e123c291447e094b",
+    "router-candidate-gate.sh": "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4",
+    "tools/vm36-paired-probe.sh": "aee902ccb944d21dd4f8eb4c8f808ac61671a734dd0c0d75132a39ebe44d40dd",
+}
+SYNC_SHA256 = "dbc5ef6f5b4fbb447fef5d6ea5df0f697eaad0ee7eb47c99e152b5e1b109842e"
 FILES = (
     "cf-dns-speedup.sh",
     "router-candidate-gate.sh",
@@ -37,21 +44,28 @@ def blob(commit, name):
     return git("cat-file", "blob", oid.decode())
 
 
-def build(commit):
+def build(commit, baseline=None):
+    if baseline is None:
+        baseline = BASE
+    if baseline not in (BASE, ACCEPTED_BASE):
+        raise ValueError("unknown production baseline")
     if not re.fullmatch("[0-9a-f]{40}", commit) or git("cat-file", "-t", commit) != b"commit\n":
         raise ValueError("a full lowercase commit object ID is required")
-    git("merge-base", "--is-ancestor", BASE, commit)
-    baseline_sync = blob(BASE, SYNC)
-    if not baseline_sync or baseline_sync != blob(commit, SYNC):
+    git("merge-base", "--is-ancestor", baseline, commit)
+    baseline_sync = blob(baseline, SYNC)
+    if (not baseline_sync or hashlib.sha256(baseline_sync).hexdigest() != SYNC_SHA256
+            or baseline_sync != blob(commit, SYNC)):
         raise ValueError(f"target commit must retain {SYNC} from the production baseline")
     manifest = []
     payload = {}
     for name in FILES:
-        old = blob(BASE, name)
+        old = blob(baseline, name)
         new = blob(commit, name)
-        if (old is None) != (name == FILES[-1]) or not new or b"\r" in new or b"\0" in new:
+        if (old is None) != (baseline == BASE and name == FILES[-1]) or not new or b"\r" in new or b"\0" in new:
             raise ValueError(f"unexpected baseline or missing/non-LF release script: {name}")
         old_sha = hashlib.sha256(old).hexdigest() if old is not None else "absent"
+        if baseline == ACCEPTED_BASE and old_sha != ACCEPTED_OLD[name]:
+            raise ValueError(f"accepted baseline SHA-256 mismatch for {name}")
         manifest.append(f"{name}\t{old_sha}\t{hashlib.sha256(new).hexdigest()}\n")
         payload["release/" + name] = new
     payload["manifest.tsv"] = "".join(manifest).encode()
@@ -71,7 +85,9 @@ def build(commit):
         lines.extend((base64.encodebytes(data).decode().rstrip(), "CFIP_B64"))
         lines.append(f'test "$(sha256sum < "$stage/{name}")" = "{hashlib.sha256(data).hexdigest()}  -"')
     # Keep the commit point on the last complete input line, including with a truncated upload.
-    lines.append(f'bash "$stage/transaction.sh" "$stage" {commit}')
+    # Historical target drivers accept exactly two arguments for the original baseline.
+    selector = "" if baseline == BASE else f" {baseline}"
+    lines.append(f'bash "$stage/transaction.sh" "$stage" {commit}{selector}')
     return "".join(manifest), hashlib.sha256(driver).hexdigest(), ("\n".join(lines) + "\n").encode()
 
 
@@ -107,12 +123,14 @@ def publish(commit, wire):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("commit", help="full target commit (default action is offline)")
+    parser.add_argument("--baseline", choices=(BASE, ACCEPTED_BASE), default=BASE,
+                        help="exact installed production commit (default: %(default)s)")
     parser.add_argument("--publish-approved-commit", metavar="SHA", help="explicit main-thread green commit")
     args = parser.parse_args()
     if args.publish_approved_commit is not None and args.publish_approved_commit != args.commit:
         parser.error("approved commit must match the requested commit")
-    manifest, driver_sha, wire = build(args.commit)
-    print(f"baseline={BASE}\ntarget={args.commit}\ntransaction_sha256={driver_sha}\n"
+    manifest, driver_sha, wire = build(args.commit, args.baseline)
+    print(f"baseline={args.baseline}\ntarget={args.commit}\ntransaction_sha256={driver_sha}\n"
           f"file\told_sha256\tnew_sha256\n{manifest}", end="", flush=True)
     if args.publish_approved_commit is not None:
         publish(args.commit, wire)

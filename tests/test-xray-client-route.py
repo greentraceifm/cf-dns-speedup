@@ -1,14 +1,34 @@
-"""Exercise per-inbound routing with the deployed Xray build in a loopback-only Linux container."""
+"""Offline IPv4/TCP evidence contract for the pinned native Xray fixture.
+
+One SOCKS CONNECT and one HTTP GET per fresh nonce. The logical SOCKS name is
+<nonce>.route.test. Both VMess servers deliver only to the same loopback origin.
+Hold after the first block. Join the caller's socket and nonce to native access,
+the SOCKS session, and (lab route only) that session's established Freedom dial.
+Independently join the PROXY v1 source on the HTTP stream to both owners' live
+TCP tuples. Require unique evidence and HTTP 200, exact length, EOF and digest.
+The local check identifies the immediate TCP peer for raw+TLS or WS+TLS.
+The independent receipt requires address preservation, a trusted upstream and
+origin, one process generation, no mux, and simultaneous live sockets. Missing
+or conflicting evidence raises EvidenceError. An attempted dial never qualifies.
+Raw observations stay inside the temporary container. Stdout is aggregate only.
+
+The fixed-target experiment uses the same SOCKS destination and identical GET
+bytes on every lane. fixed_peer_evidence() is its local-only verifier. A nonce
+in the origin's response is used solely for the offline cross-check.
+"""
 
 import concurrent.futures
 import contextlib
+from dataclasses import dataclass, replace
 import hashlib
 import http.client
 import http.server
 import json
 import os
 from pathlib import Path
+import re
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -24,6 +44,30 @@ OBJECT = CHUNK * 320
 OBJECT_SHA = hashlib.sha256(OBJECT).hexdigest()
 UPSTREAM_PORT = 24443
 NORMAL, CANDIDATE = "127.0.0.2", "127.0.0.3"
+ORDINARY_PORT, TEST_PORT = 21070, 29080
+LOOPBACK = "127.0.0.1"
+WS_HOST, WS_PATH = "upgrade.route.test", "/fixture/transport"
+FIXED_HOST = "object.route.test"
+
+
+class EvidenceError(AssertionError):
+    pass
+
+
+class MissingSessionDial(EvidenceError):
+    pass
+
+
+def only(items, description):
+    if len(items) != 1:
+        raise EvidenceError(f"missing or ambiguous {description}")
+    return items[0]
+
+
+@dataclass(frozen=True)
+class Arrival:
+    upstream_source: tuple
+    origin_source: tuple
 
 
 class LabOrigin(http.server.ThreadingHTTPServer):
@@ -32,27 +76,48 @@ class LabOrigin(http.server.ThreadingHTTPServer):
         self.arrivals = []
         self.arrival_lock = threading.Lock()
         self.body_gates = {}
+        self.fixed_gate = None
+        self.handler_failed = threading.Event()
 
     def received(self, request):
         with self.arrival_lock:
-            return [peer for rid, peer in self.arrivals if rid == request]
+            return [arrival for rid, arrival in self.arrivals if rid == request]
+
+    def handle_error(self, request, client_address):
+        self.handler_failed.set()
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
+    def handle(self):
+        # Freedom writes its inbound TCP source, then its origin destination.
+        # This is read before HTTP on the very same accepted stream.
+        header = self.rfile.readline(108)
+        match = re.fullmatch(rb"PROXY TCP4 127\.0\.0\.1 127\.0\.0\.1 (\d{1,5}) (\d{1,5})\r\n", header)
+        if not match or int(match[2]) != self.server.server_port or not 0 < int(match[1]) <= 65535:
+            return
+        self.upstream_source = (LOOPBACK, int(match[1]))
+        super().handle()
+
     def do_GET(self):
         if self.path != "/20MiB":
             self.send_error(404)
             return
         request = self.headers["X-Lab-Request"]
+        fixed = request is None and self.headers["Host"] == FIXED_HOST
+        if fixed:
+            request = uuid.uuid4().hex
+        if not re.fullmatch("[a-f0-9]{32}", request or ""):
+            self.send_error(400)
+            return
         with self.server.arrival_lock:
-            self.server.arrivals.append((request, self.client_address[0]))
+            self.server.arrivals.append((request, Arrival(self.upstream_source, self.client_address)))
         self.send_response(200)
         self.send_header("Content-Length", str(len(OBJECT)))
         self.send_header("X-Lab-Origin-Peer", self.client_address[0])
         self.send_header("X-Lab-Request", request)
         self.end_headers()
         self.wfile.write(CHUNK)
-        gate = self.server.body_gates.get(request)
+        gate = self.server.fixed_gate if fixed else self.server.body_gates.get(request)
         if gate is not None and not gate.wait(timeout=30):
             return
         self.wfile.write(memoryview(OBJECT)[len(CHUNK):])
@@ -61,9 +126,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def start_xray(stack, directory, name, config, ip, port):
-    path = directory / f"{name}.json"
-    path.write_text(json.dumps(config))
+def start_xray(stack, path, ip, port):
     proc = subprocess.Popen([XRAY, "run", "-c", path], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
 
@@ -80,7 +143,7 @@ def start_xray(stack, directory, name, config, ip, port):
                 return proc.pid, stop
         except OSError:
             time.sleep(0.05)
-    raise RuntimeError(f"{name} listener failed")
+    raise RuntimeError("fixture listener failed")
 
 
 def read_exact(stream, length):
@@ -90,7 +153,7 @@ def read_exact(stream, length):
     return value
 
 
-def established_flows(pid):
+def owned_tcp(pid, state="01"):
     inodes = set()
     for fd in Path(f"/proc/{pid}/fd").iterdir():
         try:
@@ -107,17 +170,38 @@ def established_flows(pid):
     flows = set()
     for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
         row = line.split()
-        if row[3] == "01" and row[9] in inodes:
+        if row[3] == state and row[9] in inodes:
             flows.add((endpoint(row[1]), endpoint(row[2])))
     return flows
 
 
-def download(port, origin_port, expected_peer, request, first_block=None):
+def socks_auth(sock, stream, password):
+    method = b"\x02" if password is not None else b"\x00"
+    sock.sendall(b"\x05\x01" + method)
+    selected = read_exact(stream, 2)
+    if selected != b"\x05" + method or password is None:
+        return selected
+    value = password.encode("ascii")
+    sock.sendall(b"\x01\x03lab" + bytes([len(value)]) + value)
+    return read_exact(stream, 2)
+
+
+def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
+    for password, expected in ((None, b"\x05\xff"), (wrong_password, b"\x01\xff")):
+        with socket.create_connection((LOOPBACK, port), timeout=5) as sock, sock.makefile("rb") as stream:
+            if socks_auth(sock, stream, password) != expected:
+                raise AssertionError("test ingress failed to reject unauthorized client")
+
+
+def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock, sock.makefile("rb") as stream:
-        sock.sendall(b"\x05\x01\x00")
-        if read_exact(stream, 2) != b"\x05\x00":
+        expected_auth = b"\x01\x00" if password is not None else b"\x05\x00"
+        if socks_auth(sock, stream, password) != expected_auth:
             raise ConnectionError("SOCKS negotiation failed")
-        sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", origin_port))
+        if on_connect:
+            on_connect(sock.getsockname())
+        name = (FIXED_HOST if request is None else f"{request}.route.test").encode("ascii")
+        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", origin_port))
         prefix = read_exact(stream, 4)
         if prefix[:3] != b"\x05\x00\x00":
             raise ConnectionError("SOCKS connect failed")
@@ -127,20 +211,22 @@ def download(port, origin_port, expected_peer, request, first_block=None):
                 raise AssertionError("unexpected SOCKS address type")
             address_size = read_exact(stream, 1)[0]
         read_exact(stream, address_size + 2)
-        sock.sendall(f"GET /20MiB HTTP/1.0\r\nHost: localhost\r\nX-Lab-Request: {request}\r\n\r\n".encode())
+        fields = f"Host: {FIXED_HOST}" if request is None else f"Host: localhost\r\nX-Lab-Request: {request}"
+        sock.sendall(f"GET /20MiB HTTP/1.0\r\n{fields}\r\n\r\n".encode("ascii"))
         status = stream.readline()
         if not status:
             raise ConnectionError("upstream closed")
         if status.split()[:2] != [b"HTTP/1.0", b"200"]:
             raise AssertionError("unexpected HTTP response")
         headers = http.client.parse_headers(stream)
-        if (headers["X-Lab-Origin-Peer"] != expected_peer or headers["X-Lab-Request"] != request
+        if ((request is not None and (headers["X-Lab-Origin-Peer"] != expected_peer
+                                      or headers["X-Lab-Request"] != request))
                 or headers["Content-Length"] != str(len(OBJECT))):
             raise AssertionError("wrong upstream, request or declared length")
         digest = hashlib.sha256(read_exact(stream, len(CHUNK)))
         if first_block:
             sock.settimeout(35)
-            first_block()
+            first_block((sock.getsockname(), sock.getpeername()))
         received = len(CHUNK)
         while received < len(OBJECT):
             part = read_exact(stream, min(len(CHUNK), len(OBJECT) - received))
@@ -148,44 +234,380 @@ def download(port, origin_port, expected_peer, request, first_block=None):
             digest.update(part)
         if stream.read(1) or digest.hexdigest() != OBJECT_SHA:
             raise AssertionError("wrong body length or digest")
+        return headers["X-Lab-Request"]
 
 
-def verify_pair(pid, ports, peers, origin):
-    requests = [uuid.uuid4().hex for _ in ports]
+@dataclass(frozen=True)
+class Job:
+    port: int
+    peer: str
+    nonce: str
+
+    @classmethod
+    def new(cls, port, peer):
+        return cls(port, peer, uuid.uuid4().hex)
+
+
+@dataclass(frozen=True)
+class Trace:
+    session: str
+    dials: tuple
+
+
+def read_trace(access, logs, job, caller, origin_port):
+    target = f"tcp:{job.nonce}.route.test:{origin_port}"
+    ingress, outbound = ("ordinary", "normal") if job.port == ORDINARY_PORT else ("lab-only", "candidate")
+    # Depending on dispatch, Xray renders the tag separator as -> or >>.
+    access_match = re.compile(rf"(?:^| )(?:tcp:)?{re.escape(caller[0])}:{caller[1]} accepted "
+                              rf"{re.escape(target)} \[{ingress} (?:->|>>) {outbound}\](?: email: lab)?$")
+    records = [line for line in access if f" accepted {target} " in line]
+    if not access_match.search(only(records, "native ingress access record")):
+        raise EvidenceError("wrong ingress socket or route")
+    request_line = re.compile(r"\[(\d+)\] proxy/socks: TCP Connect request to " + re.escape(target) + "$")
+    session = only([m[1] for line in logs if (m := request_line.search(line))], "SOCKS session")
+    context = [line for line in logs if f"[{session}] " in line]
+    only([line for line in context if "proxy/socks: TCP Connect request to " in line], "request in session")
+    dials = []
+    for line in context:
+        if "proxy/freedom: connection opened to " in line:
+            endpoints = re.search(r"local endpoint ([0-9.]+):(\d+), remote endpoint ([0-9.]+):(\d+)$", line)
+            if not endpoints:
+                raise EvidenceError("unrecognized established dial")
+            dials.append(((endpoints[1], int(endpoints[2])), (endpoints[3], int(endpoints[4]))))
+    return Trace(session, tuple(dials))
+
+
+def verify_client(job, caller, trace, client):
+    if ((LOOPBACK, job.port), caller) not in client:
+        raise EvidenceError("missing live client ingress")
+    if job.port == ORDINARY_PORT:
+        if trace.dials:
+            raise EvidenceError("ordinary request used the experimental dialer")
+        return None
+    if job.port != TEST_PORT:
+        raise EvidenceError("unexpected SOCKS listener")
+    if not trace.dials:
+        raise MissingSessionDial("test session has no established Freedom dial")
+    dial = only(trace.dials, "session dial")
+    if dial[1] != (job.peer, UPSTREAM_PORT) or dial not in client:
+        raise EvidenceError("wrong client TCP peer or owner")
+    return dial
+
+
+def verify_live(job, caller, trace, arrivals, client, servers, origin_port):
+    observed = verify_client(job, caller, trace, client)
+    arrival = only(arrivals, "origin receipt")
+    # Select the upstream from the actual origin connection. Verify its origin
+    # leg, and use the PROXY source to find its exact accepted VMess socket.
+    server = servers.get(arrival.origin_source[0], set())
+    if (arrival.origin_source, (LOOPBACK, origin_port)) not in server:
+        raise EvidenceError("missing live upstream-to-origin connection")
+    peer = only([local for local, remote in server if remote == arrival.upstream_source
+                 and local[1] == UPSTREAM_PORT], "upstream accepted socket")
+    dial = (arrival.upstream_source, peer)
+    if peer != (job.peer, UPSTREAM_PORT) or dial not in client:
+        raise EvidenceError("wrong established transport peer or owner")
+    if observed is not None and observed != dial:
+        raise EvidenceError("session dial differs from the origin stream")
+    return dial
+
+
+def must_reject(check, *args):
+    try:
+        check(*args)
+    except EvidenceError:
+        return
+    raise AssertionError("invalid evidence was accepted")
+
+
+@dataclass(frozen=True)
+class FixedLane:
+    listener: tuple
+    inbound: str
+    outbound: str
+    dialer: str
+
+
+@dataclass(frozen=True)
+class DirectPeer:
+    lane: FixedLane
+    ingress: tuple
+    session: str
+    dial: tuple
+
+
+FIXED_LANES = (FixedLane((LOOPBACK, TEST_PORT), "test-a", "vmess-a", "dial-a"),
+               FixedLane((LOOPBACK, TEST_PORT + 1), "test-b", "vmess-b", "dial-b"))
+
+
+def fixed_peer_evidence(lane, ingress, target, edge, access, info, established, claim=None):
+    """Pure verifier. Return DirectPeer or raise EvidenceError (unknown).
+
+    ingress is the caller-observed (source, listener). target and edge are
+    (host, port) and (IPv4, port). established is the client PID's set of
+    (local, remote) TCP tuples sampled while the request is held. access and
+    info contain the complete native records for one bounded window in one
+    configuration/process generation, starting with the lane idle. A claim,
+    if supplied, must equal the evidence derived from those trusted inputs.
+    """
+    caller, listener = ingress
+    if listener != lane.listener or only([remote for local, remote in established if local == listener],
+                                         "live lane ingress") != caller:
+        raise EvidenceError("wrong caller socket")
+    dest = f"tcp:{target[0]}:{target[1]}"
+    peer = f"tcp:{edge[0]}:{edge[1]}"
+    records = [line for line in access if " accepted " in line and
+               (f"[{lane.inbound} " in line or f" {lane.outbound}]" in line)]
+    accepted = (rf"(?:^| )(?:tcp:)?{re.escape(caller[0])}:{caller[1]} accepted {re.escape(dest)} "
+                rf"\[{re.escape(lane.inbound)} (?:->|>>) {re.escape(lane.outbound)}\](?: email: \S+)?$")
+    if not re.search(accepted, only(records, "accepted request for lane")):
+        raise EvidenceError("wrong access source, target or tags")
+
+    events = [(m[1], m[2]) for line in info if (m := re.search(r"\[(\d+)\] (.+)$", line))]
+    routes = [(sid, msg) for sid, msg in events if msg.startswith("app/dispatcher: ")
+              and f"detour [{lane.outbound}]" in msg]
+    session, dispatch = only(routes, "dispatcher session for outbound tag")
+    if dispatch != f"app/dispatcher: taking detour [{lane.outbound}] for [{dest}]":
+        raise EvidenceError("wrong dispatcher decision")
+    redirects = [(sid, msg) for sid, msg in events if msg.startswith("transport/internet: redirecting request ")
+                 and msg.endswith(" to " + lane.dialer)]
+    if only(redirects, "use of dialer tag") != (session, f"transport/internet: redirecting request {peer} to {lane.dialer}"):
+        raise EvidenceError("wrong session for tagged dialer")
+
+    messages = [msg for sid, msg in events if sid == session]
+    decisions = [msg for msg in messages if msg.startswith("app/dispatcher: ") and
+                 ("detour [" in msg or "default route" in msg)]
+    if only(decisions, "routing decision in session") != dispatch:
+        raise EvidenceError("conflicting dispatch in session")
+    for prefix, expected in (("proxy/socks: TCP Connect request to ", dest),
+                             ("transport/internet/websocket: creating connection to ", peer),
+                             ("transport/internet: redirecting request ", f"{peer} to {lane.dialer}")):
+        selected = [msg for msg in messages if msg.startswith(prefix)]
+        if only(selected, "session " + prefix.rstrip()) != prefix + expected:
+            raise EvidenceError("conflicting session events")
+
+    opened = "proxy/freedom: connection opened to "
+    line = only([msg for msg in messages if msg.startswith(opened)], "established Freedom dial")
+    match = re.fullmatch(re.escape(opened + peer) + r", local endpoint ([0-9.]+):(\d+), remote endpoint ([0-9.]+):(\d+)", line)
+    if not match:
+        raise EvidenceError("invalid Freedom socket record")
+    dial = ((match[1], int(match[2])), (match[3], int(match[4])))
+    if dial[1] != edge or dial not in established:
+        raise EvidenceError("missing established edge socket")
+    suffix = f", local endpoint {match[1]}:{match[2]}, remote endpoint {match[3]}:{match[4]}"
+    only([sid for sid, msg in events if msg.startswith(opened) and msg.endswith(suffix)], "session owning dial")
+    result = DirectPeer(lane, ingress, session, dial)
+    if claim is not None and claim != result:
+        raise EvidenceError("claim differs from native request evidence")
+    return result
+
+
+def verify_batch(pid, server_pids, directory, origin, jobs, password, transport, *, shared=False):
     release = threading.Event()
-    for request in requests:
-        origin.body_gates[request] = release
+    callers = {}
+    ready = threading.Barrier(len(jobs) + 1, timeout=10)
+    for job in jobs:
+        origin.body_gates[job.nonce] = release
 
-    def check_while_both_transfers_are_live():
-        flows = established_flows(pid)
-        for port, peer in zip(ports, peers):
-            ingress = [src for local, src in flows if local == ("127.0.0.1", port)]
-            egress = [local for local, remote in flows if remote == (peer, UPSTREAM_PORT)]
-            # With a shared upstream the same two sockets match either request.
-            if len(ingress) != 1 or len(egress) != peers.count(peer):
-                raise AssertionError("unexpected kernel sockets for the two live transfers")
-        release.set()
+    def first_block(job, connection):
+        callers[job] = connection[0]
+        ready.wait()
 
-    overlap = threading.Barrier(2, action=check_while_both_transfers_are_live, timeout=8)
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+        downloads = [pool.submit(download, j.port, origin.server_port, j.peer, j.nonce,
+                                 lambda caller, job=j: first_block(job, caller),
+                                 password if j.port == TEST_PORT else None) for j in jobs]
         try:
-            downloads = [pool.submit(download, port, origin.server_port, peer, request, overlap.wait)
-                         for port, peer, request in zip(ports, peers, requests)]
-            for future in downloads:
-                future.result()
+            ready.wait()
+            access = (directory / "access").read_text().splitlines()
+            logs = (directory / "info").read_text().splitlines()
+            client = owned_tcp(pid)
+            servers = {ip: owned_tcp(p) for ip, p in server_pids.items()}
+            traces, dials = {}, {}
+            for j in jobs:
+                traces[j] = read_trace(access, logs, j, callers[j], origin.server_port)
+                marker = f"[{traces[j].session}] transport/internet/websocket: creating connection to "
+                ws_targets = [line.partition(marker)[2] for line in logs if marker in line]
+                expected = [f"tcp:{j.peer}:{UPSTREAM_PORT}"] if transport == "ws" else []
+                if ws_targets != expected:
+                    raise EvidenceError("wrong native transport for request")
+                dials[j] = verify_live(j, callers[j], traces[j], origin.received(j.nonce),
+                                       client, servers, origin.server_port)
+            if len(set(dials.values())) != len(jobs) or len({t.session for t in traces.values()}) != len(jobs):
+                raise EvidenceError("reused dial or session")
+            if shared:
+                a, b = [j for j in jobs if j.port == TEST_PORT]
+                target = (NORMAL, UPSTREAM_PORT)
+                if sum(peer == target for _, peer in client) < len(jobs):
+                    raise AssertionError("shared endpoint load was absent")
+                receipts = origin.received(a.nonce)
+                rest = (client, servers, origin.server_port)
+                # Both swapped sockets really exist and have the correct PID,
+                # route and remote endpoint. Only the request association differs.
+                for dials_in_session in ((), (dials[b],), (dials[a], dials[b]), (dials[a], dials[a])):
+                    must_reject(verify_live, a, callers[a], replace(traces[a], dials=dials_in_session),
+                                receipts, *rest)
+                # A terminating intermediary's source also breaks the join.
+                translated = replace(receipts[0], upstream_source=("127.0.0.4", receipts[0].upstream_source[1]))
+                for bad_receipts in ([], receipts * 2, origin.received(b.nonce), [translated]):
+                    must_reject(verify_live, a, callers[a], traces[a], bad_receipts, *rest)
+                must_reject(verify_live, replace(a, peer=CANDIDATE), callers[a], traces[a], receipts, *rest)
+                must_reject(read_trace, access, logs, a, callers[b], origin.server_port)
+                must_reject(read_trace, access, logs + logs, a, callers[a], origin.server_port)
+                must_reject(read_trace, access, logs, replace(a, port=ORDINARY_PORT), callers[a], origin.server_port)
+                must_reject(verify_live, a, callers[a], traces[a], receipts, client - {dials[a]},
+                            servers, origin.server_port)
         finally:
             release.set()
-    for request, peer in zip(requests, peers):
-        if origin.received(request) != [peer]:
-            raise AssertionError("unexpected origin arrivals during paired download")
+            for future in downloads:
+                future.result()
+    access = (directory / "access").read_text().splitlines()
+    logs = (directory / "info").read_text().splitlines()
+    for job in jobs:
+        only(origin.received(job.nonce), "completed origin receipt")
+        if read_trace(access, logs, job, callers[job], origin.server_port) != traces[job]:
+            raise EvidenceError("session evidence changed before completion")
 
 
-def run():
-    if os.getuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
-        raise RuntimeError("run unprivileged with Docker --network none")
-    with XRAY.open("rb") as binary:
-        if hashlib.file_digest(binary, "sha256").hexdigest() != XRAY_SHA:
-            raise RuntimeError("binary differs from the VM36 build under review")
+def assert_closed(port):
+    try:
+        with socket.create_connection((LOOPBACK, port), timeout=1):
+            raise AssertionError("experimental listener survived restoration")
+    except ConnectionRefusedError:
+        pass
+
+
+def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False):
+    lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
+    if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
+        raise AssertionError("fixed-target window started with a busy lane")
+    paths = (directory / "access", directory / "info")
+    starts = [path.stat() for path in paths]
+
+    def read_window():
+        rows = []
+        for path, start in zip(paths, starts):
+            with path.open("rb") as stream:
+                current = os.fstat(stream.fileno())
+                if (current.st_dev, current.st_ino) != (start.st_dev, start.st_ino) or current.st_size < start.st_size:
+                    raise EvidenceError("log window interrupted")
+                stream.seek(start.st_size)
+                data = stream.read(current.st_size - start.st_size)
+                if data and not data.endswith(b"\n"):
+                    raise EvidenceError("partial log window")
+                rows.append(data.decode().splitlines())
+        return rows
+
+    target, edge = (FIXED_HOST, origin.server_port), (NORMAL, UPSTREAM_PORT)
+    ingress = {}
+    ready = threading.Barrier(len(ports) + 1, timeout=10)
+    release = origin.fixed_gate = threading.Event()
+
+    def first_block(index, connection):
+        ingress[index] = connection
+        ready.wait()
+
+    def proofs(access, info, window_ports):
+        results = {}
+        for index, port in enumerate(ports):
+            if port not in lanes:
+                continue
+            args = (lanes[port], ingress[index], target, edge, access, info, sockets)
+            if window_ports.count(port) > 1:
+                must_reject(fixed_peer_evidence, *args)
+            else:
+                results[index] = fixed_peer_evidence(*args)
+        return results
+
+    with concurrent.futures.ThreadPoolExecutor(len(ports)) as pool:
+        futures = [pool.submit(download, port, origin.server_port, None, None,
+                               lambda connection, i=i: first_block(i, connection), passwords.get(port))
+                   for i, port in enumerate(ports)]
+        try:
+            ready.wait()
+            sockets = owned_tcp(pid)
+            oracle_sockets = owned_tcp(upstream_pid)
+            if sum(remote == edge for _, remote in sockets) != len(ports):
+                raise AssertionError("fixed-target transfers did not overlap at one edge")
+            access, info = read_window()
+            live = proofs(access, info, ports)
+            if mutations:
+                a, b = live.values()
+                args = (a.lane, a.ingress, target, edge, access, info, sockets)
+                for wrong in (b, replace(a, session=b.session), replace(a, dial=b.dial),
+                              replace(a, ingress=b.ingress), replace(a, lane=b.lane)):
+                    must_reject(fixed_peer_evidence, *args, wrong)
+                # Give A the real Freedom record from B while B still owns it.
+                marker_a = f"[{a.session}] proxy/freedom: connection opened"
+                marker_b = f"[{b.session}] proxy/freedom: connection opened"
+                other_dial = only([row for row in info if marker_b in row], "other session dial")
+                crossed = [other_dial.replace(marker_b, marker_a) if marker_a in row else row for row in info]
+                must_reject(fixed_peer_evidence, *args[:5], crossed, sockets)
+                must_reject(fixed_peer_evidence, a.lane, (b.ingress[0], a.ingress[1]), *args[2:])
+                must_reject(fixed_peer_evidence, *args[:3], (CANDIDATE, UPSTREAM_PORT), *args[4:])
+                must_reject(fixed_peer_evidence, *args[:4], [], info, sockets)
+                must_reject(fixed_peer_evidence, *args[:4], access + access, info, sockets)
+                for missing in ("proxy/socks: TCP Connect", "app/dispatcher: taking detour",
+                                "transport/internet: redirecting request", "proxy/freedom: connection opened"):
+                    reduced = [line for line in info if f"[{a.session}] {missing}" not in line]
+                    must_reject(fixed_peer_evidence, *args[:5], reduced, sockets)
+                for tag in (a.lane.outbound, a.lane.dialer):
+                    changed = [line.replace(tag, "other-tag") if f"[{a.session}]" in line else line for line in info]
+                    must_reject(fixed_peer_evidence, *args[:5], changed, sockets)
+                must_reject(fixed_peer_evidence, *args[:6], sockets - {a.dial})
+                must_reject(fixed_peer_evidence, *args[:6], sockets - {(a.ingress[1], a.ingress[0])})
+        finally:
+            release.set()
+            receipts = [future.result() for future in futures]
+            origin.fixed_gate = None
+    all_ports = list(ports)
+    if late_port is not None:
+        # This connection never appears in the live snapshot. Its later access
+        # and dispatch must still invalidate the earlier result for this tag.
+        download(late_port, origin.server_port, None, None, password=passwords[late_port])
+        all_ports.append(late_port)
+    final = proofs(*read_window(), all_ports)
+    if final != {i: proof for i, proof in live.items() if ports[i] != late_port}:
+        raise EvidenceError("fixed-target proof changed before window close")
+
+    # Independent truth, consulted only after the local verdicts. The origin
+    # mints the receipt in its response; all callers sent identical GET bytes.
+    if len(set(receipts)) != len(ports):
+        raise AssertionError("reused oracle receipt")
+    oracle = []
+    for receipt in receipts:
+        arrival = only(origin.received(receipt), "fixed-target oracle receipt")
+        dial = (arrival.upstream_source, edge)
+        if (edge, arrival.upstream_source) not in oracle_sockets or dial not in sockets:
+            raise AssertionError("oracle transport socket absent")
+        if (arrival.origin_source, (LOOPBACK, origin.server_port)) not in oracle_sockets:
+            raise AssertionError("oracle origin socket absent")
+        oracle.append(dial)
+    if len(set(oracle)) != len(ports) or any(proof.dial != oracle[i] for i, proof in live.items()):
+        raise AssertionError("local attribution disagrees with independent receipt")
+    return len(final), len(ports) - ports.count(ORDINARY_PORT) - len(final)
+
+
+def verify_wss_listener(ip, cert):
+    ctx = ssl.create_default_context(cafile=str(cert))
+    ctx.set_alpn_protocols(["http/1.1"])
+    # RFC 6455 handshake example key and response. The mismatched path must
+    # fail on the same TLS listener, before any VMess request or origin access.
+    for path, status in ((WS_PATH, 101), ("/wrong-path", 404)):
+        with socket.create_connection((ip, UPSTREAM_PORT), timeout=5) as tcp:
+            with ctx.wrap_socket(tcp, server_hostname="cfip.test") as tls:
+                tls.sendall((f"GET {path} HTTP/1.1\r\nHost: {WS_HOST}\r\n"
+                             "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode("ascii"))
+                with http.client.HTTPResponse(tls) as response:
+                    response.begin()
+                    if tls.selected_alpn_protocol() != "http/1.1" or response.status != status:
+                        raise AssertionError("unexpected TLS WebSocket handshake")
+                    if status == 101 and response.getheader("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=":
+                        raise AssertionError("wrong WebSocket handshake challenge response")
+
+
+def exercise_transport(transport):
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         d = Path(work)
         cert, key = d / "cert.pem", d / "key.pem"
@@ -199,71 +621,192 @@ def run():
         threading.Thread(target=origin.serve_forever, daemon=True).start()
         stack.callback(origin.shutdown)
         origin_port = origin.server_port
-        outbounds = []
+        upstream_paths = {}
+        server_pids = {}
+        wire = ({"method": "ws", "wsSettings": {"host": WS_HOST, "path": WS_PATH}}
+                if transport == "ws" else {"network": "raw"})
+        tls_options = {"alpn": ["http/1.1"]} if transport == "ws" else {}
         for name, ip in (("normal", NORMAL), ("candidate", CANDIDATE)):
             server = {
                 "inbounds": [{"listen": ip, "port": UPSTREAM_PORT, "protocol": "vmess",
                               "settings": {"clients": [{"id": identity}]},
-                              "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {
+                              "streamSettings": {**wire, "security": "tls", "tlsSettings": {**tls_options,
                                   "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}]}}}],
-                "outbounds": [{"protocol": "freedom", "sendThrough": ip, "settings": {
+                "outbounds": [{"protocol": "blackhole", "tag": "deny"},
+                              {"protocol": "freedom", "tag": "origin", "sendThrough": ip, "settings": {
+                    "redirect": f"{LOOPBACK}:{origin_port}", "proxyProtocol": 1,
                     "finalRules": [{"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"],
                                     "port": origin_port}, {"action": "block"}]}}],
+                "routing": {"rules": [{"type": "field", "network": "tcp", "port": origin_port,
+                                       "domain": ["domain:route.test"], "outboundTag": "origin"}]},
             }
-            _, stop = start_xray(stack, d, name, server, ip, UPSTREAM_PORT)
+            upstream_paths[ip] = d / f"{name}.json"
+            upstream_paths[ip].write_text(json.dumps(server))
+            server_pids[ip], stop = start_xray(stack, upstream_paths[ip], ip, UPSTREAM_PORT)
+            if transport == "ws":
+                verify_wss_listener(ip, cert)
             if name == "candidate":
                 stop_candidate = stop
-                candidate_config = server
-            outbounds.append({"tag": name, "protocol": "vmess",
-                              "settings": {"address": ip, "port": UPSTREAM_PORT, "id": identity},
-                              "streamSettings": {"network": "raw", "security": "tls",
-                                                 "tlsSettings": {"serverName": "cfip.test",
-                                                                 "disableSystemRoot": True,
-                                                                 "certificates": [{"usage": "verify",
-                                                                                   "certificateFile": str(cert)}]}}})
-        ports = [21070, 29080]
-        client = {
-            "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "tag": tag}
-                         for port, tag in zip(ports, ("ordinary", "lab-only"))],
-            "outbounds": outbounds,
-            "routing": {"rules": [{"type": "field", "inboundTag": ["lab-only"], "outboundTag": "candidate"}]},
-        }
-        pid, _ = start_xray(stack, d, "client", client, "127.0.0.1", ports[0])
-        verify_pair(pid, ports, (NORMAL, CANDIDATE), origin)
 
-        ongoing, outage, recovered = (uuid.uuid4().hex for _ in range(3))
+        normal = {"tag": "normal", "protocol": "vmess",
+                  "settings": {"address": NORMAL, "port": UPSTREAM_PORT, "id": identity},
+                  "mux": {"enabled": False},
+                  "streamSettings": {**wire, "security": "tls",
+                                     "tlsSettings": {**tls_options, "serverName": "cfip.test", "disableSystemRoot": True,
+                                                     "certificates": [{"usage": "verify",
+                                                                       "certificateFile": str(cert)}]}}}
+        ordinary_in = {"listen": LOOPBACK, "port": ORDINARY_PORT, "protocol": "socks", "tag": "ordinary"}
+        baseline = {
+            "log": {"access": str(d / "access"), "error": str(d / "info"), "loglevel": "info"},
+            "inbounds": [ordinary_in], "outbounds": [normal],
+        }
+        path = d / "client.json"
+        path.write_text(json.dumps(baseline))
+        original = path.read_bytes()
+        password = uuid.uuid4().hex
+
+        def batch(pid, jobs, *, shared=False):
+            verify_batch(pid, server_pids, d, origin, jobs, password, transport, shared=shared)
+
+        def start_client():
+            # Session IDs and socket tuples are scoped to this process lifetime.
+            for name in ("access", "info"):
+                (d / name).write_text("")
+            return start_xray(stack, path, LOOPBACK, ORDINARY_PORT)
+
+        def exercise_normal():
+            pid, stop = start_client()
+            assert_closed(TEST_PORT)
+            assert_closed(FIXED_LANES[1].listener[1])
+            if {local for local, _ in owned_tcp(pid, "0A")} != {(LOOPBACK, ORDINARY_PORT)}:
+                raise AssertionError("baseline IPv4 listener set differs")
+            batch(pid, [Job.new(ORDINARY_PORT, NORMAL)])
+            stop()
+
+        def lane_settings(lane, peer, secret):
+            candidate = dict(normal, tag=lane.outbound, settings=dict(normal["settings"], address=peer),
+                             streamSettings=dict(normal["streamSettings"], sockopt={"dialerProxy": lane.dialer}))
+            dial = {"protocol": "freedom", "tag": lane.dialer, "settings": {"finalRules": [
+                {"action": "allow", "network": "tcp", "ip": [peer + "/32"], "port": UPSTREAM_PORT},
+                {"action": "block"}]}}
+            test_in = dict(ordinary_in, tag=lane.inbound, port=lane.listener[1], settings={
+                "auth": "password", "accounts": [{"user": "lab", "pass": secret}], "udp": False})
+            rule = {"type": "field", "inboundTag": [lane.inbound], "outboundTag": lane.outbound}
+            return test_in, candidate, dial, rule
+
+        def activate_lanes(settings):
+            config = dict(baseline, inbounds=[ordinary_in], outbounds=[normal], routing={"rules": []})
+            for test_in, candidate, dial, rule in settings:
+                config["inbounds"].append(test_in)
+                config["outbounds"].extend((candidate, dial))
+                config["routing"]["rules"].append(rule)
+            path.write_text(json.dumps(config))
+            return start_client()
+
+        def activate(peer):
+            lane = FixedLane((LOOPBACK, TEST_PORT), "lab-only", "candidate", "lab-dial")
+            return activate_lanes([lane_settings(lane, peer, password)])
+
+        exercise_normal()
+        if transport == "ws":
+            a, b = [lane.listener[1] for lane in FIXED_LANES]
+            secrets = {port: uuid.uuid4().hex for port in (a, b)}
+            pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
+                                              for lane in FIXED_LANES])
+            check_test_auth(a, secrets[b])
+            check_test_auth(b, secrets[a])
+            verified = rejected = 0
+            scenarios = []
+            for extra, late in (([], None), ([a], None), ([b], None), ([], a)):
+                ports = [ORDINARY_PORT, a, b, ORDINARY_PORT] + extra
+                ok, unknown = fixed_window(pid, server_pids[NORMAL], d, origin, secrets, ports,
+                                           late_port=late, mutations=not extra and late is None)
+                verified += ok
+                rejected += unknown
+                scenarios.append((ok, unknown))
+            if scenarios != [(2, 0), (1, 2), (1, 2), (1, 1)]:
+                raise AssertionError("unexpected fixed-window attribution counts")
+            stop_fixed()
+            print(f"fixed_target=ws+tls local_verified={verified} ambiguous_requests_rejected={rejected} "
+                  "oracle_mismatches=0 crossed_claims_rejected=1 after_snapshot_extra_request_rejected=1")
+        pid, stop_client = activate(CANDIDATE)
+        check_test_auth()
+        batch(pid, [Job.new(ORDINARY_PORT, NORMAL), Job.new(TEST_PORT, CANDIDATE)])
+
+        ongoing, outage = (uuid.uuid4().hex for _ in range(2))
         started, finish = threading.Event(), threading.Event()
         origin.body_gates[ongoing] = finish
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            ordinary = pool.submit(download, ports[0], origin_port, NORMAL, ongoing, started.set)
+            ordinary = pool.submit(download, ORDINARY_PORT, origin_port, NORMAL, ongoing, lambda _: started.set())
             try:
                 if not started.wait(timeout=8):
                     raise AssertionError("ordinary download did not start before outage")
                 stop_candidate()
+                del server_pids[CANDIDATE]
+                caller = []
                 try:
-                    download(ports[1], origin_port, CANDIDATE, outage)
+                    download(TEST_PORT, origin_port, CANDIDATE, outage, password=password, on_connect=caller.append)
                 except (ConnectionError, TimeoutError):
                     pass
                 else:
                     raise AssertionError("candidate request unexpectedly succeeded")
+                logs = (d / "info").read_text().splitlines()
+                failed = read_trace((d / "access").read_text().splitlines(), logs, Job(TEST_PORT, CANDIDATE, outage),
+                                    only(caller, "authenticated outage caller"), origin_port)
+                attempt = f"[{failed.session}] transport/internet/tcp: dialing TCP to tcp:{CANDIDATE}:{UPSTREAM_PORT}"
+                if failed.dials or not any(line.endswith(attempt) for line in logs):
+                    raise EvidenceError("outage did not fail during the candidate dial")
+                batch(pid, [Job.new(ORDINARY_PORT, NORMAL)])
             finally:
                 finish.set()
             ordinary.result()
-        start_xray(stack, d, "candidate-recovered", candidate_config, CANDIDATE, UPSTREAM_PORT)
-        download(ports[1], origin_port, CANDIDATE, recovered)
-        if origin.received(outage) or origin.received(ongoing) != [NORMAL] or origin.received(recovered) != [CANDIDATE]:
+        server_pids[CANDIDATE], _ = start_xray(stack, upstream_paths[CANDIDATE], CANDIDATE, UPSTREAM_PORT)
+        batch(pid, [Job.new(TEST_PORT, CANDIDATE)])
+        if origin.received(outage) or only(origin.received(ongoing), "ordinary receipt").origin_source[0] != NORMAL:
             raise AssertionError("unexpected origin arrivals during outage or recovery")
-        shared_ports = [21071, 29081]
-        shared = {
-            **client,
-            "inbounds": [dict(entry, port=port) for entry, port in zip(client["inbounds"], shared_ports)],
-            "outbounds": [dict(outbounds[0], tag=entry["tag"]) for entry in outbounds],
-        }
-        shared_pid, _ = start_xray(stack, d, "shared-upstream", shared, "127.0.0.1", shared_ports[0])
-        verify_pair(shared_pid, shared_ports, (NORMAL, NORMAL), origin)
-        print("lab_routing=pass concurrent_full_downloads=2 candidate_outage_isolated=1 "
-              "ordinary_across_outage_bytes=20971520 candidate_recovered_bytes=20971520 "
-              "shared_peer_matches_per_request=2 shared_peer_attribution=unknown production_samples=0")
+        stop_client()
+        pid, stop_client = activate(NORMAL)
+        jobs = [Job.new(port, NORMAL) for port in (ORDINARY_PORT, TEST_PORT) * 2]
+        batch(pid, jobs, shared=True)
+        stop_client()
+
+        # Same outbound tag, TLS endpoint, origin and object, but bypass the
+        # instrumented transport. Exercise rollback from this real failure.
+        drifted = json.loads(path.read_bytes())
+        test_outbound = only([o for o in drifted["outbounds"] if o["tag"] == "candidate"], "test outbound")
+        del test_outbound["streamSettings"]["sockopt"]["dialerProxy"]
+        path.write_text(json.dumps(drifted))
+        try:
+            pid, stop_client = start_client()
+            try:
+                batch(pid, [Job.new(TEST_PORT, NORMAL)])
+            except MissingSessionDial:
+                pass
+            else:
+                raise AssertionError("uninstrumented test route was credited")
+            finally:
+                stop_client()
+        finally:
+            path.write_bytes(original)
+        exercise_normal()
+        if path.read_bytes() != original:
+            raise AssertionError("client configuration differs after restoration")
+        if origin.handler_failed.is_set():
+            raise AssertionError("origin handler failed")
+    print(f"transport={transport}+tls lab_routing=pass shared_concurrent=4 shared_test_dials_verified=2 "
+          "invalid_evidence=rejected test_auth_enforced=1 candidate_outage_isolated=1 candidate_recovered=1 "
+          "ordinary_across_outage_bytes=20971520 fresh_ordinary_during_outage=1 "
+          "bypassed_dialer_rejected=1 baseline_restored=1 production_samples=0")
+
+
+def run():
+    if os.getuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise RuntimeError("run unprivileged with Docker --network none")
+    with XRAY.open("rb") as binary:
+        if hashlib.file_digest(binary, "sha256").hexdigest() != XRAY_SHA:
+            raise RuntimeError("binary differs from the VM36 build under review")
+    for transport in ("ws", "raw"):
+        exercise_transport(transport)
 
 
 if __name__ == "__main__":

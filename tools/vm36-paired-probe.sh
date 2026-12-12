@@ -155,7 +155,7 @@ measure_leg() {
       STOP_REASON=production_busy_or_unreadable_during_candidate
     fi
     if [[ -n "$STOP_REASON" ]]; then stop_download; break; fi
-    sleep 0.25
+    sleep 1
   done
   wait "$DOWNLOAD_PID" || rc=$?
   DOWNLOAD_PID=""
@@ -234,8 +234,26 @@ loaded_single_file() {
     [[ "${args[2]}" == -c || "${args[2]}" == -config ]] || return 1
   hz="$(getconf CLK_TCK 2>/dev/null)" && [[ "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
   boot="$(awk '$1=="btime"{print $2}' /proc/stat)"
+  command -v stat >/dev/null || return 1
   changed="$(stat -c %Z "$RUNTIME_JSON")" || return 1
   [[ "$boot" =~ ^[0-9]+$ && "$ticks" =~ ^[0-9]+$ ]] && (( changed < boot + ticks/hz ))
+}
+
+pair_transport_profile() {
+  # Xray accepts method (modern) and network (legacy). Never silently label
+  # an unsupported or contradictory transport as TCP. Hash this output locally.
+  jq -ceS --arg tag "$1" '
+    def normalize: if .=="tcp" then "raw" else . end;
+    [.outbounds[] | select(.tag==$tag)] | select(length==1) | .[0]
+    | select(.protocol=="vmess" and .proxySettings==null and .settings.vnext==null and
+        (.mux.enabled//false)==false and (.streamSettings.sockopt.dialerProxy//"")=="")
+    | .streamSettings as $s
+    | ([$s.method,$s.network] | map(select(.!=null) | normalize) | unique) as $m
+    | select(($m|length)<=1) | ($m[0]//"raw") as $method
+    | select($method=="raw" or $method=="ws")
+    | (.settings.port|tonumber) as $port | select($port==($port|floor) and $port>0 and $port<=65535)
+    | {protocol,port:$port,method:$method,stream:($s|del(.method,.network)),mux:(.mux//{})}
+  ' "$RUNTIME_JSON"
 }
 
 run_pair() {
@@ -273,17 +291,11 @@ run_pair() {
   tag="$(proxy_tag_from_runtime)"
   [[ -n "$tag" && "$tag" != null ]] || die "missing VMess outbound tag"
   # Only a single TCP-based VMess transport with no chained dialer is supported.
-  upstream="$(jq -er --arg tag "$tag" '
-    [.outbounds[] | select(.tag==$tag)] | select(length==1) | .[0]
-    | select(.protocol=="vmess" and .proxySettings==null and
-      .settings.vnext==null and
-      (.streamSettings.sockopt.dialerProxy // "")=="" and
-      (.streamSettings.network // "tcp" | IN("tcp","raw","ws")))
-    | .settings.port | tonumber | select(floor==. and .>0 and .<=65535)' "$RUNTIME_JSON")" ||
-    die "unsupported VMess transport or upstream port"
-  profile="$(jq -cS --arg tag "$tag" '.outbounds[] | select(.tag==$tag)
-    | {protocol,port:.settings.port,network:.streamSettings.network,security:.streamSettings.security,
-       mux:(.mux.enabled // false)}' "$RUNTIME_JSON" | sha256sum | awk '{print $1}')"
+  local descriptor
+  descriptor="$(pair_transport_profile "$tag")" || die "unsupported VMess transport or upstream port"
+  upstream="$(jq -er '.port' <<<"$descriptor")"
+  profile="$(sha256sum <<<"$descriptor" | awk '{print $1}')"
+  unset descriptor
   if loaded_single_file "$prod" "$prod_start"; then
     prod_pinned="$(production_literal_peer "$tag" "$upstream" "$slots")" || prod_pinned=""
   fi

@@ -3,11 +3,13 @@
 import base64
 import hashlib
 import importlib.util
+import io
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 root = Path(__file__).resolve().parents[1]
@@ -42,7 +44,9 @@ class ReleasePackage(unittest.TestCase):
             target = git("rev-parse", "HEAD").decode().strip()
             for name in contents:
                 (repo / name).write_bytes(b"uncommitted content\r\n")
-            with patch.object(deploy, "ROOT", repo), patch.object(deploy, "BASE", baseline):
+            fixture_sync_sha = hashlib.sha256((repo / deploy.SYNC).read_bytes()).hexdigest()
+            with (patch.object(deploy, "ROOT", repo), patch.object(deploy, "BASE", baseline),
+                  patch.object(deploy, "SYNC_SHA256", fixture_sync_sha)):
                 with self.assertRaises(ValueError):
                     deploy.build("HEAD")
                 with self.assertRaises(ValueError):
@@ -67,6 +71,83 @@ class ReleasePackage(unittest.TestCase):
                 git("commit", "-qm", "fixture missing driver")
                 with self.assertRaisesRegex(ValueError, "transaction driver"):
                     deploy.build(git("rev-parse", "HEAD").decode().strip())
+
+
+class BaselineSelection(unittest.TestCase):
+    """Immutable object fixtures exercise the packager without a Git process or transport."""
+
+    target = "1" * 40
+
+    def setUp(self):
+        self.old = {name: f"# installed {name}\n".encode() for name in deploy.FILES}
+        self.new = {name: f"# selected {name}\n".encode() for name in (*deploy.FILES, deploy.DRIVER)}
+        self.old[deploy.SYNC] = self.new[deploy.SYNC] = b"# protected sync\n"
+        self.pins = {name: hashlib.sha256(self.old[name]).hexdigest() for name in deploy.FILES}
+        objects = {deploy.ACCEPTED_BASE: self.old, self.target: self.new,
+                   deploy.BASE: {k: v for k, v in self.old.items() if k != deploy.FILES[-1]}}
+        self.git = self.enterContext(patch.object(deploy, "git", return_value=b"commit\n"))
+        self.blob = self.enterContext(patch.object(deploy, "blob", side_effect=lambda c, n: objects[c].get(n)))
+        self.enterContext(patch.object(deploy, "ACCEPTED_OLD", self.pins))
+        self.enterContext(patch.object(deploy, "SYNC_SHA256", hashlib.sha256(self.old[deploy.SYNC]).hexdigest()))
+
+    def test_upgrade_manifest_and_wire(self):
+        manifest, driver_sha, wire = deploy.build(self.target, deploy.ACCEPTED_BASE)
+        self.assertEqual(self.git.call_args_list, [call("cat-file", "-t", self.target),
+                         call("merge-base", "--is-ancestor", deploy.ACCEPTED_BASE, self.target)])
+        self.assertEqual(driver_sha, hashlib.sha256(self.new[deploy.DRIVER]).hexdigest())
+        expected = []
+        for name in deploy.FILES:
+            sha = hashlib.sha256(self.new[name]).hexdigest()
+            expected.append(f"{name}\t{self.pins[name]}\t{sha}\n")
+            self.assertIn(base64.b64encode(self.new[name]), wire)
+            self.assertIn(f'sha256sum < "$stage/release/{name}")" = "{sha}  -"'.encode(), wire)
+        self.assertEqual(manifest, "".join(expected))
+        self.assertNotIn(deploy.SYNC.encode(), wire)
+        self.assertEqual(wire.splitlines()[-1],
+                         f'bash "$stage/transaction.sh" "$stage" {self.target} {deploy.ACCEPTED_BASE}'.encode())
+
+    def test_default_uses_original_manifest_and_invocation(self):
+        default = deploy.build(self.target)
+        self.assertEqual(default, deploy.build(self.target, deploy.BASE))
+        manifest, _, wire = default
+        self.assertIn(f"{deploy.FILES[-1]}\tabsent\t", manifest)
+        self.assertEqual(wire.splitlines()[-1], f'bash "$stage/transaction.sh" "$stage" {self.target}'.encode())
+
+    def test_only_exact_baselines_and_descendants(self):
+        for invalid in ("", "HEAD", self.target, deploy.ACCEPTED_BASE[:7], deploy.ACCEPTED_BASE.upper()):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "unknown production baseline"):
+                deploy.build(self.target, invalid)
+        self.git.assert_not_called()
+        self.blob.assert_not_called()
+        self.git.side_effect = [b"commit\n", subprocess.CalledProcessError(1, "merge-base")]
+        with self.assertRaises(subprocess.CalledProcessError):
+            deploy.build(self.target, deploy.ACCEPTED_BASE)
+        self.blob.assert_not_called()
+
+    def test_all_old_pins_and_protected_sync(self):
+        for name in deploy.FILES:
+            with self.subTest(name=name), patch.dict(self.old, {name: b"# drift\n"}):
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    deploy.build(self.target, deploy.ACCEPTED_BASE)
+            with self.subTest(missing=name), patch.dict(self.old, {name: None}):
+                with self.assertRaisesRegex(ValueError, "unexpected baseline"):
+                    deploy.build(self.target, deploy.ACCEPTED_BASE)
+        with patch.dict(self.new, {deploy.SYNC: b"# drift\n"}):
+            for base in (deploy.BASE, deploy.ACCEPTED_BASE):
+                with self.assertRaisesRegex(ValueError, "must retain"):
+                    deploy.build(self.target, base)
+            with patch.dict(self.old, {deploy.SYNC: self.new[deploy.SYNC]}):
+                with self.assertRaisesRegex(ValueError, "must retain"):
+                    deploy.build(self.target, deploy.ACCEPTED_BASE)
+
+    def test_cli_dry_run_reports_selected_baseline(self):
+        for args, expected in (([], deploy.BASE), (["--baseline", deploy.ACCEPTED_BASE], deploy.ACCEPTED_BASE)):
+            with (patch.object(sys, "argv", ["deploy_vm36", self.target, *args]),
+                  patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+                  patch.object(deploy, "publish") as publish):
+                deploy.main()
+                self.assertEqual(output.getvalue().splitlines()[0], f"baseline={expected}")
+                publish.assert_not_called()
 
 
 if __name__ == "__main__":

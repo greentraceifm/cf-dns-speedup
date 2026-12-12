@@ -1,74 +1,325 @@
-"""Replay completed Sidecar cycles without scheduling any network requests."""
+"""Replay completed Sidecar cycles or print fixed-budget VM36 shadow queues offline."""
 import argparse
 import csv
+import json
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from ipaddress import IPv4Address
 from pathlib import Path
 
 
+OBS_FIELDS = "beijing_day ip min_MiBps avg_MiBps occupied_before_sync formal_top3 http1 http2 bytes1 bytes2".split()
+SLOT_FIELDS = "beijing_day auto auto1 auto2 auto3 auto4".split()
+RESULT_FIELDS = "probe_day available_day ip path_mode status min_MiBps http1 http2 bytes1 bytes2".split()
+MINIMUM, EXCELLENT = Decimal("3.5"), Decimal("6.5")
+ROUND_BYTES = 20 * 1024 * 1024
+MAX_AGE = 2  # Beijing calendar days after an actual, eligible measurement
+PASS_DAYS = 3
+PASS_WINDOW = 5  # number of preceding Beijing dates used for shadow follow-up
+ONE_DAY = timedelta(days=1)
+
+
+def rows(path, headers):
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source, delimiter="\t", strict=True)
+        if reader.fieldnames not in headers:
+            raise ValueError(f"{path}: unexpected TSV header")
+        for row in reader:
+            if None in row or any(value in (None, "") for value in row.values()):
+                raise ValueError(f"{path}:{reader.line_num}: incomplete or extra fields")
+            yield row
+
+
+def speed(value):
+    try:
+        number = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid speed {value!r}") from exc
+    if not number.is_finite() or number < 0:
+        raise ValueError(f"invalid speed {value!r}")
+    return number
+
+
+def transfer(row):
+    expected = ("200", "200", str(ROUND_BYTES), str(ROUND_BYTES))
+    values = tuple(row[k] for k in ("http1", "http2", "bytes1", "bytes2"))
+    for i, value in enumerate(values):
+        if value != "unknown" and not (value.isascii() and value.isdigit()
+                                       and (i >= 2 or len(value) == 3)):
+            raise ValueError(f"malformed transfer field {value!r}")
+    if any(v not in ("unknown", want) for v, want in zip(values, expected)):
+        return "failed"
+    return "complete" if values == expected else "unknown"
+
+
+@dataclass(frozen=True)
+class Sample:
+    ip: IPv4Address
+    minimum: Decimal
+    average: Decimal
+    occupied: bool
+    formal: str
+    http_failed: bool
+    transfer: str
+    available: date
+
+    def rank(self):
+        return -self.minimum, -self.average, self.ip
+
+    def free_mid(self):
+        return not self.occupied and MINIMUM <= self.minimum < EXCELLENT
+
+
 def read_cycles(path):
     cycles = defaultdict(list)
-    with path.open(encoding="utf-8", newline="") as source:
-        for row in csv.DictReader(source, delimiter="\t"):
-            day = date.fromisoformat(row["beijing_day"])
-            ip = IPv4Address(row["ip"])
-            minimum, average = (Decimal(row[key]) for key in ("min_MiBps", "avg_MiBps"))
-            if not (minimum.is_finite() and average.is_finite() and 0 <= minimum <= average):
-                raise ValueError(f"invalid speed for {ip}")
-            if row["occupied_before_sync"] not in {"0", "1"} or row["formal_top3"] not in {"0", "1", "unknown"}:
-                raise ValueError(f"incomplete snapshot or malformed export evidence for {ip}")
-            quality = [row[key] for key in ("http1", "http2", "bytes1", "bytes2")]
-            complete = quality[:2] == ["200", "200"] and quality[2:] == ["20971520", "20971520"]
-            if ip in {item[2] for item in cycles[day]}:
-                raise ValueError(f"duplicate sample for {ip} on {day}")
-            cycles[day].append((minimum, average, ip, row["occupied_before_sync"] == "1",
-                                row["formal_top3"], complete))
+    seen = set()
+    for row in rows(path, [OBS_FIELDS, OBS_FIELDS + ["available_day"]]):
+        day = date.fromisoformat(row["beijing_day"])
+        available = date.fromisoformat(row.get("available_day", row["beijing_day"]))
+        ip = IPv4Address(row["ip"])
+        minimum, average = (speed(row[k]) for k in ("min_MiBps", "avg_MiBps"))
+        if minimum > average or available < day:
+            raise ValueError(f"inconsistent speed or availability for {ip} on {day}")
+        if row["occupied_before_sync"] not in {"0", "1"} or row["formal_top3"] not in {"0", "1", "unknown"}:
+            raise ValueError(f"incomplete snapshot or malformed export evidence for {ip}")
+        if (day, ip) in seen:
+            raise ValueError(f"duplicate sample for {ip} on {day}")
+        seen.add((day, ip))
+        if cycles[day] and cycles[day][0].available != available:
+            raise ValueError(f"partial cycle availability on {day}")
+        http_failed = any(row[k] not in ("200", "unknown") for k in ("http1", "http2"))
+        cycles[day].append(Sample(ip, minimum, average, row["occupied_before_sync"] == "1",
+                                  row["formal_top3"], http_failed, transfer(row), available))
     return cycles
 
 
+def formal_top(day, ranked):
+    flags = {row.formal for row in ranked}
+    if flags == {"unknown"}:
+        eligible = [row for row in ranked if row.minimum >= MINIMUM and not row.http_failed]
+        return "rank_model", [row.ip for row in eligible[:3]]
+    if "unknown" in flags:
+        raise ValueError(f"partial formal export on {day}")
+    exported = [row for row in ranked if row.formal == "1"]
+    if len(exported) > 3 or any(row.minimum < MINIMUM or row.http_failed for row in exported):
+        raise ValueError(f"invalid formal export on {day}")
+    return "observed", [row.ip for row in exported]
+
+
 def replay(cycles):
-    """Compare two choices for the one discovery slot left after two retained probes."""
+    """Original descriptive comparison for the discovery position."""
     all_extra, repeated, confirmed, baseline, alternative = set(), set(), set(), set(), set()
     previous, rediscovered = set(), set()
     previous_day = None
     for day, samples in sorted(cycles.items()):
-        ranked = sorted(samples, key=lambda row: (-row[0], -row[1], row[2]))
-        flags = {row[4] for row in ranked}
-        if "unknown" in flags and len(flags) != 1:
-            raise ValueError(f"partial formal export on {day}")
-        if flags == {"unknown"}:
-            formal = {row[2] for row in ranked[:3] if row[0] >= Decimal("3.5")}
-            mode = "rank_model"
-        else:
-            formal = {row[2] for row in ranked if row[4] == "1"}
-            if len(formal) > 3:
-                raise ValueError(f"invalid formal export on {day}")
-            mode = "observed"
-        free = [row for row in ranked if not row[3] and Decimal("3.5") <= row[0] < Decimal("6.5")]
-        extras = [row for row in free if row[2] not in formal]
-        ids = {row[2] for row in extras}
-        if previous_day == day - timedelta(days=1):
+        ranked = sorted(samples, key=Sample.rank)
+        mode, formal = formal_top(day, ranked)
+        free = [row for row in ranked if row.free_mid()]
+        extras = [row for row in free if row.ip not in formal]
+        ids = {row.ip for row in extras}
+        if previous_day == day - ONE_DAY:
             repeated |= previous & ids
-            rediscovered |= previous & {row[2] for row in samples}
+            rediscovered |= previous & {row.ip for row in samples}
         previous, previous_day = ids, day
         all_extra |= ids
-        confirmed |= {row[2] for row in extras if row[5]}
-        first = next((row[2] for row in free if row[2] in formal), None)
+        confirmed |= {row.ip for row in extras if row.transfer == "complete"}
+        first = next((row.ip for row in free if row.ip in formal), None)
         if first is not None:
             baseline.add(first)
         if extras:
-            alternative.add(extras[0][2])
+            alternative.add(extras[0].ip)
         print(day, f"samples={len(samples)}", f"formal={mode}", f"free_mid={len(free)}",
-              f"outside_three={len(ids)}", f"extra_pick={extras[0][2] if extras else '-'}")
+              f"outside_three={len(ids)}", f"extra_pick={extras[0].ip if extras else '-'}")
     print(f"extra_unique={len(all_extra)} extra_consecutive={len(repeated)} "
           f"extra_with_verified_full_download={len(confirmed)} "
           f"discovery_slot_unique_top={len(baseline)} discovery_slot_unique_extra={len(alternative)} "
           f"extra_seen_anywhere_next_day={len(rediscovered)}")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def read_slots(path):
+    snapshots = {}
+    for row in rows(path, [SLOT_FIELDS]):
+        day = date.fromisoformat(row["beijing_day"])
+        slots = {IPv4Address(row[k]) for k in SLOT_FIELDS[1:]}
+        if len(slots) != 5 or day in snapshots:
+            raise ValueError(f"expected one complete, distinct five-slot snapshot on {day}")
+        snapshots[day] = slots
+    return snapshots
+
+
+@dataclass(frozen=True)
+class Result:
+    available: date
+    passed: bool
+
+
+def read_results(path):
+    results = defaultdict(dict)
+    for row in rows(path, [RESULT_FIELDS]):
+        day, available = (date.fromisoformat(row[k]) for k in ("probe_day", "available_day"))
+        ip = IPv4Address(row["ip"])
+        if available <= day or ip in results[day]:
+            raise ValueError(f"invalid first visible decision or duplicate result for {ip} on {day}")
+        if row["path_mode"] != "router_isolated_xray" or row["status"] not in {"pass", "low", "fail"}:
+            raise ValueError(f"invalid probe path or status for {ip} on {day}")
+        quality = transfer(row)
+        minimum = speed(row["min_MiBps"])
+        passed = row["status"] == "pass" and quality == "complete" and MINIMUM <= minimum < EXCELLENT
+        results[day][ip] = Result(available, passed)
+    return results
+
+
+@dataclass
+class Candidate:
+    known_since: date
+    latest: date
+    sample: Sample
+    pass_days: list = field(default_factory=list)
+    last_plan: date = None
+
+    def fresh_on(self, day):
+        measured = max(self.latest, self.pass_days[-1]) if self.pass_days else self.latest
+        return (day - measured).days <= MAX_AGE
+
+
+def candidates_at(decision, cycles, slots, issued, results):
+    """Rebuild in measurement order using only inputs visible at this decision."""
+    pool = {}
+    for day in sorted(d for d in cycles.keys() | slots.keys() if d <= decision):
+        pool = {ip: c for ip, c in pool.items() if c.fresh_on(day)}
+        samples, formal = cycles.get(day, ([], []))
+        if samples and samples[0].available <= decision:
+            for row in samples:
+                if row.ip in formal or not row.free_mid() or row.transfer == "failed":
+                    pool.pop(row.ip, None)
+                elif row.ip in pool:
+                    pool[row.ip].known_since = min(pool[row.ip].known_since, row.available)
+                    pool[row.ip].latest, pool[row.ip].sample = day, row
+                else:
+                    pool[row.ip] = Candidate(row.available, day, row)
+        for ip in slots.get(day, ()):
+            pool.pop(ip, None)
+        for ip in issued.get(day, ()):
+            if ip not in pool:
+                continue
+            pool[ip].last_plan = day
+            result = results.get(day, {}).get(ip)
+            if result and result.available <= decision:
+                if not result.passed:
+                    del pool[ip]
+                else:
+                    pool[ip].pass_days.append(day)
+    for candidate in pool.values():
+        candidate.pass_days = [d for d in candidate.pass_days if (decision - d).days <= PASS_WINDOW]
+    return pool
+
+
+def queue_row(role, candidate):
+    if candidate is None:
+        return {"role": role, "ip": None}
+    return {"role": role, "ip": str(candidate.sample.ip), "sidecar_day": str(candidate.latest),
+            "sidecar_min_MiBps": str(candidate.sample.minimum), "sidecar_transfer": candidate.sample.transfer,
+            "previous_plan_day": str(candidate.last_plan) if candidate.last_plan else None,
+            "verified_probe_days": [str(d) for d in candidate.pass_days]}
+
+
+def shadow_queues(observations, slots, results, through=None):
+    if through is not None and through not in slots:
+        raise ValueError(f"missing decision-day five-slot snapshot for {through}")
+    cycles, exports = {}, {}
+    for day, samples in observations.items():
+        if through is not None and samples[0].available > through:
+            continue
+        ranked = sorted(samples, key=Sample.rank)
+        mode, top = formal_top(day, ranked)
+        cycles[day] = ranked, set(top)
+        exports[day] = {"mode": mode, "ips": [str(ip) for ip in top]}
+
+    issued = {}
+    for day in sorted(slots):
+        if through is not None and day > through:
+            break
+        pool = candidates_at(day, cycles, slots, issued, results)
+        complete = sorted(ip for ip, c in pool.items() if len(c.pass_days) >= PASS_DAYS)
+        eligible = [c for ip, c in pool.items() if ip not in complete]
+        # Today's first VM36 selection is the discovery. Reserve it before ranking retests.
+        discoveries = [c for c in eligible if c.sample.available == day and c.last_plan is None]
+        discovery = min(discoveries, default=None, key=lambda c: (-c.latest.toordinal(), c.sample.rank()))
+        retained = [c for c in eligible if c.known_since < day and c is not discovery]
+        # Follow yesterday's queue even when feedback is missing, until the seed expires.
+        retained.sort(key=lambda c: (-len(c.pass_days), c.last_plan is None,
+                                     -c.latest.toordinal(), c.sample.rank()))
+        picks = retained[:2]
+        queue = [queue_row("retest", c) for c in picks + [None] * (2 - len(picks))]
+        queue.append(queue_row("discovery", discovery))
+        if discovery:
+            picks.append(discovery)
+        issued[day] = {c.sample.ip for c in picks}
+        rounds = 2 * len(picks)
+        current = observations.get(day)
+        yield {"decision_day": str(day), "mode": "shadow",
+               "formal_top3": exports[day] if current and current[0].available <= day else None,
+               "queue": queue, "three_verified_days": [str(ip) for ip in complete],
+               "candidate_budget": 3, "round_budget": 6, "byte_budget": 6 * ROUND_BYTES,
+               "planned_candidates": len(picks), "planned_rounds": rounds,
+               "planned_bytes": rounds * ROUND_BYTES}
+
+
+HELP = """\
+Without --slots, print the original discovery comparison. With --slots, print one
+shadow JSON object per supplied decision day. --queue-day prints just that queue.
+Keep earlier snapshots and results in the inputs to reproduce prior selections.
+
+Each snapshot is the five distinct occupied IPv4s at that day's pre-probe decision
+(beijing_day, auto, auto1, auto2, auto3, auto4; tab separated). Each observation
+day is one completed Sidecar cycle. Append an optional available_day column for
+the first decision that had the whole cycle, especially for a late delivery.
+Without it, the input declares the cycle was available at its own day's decision.
+
+One discovery takes a previously unplanned IP from a newly available cycle.
+Two retests draw from seeds already known before today, including IPs absent
+from today's scan. Seeds expire after age two in Beijing calendar days from a
+Sidecar seed or matched verified probe. A plan or delivery never refreshes age.
+Occupied IPs, formal selections, and known Sidecar transfer failures remove
+seeds. Unknown Sidecar bytes allow measurement. Empty positions have a null IP.
+Budget covers candidate probes only.
+
+Optional sanitized VM36 result TSV columns in order:
+  probe_day available_day ip path_mode status min_MiBps http1 http2 bytes1 bytes2
+Use the actual probe's Beijing day and the first later decision that received its
+result. Supply one row per day/IP, router_isolated_xray and pass/low/fail. Only a
+matching queued IP with two HTTP 200/full 20971520-byte rounds in the midrange
+earns one verified day. An unsuccessful or incomplete returned probe ends that
+seed's follow-up. Three distinct passing dates in the preceding five Beijing days
+finish shadow follow-up. Plans and Sidecar observations alone earn zero days.
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=HELP,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("observations", type=Path)
-    replay(read_cycles(parser.parse_args().observations))
+    parser.add_argument("--slots", type=Path, help="dated pre-probe five-slot TSV")
+    parser.add_argument("--results", type=Path, help="optional sanitized shadow probe results TSV")
+    parser.add_argument("--queue-day", type=date.fromisoformat, help="Beijing decision date YYYY-MM-DD")
+    args = parser.parse_args()
+    if (args.queue_day or args.results) and not args.slots:
+        parser.error("--queue-day and --results require --slots")
+    try:
+        cycles = read_cycles(args.observations)
+        if args.slots:
+            slots = read_slots(args.slots)
+            results = read_results(args.results) if args.results else {}
+            for report in shadow_queues(cycles, slots, results, args.queue_day):
+                if args.queue_day is None or report["decision_day"] == str(args.queue_day):
+                    print(json.dumps(report))
+        else:
+            replay(cycles)
+    except (ValueError, OSError, csv.Error) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

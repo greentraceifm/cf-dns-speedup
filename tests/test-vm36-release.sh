@@ -5,13 +5,39 @@ source "$repo/tools/vm36-release-transaction.sh"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 commit=1111111111111111111111111111111111111111
+driver="$repo/tools/vm36-release-transaction.sh"
 busybox awk 'BEGIN{exit mktime("2026 12 12 00 00 00")<=0}'
-git -C "$repo" --no-replace-objects cat-file blob \
-  e074e4bf7ea2e15187a384f79078b4caa0c0e7b1:sidecar-auto-sync.sh > "$work/production-sync"
+fixture_blob() {
+  local name=$1 expected=$2
+  if [[ $(file_sha "$repo/$name") == "$expected" ]]; then
+    cat "$repo/$name"
+  else
+    # A later checkout may already contain the new payload. CI can read the immutable old bytes.
+    git -C "$repo" --no-replace-objects cat-file blob "$accepted_base:$name"
+  fi
+}
+fixture_blob sidecar-auto-sync.sh "$sync_sha" > "$work/production-sync"
 [[ $(file_sha "$work/production-sync") == "$sync_sha" ]]
+mkdir -p "$work/accepted/tools"
+[[ $# == 0 || ( $# == 1 && $1 == --synthetic-old ) ]]
+if [[ $# == 1 ]]; then
+  driver="$work/transaction.fixture.sh"
+  cp "$repo/tools/vm36-release-transaction.sh" "$driver"
+fi
+for i in "${!files[@]}"; do
+  if [[ $# == 1 ]]; then
+    printf '#!/bin/sh\n# synthetic installed %s\n' "${files[i]}" > "$work/accepted/${files[i]}"
+    test_sha=$(file_sha "$work/accepted/${files[i]}")
+    sed -i "s/${accepted_old[i]}/$test_sha/" "$driver"
+    accepted_old[i]=$test_sha
+  else
+    fixture_blob "${files[i]}" "${accepted_old[i]}" > "$work/accepted/${files[i]}"
+  fi
+  [[ $(file_sha "$work/accepted/${files[i]}") == "${accepted_old[i]}" ]]
+done
 export REAL_FLOCK
 REAL_FLOCK=$(command -v flock)
-export case_name fixture app_fixture
+export case_name fixture app_fixture selected_base
 
 # Network and router state are fixtures. File operations, lock descriptors, Bash and BusyBox awk are real.
 crontab() {
@@ -40,7 +66,11 @@ jq() { return 1; }
 mv() {
   local src=${*: -2:1}
   if [[ $case_name == install && $src == */router-candidate-gate.sh ]]; then return 47; fi
-  busybox mv "$@"
+  busybox mv "$@" || return 1
+  if [[ $case_name == upgrade_sync_after && $src == */vm36-paired-probe.sh && ! -e $fixture/drifted ]]; then
+    touch "$fixture/drifted"
+    printf '# concurrent change\n' >> "$app_fixture/sidecar-auto-sync.sh"
+  fi
 }
 ln() {
   busybox ln "$@" || return 1
@@ -88,11 +118,18 @@ prepare() {
   fi
   for i in "${!files[@]}"; do
     name=${files[i]}
-    if (( i < 2 )); then
+    if [[ $selected_base == "$accepted_base" ]]; then
+      mkdir -p "$app_fixture/tools"
+      cp "$work/accepted/$name" "$app_fixture/$name"
+      chmod 751 "$app_fixture/$name"
+    elif (( i < 2 )); then
       printf '#!/bin/sh\n# fixture baseline %s\n' "$name" > "$app_fixture/$name"
       chmod 751 "$app_fixture/$name"
     fi
     cp "$repo/$name" "$stage/release/$name"
+    if [[ $selected_base == "$accepted_base" ]]; then
+      printf '\n# fixture upgrade %s\n' "$name" >> "$stage/release/$name"
+    fi
     if [[ $name == cf-dns-speedup.sh ]]; then
       case $case_name in
         diag_error) printf '#!/bin/sh\nexit 28\n' > "$stage/release/$name";;
@@ -105,9 +142,22 @@ prepare() {
   done
 }
 
-for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http sync_drift foreign; do
+for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http sync_drift foreign \
+    upgrade upgrade_old_{0,1,2} upgrade_manifest_{0,1,2} upgrade_payload_{0,1,2} \
+    upgrade_missing_probe upgrade_already_new upgrade_sync_before upgrade_sync_after unknown_base; do
+  selected_base=$legacy_base
+  case $case_name in upgrade*) selected_base=$accepted_base;; unknown_base) selected_base=$commit;; esac
   prepare
   case $case_name in
+    upgrade_old_*) echo changed >> "$app_fixture/${files[${case_name##*_}]}";;
+    upgrade_payload_*) echo changed >> "$stage/release/${files[${case_name##*_}]}";;
+    upgrade_manifest_*)
+      # A matching manifest and installed drift must still fail the independent release pin.
+      i=${case_name##*_}
+      echo changed >> "$app_fixture/${files[i]}"
+      sed -i "s/${accepted_old[i]}/$(file_sha "$app_fixture/${files[i]}")/" "$stage/manifest.tsv";;
+    upgrade_missing_probe) rm "$app_fixture/${files[2]}";;
+    upgrade_already_new) cp "$stage/release/${files[2]}" "$app_fixture/${files[2]}";;
     same_probe|preexisting|symlink)
       mkdir "$app_fixture/tools"
       case $case_name in
@@ -116,7 +166,7 @@ for case_name in success same_probe empty_history empty_pool missing_history mal
         symlink) ln -s /nonexistent "$app_fixture/${files[2]}";;
       esac;;
     wrong_old) echo changed >> "$app_fixture/${files[1]}";;
-    wrong_sync) echo changed >> "$app_fixture/sidecar-auto-sync.sh";;
+    wrong_sync|upgrade_sync_before) echo changed >> "$app_fixture/sidecar-auto-sync.sh";;
     missing_history) rm "$app_fixture/passwall-node-observation-history.tsv";;
     malformed_history) : > "$app_fixture/passwall-node-observation-history.tsv";;
     lock) exec {holder}>>"$fixture/tmp/${lock_names[2]}"; "$REAL_FLOCK" -n "$holder";;
@@ -127,11 +177,13 @@ for case_name in success same_probe empty_history empty_pool missing_history mal
     if [[ -f $path && ! -L $path ]]; then cp -p "$path" "$fixture/prior-$i"; fi
   done
   rc=0
-  bash -c 'source "$1"; release "$2" "$3" "$4"' _ "$repo/tools/vm36-release-transaction.sh" \
-    "$stage" "$commit" "$fixture" > "$fixture/result" 2>&1 || rc=$?
+  selector=()
+  [[ $selected_base == "$legacy_base" ]] || selector+=("$selected_base")
+  bash -c 'source "$1"; shift; release "$@"' _ "$driver" \
+    "$stage" "$commit" "$fixture" "${selector[@]}" > "$fixture/result" 2>&1 || rc=$?
   if [[ $case_name == lock ]]; then exec {holder}>&-; fi
   case $case_name in
-    success|same_probe|empty_history|empty_pool)
+    success|same_probe|empty_history|empty_pool|upgrade)
       if (( rc != 0 )); then cat "$fixture/result"; exit 1; fi
       grep -Fxq "VM36_RELEASE=PASS commit=$commit" "$fixture/result"
       pool=1; history=1
@@ -144,12 +196,15 @@ for case_name in success same_probe empty_history empty_pool missing_history mal
       for i in "${!files[@]}"; do
         if [[ -f $fixture/prior-$i ]]; then cmp "$fixture/prior-$i" "${backup[0]}/${files[i]}"; fi
       done
-      n=3; [[ $case_name != same_probe ]] || n=4
+      if [[ $case_name == upgrade ]]; then cmp "$stage/manifest.tsv" "${backup[0]}/manifest.tsv"; fi
+      n=3; [[ $case_name != same_probe && $case_name != upgrade ]] || n=4
       [[ $(find "${backup[0]}" -type f | wc -l) -eq $n ]]
       ;;
     *)
       [[ $rc != 0 ]] || { echo "unexpected success: $case_name"; exit 1; }
       case $case_name in
+        upgrade_sync_after) grep -Fxq 'rollback=verified' "$fixture/result";;
+        upgrade*|unknown_base) [[ ! -e $fixture/root/openwrt-backup ]];;
         preexisting|symlink|wrong_old|wrong_sync|missing_history|lock|fake) [[ ! -e $fixture/root/openwrt-backup ]];;
         foreign) [[ $rc == 90 ]]; grep -Fxq 'rollback_conflict=router-candidate-gate.sh' "$fixture/result";;
         *) grep -Fxq 'rollback=verified' "$fixture/result" || { cat "$fixture/result"; exit 1; };;
@@ -168,8 +223,8 @@ for case_name in success same_probe empty_history empty_pool missing_history mal
       ;;
   esac
   case $case_name in
-    wrong_sync) ;;
-    sync_drift)
+    wrong_sync|upgrade_sync_before) ;;
+    sync_drift|upgrade_sync_after)
       grep -Fq 'failure_step=after_production_sync_sha' "$fixture/result"
       [[ $(tail -n 1 "$app_fixture/sidecar-auto-sync.sh") == '# concurrent change' ]];;
     *) cmp "$work/production-sync" "$app_fixture/sidecar-auto-sync.sh";;

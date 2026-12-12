@@ -7,6 +7,24 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "paired probe test failed: $*" >&2; exit 1; }
 
+if command -v jq >/dev/null; then
+  (
+    RUNTIME_JSON="$tmp/profile.json"
+    profile_for() {
+      jq -n --argjson stream "$1" '{outbounds:[{tag:"probe",protocol:"vmess",settings:{port:443},streamSettings:$stream}]}' >"$RUNTIME_JSON"
+      pair_transport_profile probe
+    }
+    ws=$(profile_for '{"method":"ws","wsSettings":{"path":"/a"}}')
+    [[ $(jq -r .method <<<"$ws") == ws ]] || fail modern_ws
+    [[ $ws == "$(profile_for '{"network":"ws","wsSettings":{"path":"/a"}}')" ]] || fail legacy_ws
+    [[ $ws != "$(profile_for '{"method":"ws","wsSettings":{"path":"/b"}}')" ]] || fail path_fingerprint
+    [[ $(profile_for '{}') == "$(profile_for '{"method":"raw","network":"tcp"}')" ]] || fail default_raw
+    for stream in '{"method":"grpc"}' '{"method":"ws","network":"raw"}' '{"method":"ws","sockopt":{"dialerProxy":"other"}}'; do
+      if profile_for "$stream" >/dev/null; then fail unsupported_profile; fi
+    done
+  )
+elif [[ ${CFIP_REQUIRE_REAL_FLOCK:-0} == 1 ]]; then fail missing_jq; fi
+
 prod=104.17.1.10
 idle=172.67.74.75
 table="$tmp/netstat"
