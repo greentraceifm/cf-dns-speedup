@@ -175,6 +175,217 @@ def owned_tcp(pid, state="01"):
     return flows
 
 
+def held_sockets(pid):
+    """Keep inode identity so reusing a tuple cannot preserve an old flow."""
+    inodes = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        target = os.readlink(fd)
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    flows = set()
+    for table in ("tcp", "tcp6"):
+        for line in Path("/proc/net", table).read_text().splitlines()[1:]:
+            row = line.split()
+            if row[9] not in inodes or row[3] == "0A":
+                continue
+            if table != "tcp" or row[3] != "01":
+                raise EvidenceError("additional or unresolved TCP flow")
+            endpoints = []
+            for raw in row[1:3]:
+                host, port = raw.split(":")
+                endpoints.append((socket.inet_ntoa(bytes.fromhex(host)[::-1]), int(port, 16)))
+            flows.add((row[9], *endpoints))
+    return frozenset(flows)
+
+
+@dataclass(frozen=True)
+class TcpStamp:
+    generation: tuple
+    active: int
+    passive: int
+
+
+@dataclass(frozen=True)
+class QuietFrame:
+    stamp: TcpStamp
+    flows: frozenset
+
+
+def tcp_stamp(pid):
+    # All three fixture hops share one disconnected Linux network namespace.
+    stat = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[-1].split()
+    rows = [row.split()[1:] for row in Path("/proc/net/snmp").read_text().splitlines()
+            if row.startswith("Tcp:")]
+    if len(rows) != 2 or len(rows[0]) != len(rows[1]) or len(stat) < 20 or stat[0] == "Z":
+        raise EvidenceError("missing TCP counters or process generation")
+    counts = []
+    for name in ("ActiveOpens", "PassiveOpens"):
+        if rows[0].count(name) != 1 or not rows[1][rows[0].index(name)].isdecimal():
+            raise EvidenceError("invalid TCP open counter")
+        counts.append(int(rows[1][rows[0].index(name)]))
+    return TcpStamp((pid, int(stat[19])), *counts)
+
+
+def quiet_frame(pid):
+    before = tcp_stamp(pid)
+    flows = held_sockets(pid)
+    if tcp_stamp(pid) != before:
+        raise EvidenceError("unstable TCP snapshot")
+    return QuietFrame(before, flows)
+
+
+def quiet_listener(lane):
+    return (LOOPBACK, ORDINARY_PORT) if lane is None else lane.listener
+
+
+def quiet_peer(lane, ingress, edge, baseline, first, second, finished):
+    """Pure, lab-only verifier. Reject churn through the end of the body."""
+    caller, listener = ingress
+    if listener != quiet_listener(lane) or caller[0] != LOOPBACK:
+        raise EvidenceError("unexpected SOCKS caller")
+    if not baseline.flows <= first.flows or any(local in {item.listener for item in FIXED_LANES}
+                                                for _, local, _ in baseline.flows):
+        raise EvidenceError("baseline changed or restricted lane in use")
+    # Compare all inodes and endpoints before projecting to the dial tuple.
+    if first.flows != second.flows:
+        raise EvidenceError("held socket identity changed")
+    added = first.flows - baseline.flows
+    if len(added) != 2 or len({inode for inode, _, _ in first.flows}) != len(first.flows):
+        raise EvidenceError("busy or missing SOCKS ingress")
+    inbound = only([flow for flow in added if flow[1:] == (listener, caller)], "new ingress")
+    dial, = added - {inbound}
+    if dial[2] != edge:
+        raise EvidenceError("wrong actual peer")
+    # Caller -> SOCKS, client -> WSS edge, edge -> origin. Every hop has
+    # both endpoints on loopback. This budget is specific to the fixture.
+    start = baseline.stamp
+    expected = TcpStamp(start.generation, start.active + 3, start.passive + 3)
+    if not first.stamp == second.stamp == finished == expected:
+        raise EvidenceError("unexpected TCP opens or process change")
+    return dial[1:]
+
+
+def short_ordinary_connection():
+    # Complete SOCKS negotiation and close without a CONNECT or a new download.
+    with socket.create_connection((LOOPBACK, ORDINARY_PORT), timeout=5) as sock, sock.makefile("rb") as stream:
+        if socks_auth(sock, stream, None) != b"\x05\x00":
+            raise AssertionError("short ordinary handshake failed")
+        sock.shutdown(socket.SHUT_WR)
+        if stream.read(1):
+            raise AssertionError("unexpected short ordinary response")
+
+
+def held_transfer(pid, upstream_pid, origin, passwords, lane, edge, *, existing, scenario):
+    """Capture the two frames while each download is held after its first block."""
+    port = quiet_listener(lane)[1]
+    ports = [port, ORDINARY_PORT] if scenario == "overlap" else [port]
+    gate = origin.fixed_gate = threading.Event()
+    old_ready = threading.Event()
+    ready = threading.Barrier(len(ports) + 1, timeout=15)
+    ingress = {}
+
+    def hold(key, endpoints):
+        ingress[key] = endpoints
+        ready.wait()
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        try:
+            if existing:
+                old = pool.submit(download, ORDINARY_PORT, origin.server_port, None, None, lambda _: old_ready.set())
+                if not old_ready.wait(8):
+                    raise AssertionError("existing transfer did not start")
+            baseline = quiet_frame(pid)
+            if len(baseline.flows) != (2 if existing else 0):
+                raise EvidenceError("unexpected ordinary baseline")
+            # Two ordinary callers share the same listener, never the same request key.
+            tasks = [pool.submit(download, p, origin.server_port, None, None,
+                                 lambda endpoints, key=i: hold(key, endpoints), passwords.get(p))
+                     for i, p in enumerate(ports)]
+            ready.wait()
+            first = quiet_frame(pid)
+            upstream = owned_tcp(upstream_pid)
+            if scenario == "short":
+                short_ordinary_connection()
+            second = quiet_frame(pid)
+            if existing and old.done():
+                raise AssertionError("ordinary download ended during hold")
+        finally:
+            gate.set()
+            origin.fixed_gate = None
+        receipts = [task.result() for task in tasks]
+        if existing:
+            previous = only(origin.received(old.result()), "ordinary baseline receipt")
+            if previous.origin_source[0] != NORMAL or not any(
+                    flow[1:] == (previous.upstream_source, (NORMAL, UPSTREAM_PORT)) for flow in baseline.flows):
+                raise AssertionError("ordinary baseline dial mismatch")
+        finished = tcp_stamp(pid)
+
+    arrival = only(origin.received(receipts[0]), "quiet oracle")
+    if arrival.origin_source[0] != edge[0]:
+        raise AssertionError("wrong origin source")
+    args = (lane, ingress[0], edge, baseline, first, second, finished)
+    if scenario == "overlap":
+        if len(first.flows - baseline.flows) != 4 or ingress[0] == ingress[1]:
+            raise AssertionError("ordinary overlap absent")
+        must_reject(quiet_peer, *args)
+        return
+    if scenario == "short":
+        extra = replace(first.stamp, active=first.stamp.active + 1, passive=first.stamp.passive + 1)
+        if first.flows != second.flows or second.stamp != extra or finished != extra:
+            raise AssertionError("short connection was not confined between frames")
+        must_reject(quiet_peer, *args)
+        # Removing only the extra open must turn the same two frames into
+        # valid evidence. The real window above remains rejected.
+        args = (*args[:5], replace(second, stamp=first.stamp), first.stamp)
+    dial = quiet_peer(*args)
+    if (edge, dial[0]) not in upstream or (arrival.upstream_source, edge) != dial:
+        raise AssertionError("dial did not match upstream receipt")
+    if scenario == "short":
+        return
+    if existing:
+        must_reject(quiet_peer, *args[:3], replace(baseline, flows=frozenset()), *args[4:])
+        # Replace one inode at a time with the same endpoints. Cover the
+        # pre-existing sockets and both new sockets independently.
+        for flow in second.flows:
+            changed = second.flows - {flow} | {("stale", *flow[1:])}
+            must_reject(quiet_peer, *args[:5], replace(second, flows=changed), finished)
+        must_reject(quiet_peer, *args[:-1], replace(finished, active=finished.active + 1))
+        must_reject(quiet_peer, *args[:-1], replace(finished, generation=(pid, -1)))
+    else:
+        other = (NORMAL if edge[0] == CANDIDATE else CANDIDATE, UPSTREAM_PORT)
+        other_lane = next(item for item in FIXED_LANES if item != lane)
+        must_reject(quiet_peer, lane, ingress[0], other, *args[3:])
+        must_reject(quiet_peer, other_lane, *args[1:])
+
+
+def ordinary_window(pid, upstream_pid, origin):
+    """Stock SOCKS only. No extra listener, dialer, access or info records."""
+    for existing, scenario in ((False, "stable"), (True, "stable"), (True, "overlap"), (True, "short")):
+        held_transfer(pid, upstream_pid, origin, {}, None, (NORMAL, UPSTREAM_PORT),
+                      existing=existing, scenario=scenario)
+
+
+def existing_traffic_window(pid, upstream_pid, origin, passwords, *, split):
+    """Retain an ordinary same-edge socket pair throughout each held transfer."""
+    for scenario in ("stable", "overlap", "short"):
+        held_transfer(pid, upstream_pid, origin, passwords, FIXED_LANES[0], (NORMAL, UPSTREAM_PORT),
+                      existing=True, scenario=scenario)
+    if split:
+        held_transfer(pid, upstream_pid, origin, passwords, FIXED_LANES[1], (CANDIDATE, UPSTREAM_PORT),
+                      existing=True, scenario="stable")
+    print(f"LAB_OK existing_traffic same_edge=1 verified={1 + int(split)} overlapping_rejected=1 "
+          "stale_inode_rejected=1 new_inode_rejected=2 short_between_frames_rejected=1")
+
+
+def quiet_window(pid, upstream_pid, origin, passwords, *, split):
+    """No Xray logs. Cross-check two held samples with an independent origin."""
+    for index, lane in enumerate(FIXED_LANES):
+        edge = (CANDIDATE if split and index else NORMAL, UPSTREAM_PORT)
+        for scenario in ("stable", "overlap"):
+            held_transfer(pid, upstream_pid, origin, passwords, lane, edge, existing=False, scenario=scenario)
+    print("LAB_OK quiet_window no_access_info=1 verified=2 busy_rejected=2 wrong_claims_rejected=4")
+
+
 def socks_auth(sock, stream, password):
     method = b"\x02" if password is not None else b"\x00"
     sock.sendall(b"\x05\x01" + method)

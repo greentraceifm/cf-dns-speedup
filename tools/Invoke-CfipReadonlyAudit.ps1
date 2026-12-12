@@ -41,15 +41,15 @@ function Invoke-OpenClawCommand {
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $result = @(& $ssh @sshOptions $openClaw $RemoteCommand 2>&1)
+        $result = @(& $ssh @sshOptions $openClaw $RemoteCommand 2>$null)
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousErrorActionPreference
     }
-    $result | ForEach-Object { Write-Output "$_" }
     if ($exitCode -ne 0) {
         throw "OpenClaw command failed with exit code $exitCode. Stopped without credential fallback."
     }
+    $result | ForEach-Object { Write-Output "$_" }
 }
 
 Write-Output '=== .110 fixed read-only audit ==='
@@ -63,79 +63,256 @@ set -eu
 umask 077
 APP=/root/cf-dns-speedup
 printf 'VM36_TIME='; date '+%F %T %z'
-printf 'SYNC_REPORT_BEGIN\n'
-if [ -r "$APP/sidecar-auto-sync.latest.tsv" ]; then cat "$APP/sidecar-auto-sync.latest.tsv"; else echo MISSING; fi
-printf 'SYNC_REPORT_END\n'
-printf 'SYNC_LOG_LAST='
-tail -n 1 "$APP/sidecar-auto-sync.log" 2>/dev/null || true
+# BEGIN VM36 SUMMARY
+export LC_ALL=C
 printf 'DEPLOYED_SCRIPT_HASHES_BEGIN\n'
 sha256sum "$APP/cf-dns-speedup.sh" "$APP/router-candidate-gate.sh" "$APP/sidecar-auto-sync.sh"
 printf 'DEPLOYED_SCRIPT_HASHES_END\n'
-printf 'RESERVE_IMPORT_FLAG='
-if [ -r "$APP/sidecar-auto-sync.env" ]; then
-    awk -F= '$1 == "CFIP_AUTO_SYNC_RESERVE_ENABLED" {gsub(/[[:space:]\047\042]/, "", $2); print $2; found=1} END {if (!found) print "unset"}' "$APP/sidecar-auto-sync.env"
-else
-    echo MISSING_ENV
-fi
+config_summary() {
+    if [ ! -f "$1" ] || [ -L "$1" ] || [ ! -r "$1" ]; then echo MISSING_CONFIG; return; fi
+    awk -F= -v group="$2" '
+        group=="repair" && $1 !~ /^CFST_(OBSERVE_CRON|OBSERVE_GUARD_REPAIR_APPLY|OBSERVE_EMERGENCY_REFRESH_APPLY|GUARD_REPAIR_APPLY|EMERGENCY_REFRESH_APPLY|PASSWALL_STABLE_REPAIR|PASSWALL_STABLE_REPAIR_APPLY|PASSWALL_STABLE_REPAIR_MIN_STABLE|PASSWALL_STABLE_REPAIR_MIN_SPEED|PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS|PASSWALL_REAL_PASS_MAX_AGE_SECONDS)$/ {next}
+        group=="apply" && $1 !~ /^CFIP_AUTO_SYNC_(APPLY|COMPETITION_APPLY|PRIMARY_PROMOTION_APPLY)$/ {next}
+        {
+            v=$2
+            if (v ~ /^"[^"]*"$/ || v ~ /^\047[^\047]*\047$/) v=substr(v,2,length(v)-2)
+            if ($1=="CFST_OBSERVE_CRON") ok=(v ~ /^[0-9*,\/ -]+$/ && split(v,fields," ")==5)
+            else if ($1 ~ /_MIN_SPEED$/) ok=(v ~ /^[0-9]+([.][0-9]+)?$/ && length(v)<=10)
+            else if ($1 ~ /_(MIN_STABLE|AGE_SECONDS)$/) ok=(v ~ /^[0-9]+$/ && length(v)<=10)
+            else ok=(v ~ /^[01]$/)
+            print $1 "=" (NF==2 && ok && length(v)<=64 ? v : "invalid")
+        }' "$1"
+}
 printf 'STABLE_REPAIR_CONFIG_BEGIN\n'
-if [ -r "$APP/config.env" ]; then
-    grep -E '^(CFST_OBSERVE_CRON|CFST_OBSERVE_GUARD_REPAIR_APPLY|CFST_OBSERVE_EMERGENCY_REFRESH_APPLY|CFST_GUARD_REPAIR_APPLY|CFST_EMERGENCY_REFRESH_APPLY|CFST_PASSWALL_STABLE_REPAIR|CFST_PASSWALL_STABLE_REPAIR_APPLY|CFST_PASSWALL_STABLE_REPAIR_MIN_STABLE|CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED|CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS|CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS)=' "$APP/config.env" || true
-else
-    echo MISSING_CONFIG
-fi
+config_summary "$APP/config.env" repair
 printf 'STABLE_REPAIR_CONFIG_END\n'
+printf 'APPLY_FLAGS_BEGIN\n'
+config_summary "$APP/sidecar-auto-sync.env" apply
+printf 'APPLY_FLAGS_END\n'
+# BEGIN RESERVE AUDIT
+(
+    set --
+    for file in sidecar-auto-sync.env sidecar-auto-sync.latest.tsv sidecar-auto-sync-history.tsv sidecar-auto-sync.log emergency-reserve.latest.tsv; do
+        path="$APP/$file"
+        if [ -f "$path" ] && [ ! -L "$path" ] && [ -r "$path" ]; then
+            case "$file" in
+                sidecar-auto-sync.env) set -- "$@" have_env=1 ;;
+                emergency-reserve.latest.tsv) set -- "$@" have_report=1 ;;
+            esac
+            set -- "$@" "part=$file" "$path"
+        fi
+    done
+    LC_ALL=C awk -F '\t' -v now="$(date +%s)" '
+    BEGIN {
+        sync_header="observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail"
+        reserve_header="observed_at\tsource\tsource_rows\tnew_rows\texcluded_occupied\tstale_rows\taccepted_rows\tqualified_review_count\tstatus"
+        skips["restricted reserve export unavailable"]="export_unavailable"
+        skips["emergency reserve import failed"]="import_failed"
+        skips["no confirmed import report"]="unconfirmed"
+    }
+    function epoch(stamp,    fields,t) {
+        if (length(stamp)!=19 || stamp !~ /^[0-9]+-[0-9]+-[0-9]+ [0-9]+:[0-9]+:[0-9]+$/) return -1
+        fields=stamp
+        gsub(/[-:]/," ",fields)
+        t=mktime(fields)
+        return (t>0 && strftime("%Y-%m-%d %H:%M:%S",t)==stamp) ? t : -1
+    }
+    function task_start(detail,    n,parts,id) {
+        n=split(detail,parts,"task_id=")
+        if (n!=2 || (parts[1]!="" && parts[1]!~/;$/)) return -1
+        id=parts[2]
+        if (id !~ /^[0-9]+T[0-9]+-[1-9][0-9]*$/ || substr(id,9,1)!="T" || substr(id,16,1)!="-") return -1
+        return epoch(substr(id,1,4) "-" substr(id,5,2) "-" substr(id,7,2) " " substr(id,10,2) ":" substr(id,12,2) ":" substr(id,14,2))
+    }
+    function sync_status(s) {
+        return s ~ /^(awaiting_primary_repair_candidate|awaiting_primary_baseline|awaiting_safe_competition_transition|awaiting_multiday_gate|no_candidate|already_present|primary_planned|planned|primary_updated|updated)$/
+    }
+    function reserve_row(    i) {
+        observed=epoch($1)
+        if (NF!=9 || observed<0) return ""
+        if ($2 !~ /^\/tmp\/cfip-sidecar-auto-sync[.][A-Za-z0-9]+\/reserve-candidates[.]tsv$/ ||
+            length($2)!=length("/tmp/cfip-sidecar-auto-sync.XXXXXX/reserve-candidates.tsv")) return ""
+        for (i=3;i<=8;i++) if ($i !~ /^([0-9]|1[0-2])$/) return ""
+        # Duplicates are uncounted. New rows include failures. Review is historical.
+        if ($7+0>$4+0 || $4+$5+$6>$3+0) return ""
+        # One export epoch covers all rows. Occupancy is checked before age.
+        if ($6>0 && $5+$6!=$3+0) return ""
+        if ($9=="no_source") {
+            if ($3!=0 || $8!=0) return ""
+        } else if ($9!=($3==0 ? "no_candidates" : ($4>0 ? "updated" : "already_processed"))) return ""
+        status=$9
+        return sprintf("%s status=%s source_rows=%d new_rows=%d occupied=%d stale=%d accepted=%d review=%d",$1,$9,$3,$4,$5,$6,$7,$8)
+    }
+    part=="sidecar-auto-sync.env" {
+        if ($0 ~ /^[ \t]*(export[ \t]+)?CFIP_AUTO_SYNC_RESERVE_ENABLED([ \t=]|$)/) {
+            value=$0
+            sub(/^[ \t]*(export[ \t]+)?CFIP_AUTO_SYNC_RESERVE_ENABLED=/,"",value)
+            sub(/[ \t]+(#.*)?$/,"",value)
+            if (++flags==1 && value ~ /^([01]|"[01]"|\047[01]\047)$/) flag=(value~/1/ ? "1" : "0")
+            else flag="invalid"
+        }
+        next
+    }
+    part=="sidecar-auto-sync.latest.tsv" {
+        if (FNR==1) latest_header=($0==sync_header)
+        if (FNR==2 && NF==6 && epoch($1)>0 && sync_status($2)) {
+            summary=$1 " status=" $2
+            if ($4 ~ /^auto[1-4]?[.]greentraceifm[.]top$/) summary=summary " slot=" $4
+        }
+        latest_rows=FNR
+        latest=$0
+        next
+    }
+    part=="sidecar-auto-sync-history.tsv" {
+        if (FNR==1) { history_header=($0==sync_header); next }
+        previous=finished
+        finished=epoch($1)
+        started=(NF==6 ? task_start($6) : -1)
+        terminal=$2
+        history=$0
+        next
+    }
+    part=="sidecar-auto-sync.log" {
+        stamp=substr($0,1,19)
+        message=substr($0,21)
+        # The generic log tail can contain the very same untrusted line.
+        tail="redacted"
+        if (substr($0,20,1)==" ") {
+            if (message ~ /^reserve observation / && epoch(stamp)>0) tail=stamp " reserve_observation"
+            else if (message ~ /^ERROR: / && epoch(stamp)>0) {
+                tail=stamp " error"
+                if (epoch(stamp)>finished) newer_error=1
+            } else if (message ~ /^Cloudflare (primary|competition) slot sync complete: / && epoch(stamp)>0) tail=stamp " sync_complete"
+        }
+        if (message !~ /^reserve([[:space:]]|$)/ && $0 !~ /reserve[[:space:]]+observation/) next
+        attempted=epoch(stamp)
+        if (attempted>=started) attempts++
+        result=skip=""
+        if (substr($0,20,1)!=" ") next
+        if (message ~ /^reserve observation result: (updated|already_processed|no_candidates)$/) {
+            result=substr(message,length("reserve observation result: ")+1)
+        } else if (sub(/^reserve observation skipped: /,"",message) && (message in skips)) skip=skips[message]
+        next
+    }
+    part=="emergency-reserve.latest.tsv" {
+        if (FNR==1) report_header=($0==reserve_header)
+        if (FNR==2) report=reserve_row()
+        report_rows=FNR
+    }
+    # Only the sync has a task ID. Bound the association by the latest due
+    # 04:35 run, its history event (failures leave latest intact) and log order.
+    function correlate(    due,at) {
+        if (flag=="0") return "disabled"
+        if (flag!="1") return "unknown_flag"
+        if (now !~ /^[1-9][0-9]+$/) return "unverified_sync"
+        due=epoch(strftime("%Y-%m-%d 04:35:00",now))
+        if (due<0) return "unverified_sync"
+        if (now<due) due-=86400
+        if (!history_header || started<=0 || finished<started || finished>now || finished-started>1800) return "unverified_sync"
+        if (started<due) return "stale"
+        if (terminal ~ /^(failed|failed_rolled_back|rollback_failed)$/) return "sync_failed"
+        if (!sync_status(terminal) ||
+            !latest_header || latest_rows!=2 || latest!=history || previous>=started || newer_error) return "unverified_sync"
+        if (!attempted) return "missing_attempt"
+        if (attempted<0 || (result=="" && skip=="")) return "invalid_attempt"
+        if (attempted<started) return "stale"
+        if (attempted>finished || attempts!=1) return "ambiguous_attempt"
+        at=strftime("%Y-%m-%d %H:%M:%S",attempted)
+        if (skip!="") { attempt=at " skipped=" skip; return "skipped" }
+        attempt=at " result=" result
+        if (!have_report) return "missing"
+        if (!report_header || report_rows!=2 || report=="") return "invalid"
+        if (observed<started) return "stale"
+        if (observed>attempted || attempted-observed>180 || result!=status) return "mismatch"
+        return "same_cycle " report
+    }
+    END {
+        if (!flags) flag=(have_env ? "unset" : "MISSING_ENV")
+        verdict=correlate()
+        print "SYNC_LATEST=" (latest_header && latest_rows==2 && summary!="" ? summary : "unavailable")
+        if (history_header && finished>0 && started>0 && started<=finished &&
+            (sync_status(terminal) || terminal ~ /^(failed|failed_rolled_back|rollback_failed)$/))
+            print "SYNC_HISTORY_LAST=" strftime("%Y-%m-%d %H:%M:%S",finished) " status=" terminal
+        else print "SYNC_HISTORY_LAST=unavailable"
+        print "SYNC_LOG_LAST=" (tail!="" ? tail : "unknown")
+        print "RESERVE_IMPORT_FLAG=" flag
+        print "RESERVE_LAST_ATTEMPT=" (attempt!="" ? attempt : verdict)
+        print "RESERVE_LAST_REPORT=" verdict
+    }' "$@" </dev/null
+)
+# END RESERVE AUDIT
 printf 'CANDIDATE_FILES_BEGIN\n'
 for file in \
     champion-pool.tsv \
     passwall-node-observation-history.tsv \
     passwall-stable-repair.latest.tsv \
     passwall-stable-repair.real-diagnostics.latest.tsv \
-    reserve-candidates.latest.tsv \
     emergency-reserve-pool.tsv \
     router-reserve-canary-history.tsv \
     router-reserve-passwall-qualified.tsv \
     router-candidate-competition-qualified.tsv
 do
     path="$APP/$file"
-    if [ -r "$path" ]; then
-        printf 'FILE=%s LINES=' "$file"
-        wc -l < "$path" | tr -d ' '
-        tail -n 12 "$path"
+    if [ -f "$path" ] && [ ! -L "$path" ] && [ -r "$path" ]; then
+        awk -F '\t' -v file="$file" '
+            NR==1 { observation=($1=="observed_at" && $9=="speed_MBps" && $10=="http" && $11=="status"); next }
+            file=="passwall-stable-repair.latest.tsv" && NF==5 {
+                if ($4 ~ /^(blocked_no_passwall_record|skip_cooldown|skip_not_degraded|blocked_gate_error|blocked_unknown_occupancy|blocked_insufficient_stable_pool|blocked_no_stable_candidate|update)$/)
+                    action=$4
+                if (match($5,/;final=[0-9]+;/)) final=substr($5,RSTART+7,RLENGTH-8)
+            }
+            file=="passwall-stable-repair.real-diagnostics.latest.tsv" && NF==8 && $8=="qualified" {qualified++}
+            file=="emergency-reserve-pool.tsv" && NF==8 && $6=="awaiting_passwall_gate" {review++}
+            END {
+                printf "FILE=%s LINES=%d",file,NR
+                if (file=="passwall-stable-repair.latest.tsv" && NR==2 && action!="") {
+                    printf " action=%s",action
+                    if (length(final)>0 && length(final)<=8) printf " final=%d",final
+                }
+                if (file=="passwall-stable-repair.real-diagnostics.latest.tsv") printf " qualified_rows=%d",qualified
+                if (file=="emergency-reserve-pool.tsv") printf " review_rows=%d",review
+                if (file=="passwall-node-observation-history.tsv" && observation && NR>1 && NF==12 &&
+                    length($1)==19 && $1 ~ /^[0-9]+-[0-9]+-[0-9]+ [0-9]+:[0-9]+:[0-9]+$/ &&
+                    $9 ~ /^[0-9]+([.][0-9]+)?$/ && length($9)<=12 && $10 ~ /^[0-9][0-9][0-9]$/ && $11 ~ /^(ok|degraded|unknown)$/)
+                    printf " last=%s speed_MBps=%s http=%s status=%s",$1,$9,$10,$11
+                print ""
+            }' "$path"
     else
         printf 'FILE=%s MISSING\n' "$file"
     fi
 done
 printf 'CANDIDATE_FILES_END\n'
 printf 'CRON_BEGIN\n'
-crontab -l 2>/dev/null | grep -E 'sidecar-auto-sync|06:30' || true
+if jobs=$(crontab -l 2>/dev/null); then
+    printf '%s\n' "$jobs" | awk '
+        /^[[:space:]]*#/ {next}
+        /sidecar-auto-sync[.]sh/ {sync++; if ($1=="35" && $2=="4" && $3=="*" && $4=="*" && $5=="*") daily++}
+        /passwall-node-observe[.]sh|observe-current/ {observe++}
+        END {printf "SYNC_JOBS=%d DAILY_0435=%d OBSERVE_JOBS=%d\n",sync,daily,observe}'
+else
+    echo CRON=unavailable
+fi
 printf 'CRON_END\n'
-printf 'PASSWALL_OBSERVE_CRON_BEGIN\n'
-crontab -l 2>/dev/null | grep -E 'passwall-node-observe|observe-current' || true
-printf 'PASSWALL_OBSERVE_CRON_END\n'
-printf 'PASSWALL_OBSERVE_HISTORY_TAIL_BEGIN\n'
-if [ -r "$APP/passwall-node-observation-history.tsv" ]; then
-    tail -n 12 "$APP/passwall-node-observation-history.tsv"
+observe_log="$APP/passwall-node-observe.log"
+if [ -f "$observe_log" ] && [ ! -L "$observe_log" ] && [ -r "$observe_log" ]; then
+    awk '
+        / passwall node observe completed: status=(ok|degraded)$/ {last=($NF=="status=ok" ? "ok" : "degraded")}
+        / passwall-node-check failed:/ {last="failed"}
+        / skip: / {last="skipped"}
+        END {print "OBSERVE_LOG_LAST_EVENT=" (last!="" ? last : "unknown")}' "$observe_log"
 else
-    echo MISSING
+    echo OBSERVE_LOG_LAST_EVENT=missing
 fi
-printf 'PASSWALL_OBSERVE_HISTORY_TAIL_END\n'
-printf 'PASSWALL_OBSERVE_LOG_TAIL_BEGIN\n'
-if [ -r "$APP/passwall-node-observe.log" ]; then
-    tail -n 20 "$APP/passwall-node-observe.log"
+if processes=$(ps w 2>/dev/null); then
+    printf '%s\n' "$processes" | awk '
+        $1 ~ /^[0-9]+$/ && /(^|[[:space:]]|\/)xray([[:space:]]|$)/ {xray++}
+        $1 ~ /^[0-9]+$/ && /(cf-dns-speedup|sidecar-auto-sync|router-candidate-gate|passwall-node-observe)[.]sh([[:space:]]|$)/ {cfip++}
+        END {printf "XRAY_PROCESS_MATCHES=%d CFIP_PROCESS_MATCHES=%d\n",xray,cfip}'
 else
-    echo MISSING
+    echo PROCESS_COUNTS=unavailable
 fi
-printf 'PASSWALL_OBSERVE_LOG_TAIL_END\n'
-printf 'PASSWALL_STABLE_GATE_CONFIG_BEGIN\n'
-if [ -r "$APP/config.env" ]; then
-    grep -E '^(CFST_PASSWALL_STABLE_REPAIR|CFST_PASSWALL_STABLE_REPAIR_MIN_STABLE|CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED|CFST_PASSWALL_STABLE_REPAIR_REQUIRE_REAL_PASS|CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS)=' "$APP/config.env" || true
-else
-    echo MISSING_CONFIG
-fi
-printf 'PASSWALL_STABLE_GATE_CONFIG_END\n'
-printf 'APPLY_FLAGS_BEGIN\n'
-sed -n -E '/^(CFIP_AUTO_SYNC_APPLY|CFIP_AUTO_SYNC_COMPETITION_APPLY|CFIP_AUTO_SYNC_PRIMARY_PROMOTION_APPLY)=/p' "$APP/sidecar-auto-sync.env" 2>/dev/null | tail -n 10
-printf 'APPLY_FLAGS_END\n'
+unset jobs processes
+# END VM36 SUMMARY
 printf 'LOCKS_BEGIN\n'
 for lock in /tmp/cfip-sidecar-auto-sync.lock /tmp/cfip-candidate-gate.lock /tmp/cf-dns-speedup.lock /tmp/cf-dns-speedup-passwall-node-observe.lock; do
     if [ ! -e "$lock" ]; then
@@ -147,9 +324,6 @@ for lock in /tmp/cfip-sidecar-auto-sync.lock /tmp/cfip-candidate-gate.lock /tmp/
     fi
 done
 printf 'LOCKS_END\n'
-printf 'XRAY_PROCESSES_BEGIN\n'
-ps w | grep '[x]ray' || true
-printf 'XRAY_PROCESSES_END\n'
 for port in 1070 1041 11400 15353; do
     if netstat -lnptu 2>/dev/null | grep -Eq "[:.]$port[[:space:]]"; then
         printf 'LISTEN_%s=yes\n' "$port"
@@ -157,43 +331,83 @@ for port in 1070 1041 11400 15353; do
         printf 'LISTEN_%s=no\n' "$port"
     fi
 done
+# BEGIN DNS LOOKUP
+lookup_a() {
+    # BusyBox ash would otherwise return the status of awk, masking lookup errors.
+    if ! reply=$(nslookup -type=A "$1" "$2" 2>/dev/null); then
+        echo QUERY_ERROR
+        return
+    fi
+    printf '%s\n' "$reply" | awk -v wanted="$1" '
+        function ipv4(ip,    a,i) {
+            if (split(ip,a,/[.]/)!=4) return 0
+            for (i=1;i<=4;i++) if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255) return 0
+            return 1
+        }
+        NF==0 {next}
+        !names && $1=="Server:" && NF==2 && !server {server=1; next}
+        !names && /^(Non-authoritative|Authoritative) answer:$/ {next}
+        $1=="Name:" {
+            names++
+            sub(/[.]$/,"",$2)
+            if (NF!=2 || tolower($2)!=tolower(wanted)) wrong=1
+            next
+        }
+        /^Address([[:space:]]+[0-9]+)?:[[:space:]]+/ {
+            if (!names && server && !resolver++) next
+            sub(/^Address([[:space:]]+[0-9]+)?:[[:space:]]+/,"")
+            if (!names || NF!=1 || !ipv4($1)) bad=1
+            ip=$1
+            addresses++
+            next
+        }
+        {bad=1}
+        END {
+            if (names>1 || addresses>1) print "AMBIGUOUS"
+            else if (wrong) print "NAME_MISMATCH"
+            else if (bad) print "INVALID_ANSWER"
+            else if (names!=1 || addresses!=1) print "NO_ANSWER"
+            else print ip
+        }'
+}
+dns_answer() {
+    attempt=1
+    while :; do
+        answer=$(lookup_a "$1" "$2") || { echo QUERY_ERROR; return; }
+        case "$answer" in
+            NO_ANSWER|QUERY_ERROR) [ "$attempt" -lt 3 ] || break ;;
+            *) break ;;
+        esac
+        sleep 1
+        attempt=$((attempt+1))
+    done
+    printf '%s\n' "$answer"
+}
+# END DNS LOOKUP
 for name in auto.greentraceifm.top auto1.greentraceifm.top auto2.greentraceifm.top auto3.greentraceifm.top auto4.greentraceifm.top; do
     printf 'DNS %s' "$name"
     for server in 127.0.0.1 192.168.1.1 1.1.1.1; do
-        answer=NO_ANSWER
-        attempt=1
-        while [ "$attempt" -le 3 ]; do
-            candidate=$(nslookup "$name" "$server" 2>&1 | awk '
-                /^Name:[[:space:]]/ {seen_name=1; next}
-                seen_name && /^Address([[:space:]][0-9]+)?:[[:space:]]/ {
-                    sub(/^Address([[:space:]][0-9]+)?:[[:space:]]*/, "", $0)
-                    print
-                    exit
-                }
-            ')
-            if [ -n "$candidate" ]; then
-                answer=$candidate
-                break
-            fi
-            sleep 1
-            attempt=$((attempt + 1))
-        done
-        printf ' | %s=%s' "$server" "$answer"
+        printf ' | %s=%s' "$server" "$(dns_answer "$name" "$server")"
     done
     printf '\n'
 done
+http_status() {
+    code=$(curl -q -L -sS -o /dev/null --connect-timeout 8 --max-time 15 -w '%{http_code}' "$@" 2>/dev/null) || code=000
+    case "$code" in [1-5][0-9][0-9]) printf '%s\n' "$code" ;; *) echo 000 ;; esac
+}
 for url in https://www.google.com/generate_204 https://www.youtube.com/generate_204; do
-    printf 'DEFAULT_HTTP %s=' "$url"
-    curl -L -sS -o /dev/null --connect-timeout 8 --max-time 15 -w '%{http_code}\n' "$url" 2>/dev/null || true
-    printf 'SOCKS_HTTP %s=' "$url"
-    curl --socks5-hostname 127.0.0.1:1070 -L -sS -o /dev/null --connect-timeout 8 --max-time 15 -w '%{http_code}\n' "$url" 2>/dev/null || true
+    printf 'DEFAULT_HTTP %s=%s\n' "$url" "$(http_status --noproxy '*' "$url")"
+    printf 'SOCKS_HTTP %s=%s\n' "$url" "$(http_status --noproxy '' --socks5-hostname 127.0.0.1:1070 "$url")"
 done
-printf 'CFIP_RESIDUALS_BEGIN\n'
-ps w | grep -E '[c]f-dns-speedup|[s]idecar-auto-sync|[r]outer-candidate-gate|[p]asswall-node-observe' || true
-printf 'CFIP_RESIDUALS_END\n'
 '@
 
-$payload = [Convert]::ToBase64String($utf8.GetBytes($remoteAudit))
+$payload = [Convert]::ToBase64String($utf8.GetBytes($remoteAudit.Replace("`r", "")))
 $remoteCommand = "printf '%s' '$payload' | base64 -d | $vm36Tool --stdin"
 Write-Output '=== VM36 read-only runtime audit ==='
 Invoke-OpenClawCommand $remoteCommand
+
+# A separate request stays within the Windows command-line length limit.
+$stableAudit = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'audit-vm36-stable-live.sh'), $utf8)
+$payload = [Convert]::ToBase64String($utf8.GetBytes($stableAudit.Replace("`r", "")))
+Write-Output '=== VM36 live stable qualification ==='
+Invoke-OpenClawCommand "printf '%s' '$payload' | base64 -d | $vm36Tool --stdin"

@@ -156,7 +156,7 @@ def serve_edge(lab, stack, identity, origin, *, split=False):
     return pid
 
 
-def overlay(lab, config, vmess, origin_port, passwords, *, split=False):
+def overlay(lab, config, vmess, origin_port, passwords, *, split=False, quiet=False):
     rules = []
     deny, = [out["tag"] for out in config["outbounds"] if out["protocol"] == "blackhole"]
     for lane in lab.FIXED_LANES:
@@ -175,11 +175,21 @@ def overlay(lab, config, vmess, origin_port, passwords, *, split=False):
                        "network": "tcp", "port": origin_port, "outboundTag": lane.outbound},
                       {"type": "field", "inboundTag": [lane.inbound], "outboundTag": deny}])
     config["routing"]["rules"][:0] = rules
-    config["log"].update(access=str(WORK / "access"), error=str(WORK / "info"), loglevel="info")
+    if quiet:
+        config["log"] = {"loglevel": "none", "access": "none", "error": "none"}
+    else:
+        config["log"].update(access=str(WORK / "access"), error=str(WORK / "info"), loglevel="info")
     CONFIG.write_text(json.dumps(config))
 
 
-def verify_ordinary(lab, origin):
+def verify_ordinary(lab, upstream, origin, stage):
+    log = json.loads(CONFIG.read_bytes())["log"]
+    require(log.get("loglevel") in ("none", "error", "warning") and
+            all(log.get(key) in (None, "none") for key in ("access", "error")), "unexpected stock logging")
+    def log_sizes():
+        return [path.stat().st_size if path.exists() else None for path in (WORK / "access", WORK / "info")]
+
+    before = log_sizes()
     check_config(lab, CONFIG)
     with ExitStack() as client:
         pid, _ = lab.start_xray(client, CONFIG, lab.LOOPBACK, lab.ORDINARY_PORT)
@@ -187,9 +197,10 @@ def verify_ordinary(lab, origin):
             lab.assert_closed(lane.listener[1])
         require({local for local, _ in lab.owned_tcp(pid, "0A")} == {(lab.LOOPBACK, lab.ORDINARY_PORT)},
                 "unexpected ordinary client listener")
-        receipt = lab.download(lab.ORDINARY_PORT, origin.server_port, None, None)
-        arrival = lab.only(origin.received(receipt), "ordinary object receipt")
-        require(arrival.origin_source[0] == lab.NORMAL, "wrong ordinary upstream")
+        lab.ordinary_window(pid, upstream, origin)
+    require(log_sizes() == before, "unexpected ordinary log output")
+    print(f"LAB_OK ordinary_window stage={stage} no_access_info=1 restricted_listeners=0 "
+          "verified=2 oracle_mismatches=0 overlapping_rejected=1 short_between_frames_rejected=1")
 
 
 def verify_deny(lab, lane, password, host, port, deny="blackhole"):
@@ -259,12 +270,20 @@ def run():
         upstream = serve_edge(lab, stack, identity, origin)
         baseline, _ = generate(lab, identity)
         original_bytes = CONFIG.read_bytes()
-        verify_ordinary(lab, origin)
+        verify_ordinary(lab, upstream, origin, "original")
         print("generator=stock stage=original xray_test=pass ordinary_object=pass")
         CONFIG.unlink()
         generated, vmess = generate(lab, identity)
         require(generated == baseline, "second native generation differs")
         try:
+            private = deepcopy(baseline)
+            overlay(lab, private, vmess, origin.server_port, passwords, quiet=True)
+            check_config(lab, CONFIG)
+            with ExitStack() as quiet_client:
+                pid, _ = lab.start_xray(quiet_client, CONFIG, lab.LOOPBACK, lab.ORDINARY_PORT)
+                lab.quiet_window(pid, upstream, origin, passwords, split=False)
+                lab.existing_traffic_window(pid, upstream, origin, passwords, split=False)
+            require(not any((WORK / path).exists() for path in ("access", "info")), "unexpected logs")
             overlay(lab, generated, vmess, origin.server_port, passwords)
             verify_enhanced(lab, upstream, origin, passwords, baseline["inbounds"][0]["tag"], vmess["tag"])
             print("stage=enhanced mode=ws+tls local_verified=5 ambiguous_rejected=5 "
@@ -273,7 +292,7 @@ def run():
             # Generate over the same runtime path while it contains the overlay.
             restored, _ = generate(lab, identity)
             require(restored == baseline and UCI.read_bytes() == original_uci, "regeneration drift")
-            verify_ordinary(lab, origin)
+            verify_ordinary(lab, upstream, origin, "regenerated")
             require(not origin.handler_failed.is_set(), "fixture origin failed")
             print("stage=regenerated json_equal=1 bytes_equal=%d restricted_listeners=0 ordinary_object=pass"
                   % (CONFIG.read_bytes() == original_bytes))

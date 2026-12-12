@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+. "$ROOT/tools/rehearse-vm36-probe-profile.sh"
+fail() { echo "profile drill budget test failed: $*" >&2; exit 1; }
+die() { echo "$*" >&2; exit 1; }
+
+drill_limits --measure-isolated
+[[ $leg_seconds == 35 && $group_seconds == 300 && -z $timing ]] || fail legacy_limits
+[[ ${ports[*]} == '1070 19170 19171 19171 19170 1070' ]] || fail paired_order
+drill_limits --measure-current
+[[ ${ports[*]} == 1070 && $timing == ' timing=current_only_v1' ]] || fail current_only
+drill_limits ""
+[[ ${#ports[@]} == 0 ]] || fail parse_only_download
+drill_limits --measure-low-speed
+[[ $leg_seconds == 90 && $group_seconds == 600 && $timing == ' timing=low_speed_v1' ]] || fail slow_limits
+if drill_limits --measure-unknown; then fail unknown_mode; fi
+
+midnight=$((20000 * 86400 - 28800))
+cutoff=$((midnight + 255 * 60))
+for minute in 254 305 900; do
+  drill_time_allowed "$((midnight + minute * 60))" || fail safe_window
+done
+for minute in 255 274 275 304; do
+  if drill_time_allowed "$((midnight + minute * 60))"; then fail natural_cycle_window; fi
+done
+for measure in --measure-isolated --measure-low-speed; do
+  (
+    drill_limits "$measure"
+    drill_time_allowed "$((cutoff - group_seconds - 1))" "$group_seconds" || fail last_safe_second
+    for now in "$((cutoff - group_seconds))" "$((cutoff - 1))" "$((midnight + 86400 - group_seconds))"; do
+      if drill_time_allowed "$now" "$group_seconds"; then fail run_crosses_boundary; fi
+    done
+
+    # No real project locks. Four simulated acquisitions spend 20 seconds.
+    tick=1000 wall=$((midnight + 43200))
+    drill_clock() { :; }
+    drill_lock() {
+      [[ $group_start == 1000 ]] || fail clock_started_after_lock
+      ((tick+=5, wall+=5))
+    }
+    drill_begin
+    [[ $remaining == $((group_seconds - 20 - 12)) ]] || fail lock_cost
+    drill_leg_budget
+    [[ $budget == "$leg_seconds" && $leg_end == $((1020 + leg_seconds)) ]] || fail leg_limit
+    tick=$((1000 + group_seconds - 43)) wall=$((wall_start + tick - 1000))
+    drill_leg_budget
+    [[ $budget == 31 && $leg_end == $((1000 + group_seconds - 12)) ]] || fail remaining_budget
+    ((tick+=27, wall+=27))
+    drill_checkpoint 4 || fail exact_dns_budget
+    ((tick+=1, wall+=1))
+    if drill_checkpoint 4; then fail insufficient_dns_budget; fi
+    ((tick+=3, wall+=3))
+    if drill_checkpoint; then fail cleanup_reserve_spent; fi
+
+    drill_limits "$measure"
+    tick=1000 wall=$((cutoff - 1))
+    if drill_checkpoint; then fail lock_during_unsafe_window; fi
+    wall=$((midnight + 305 * 60))
+    drill_checkpoint
+    ((tick+=10, wall+=10))
+    drill_checkpoint
+    for offsets in '9 10' '10 9' '14 10' '10 14'; do
+      read -r mono delta <<<"$offsets"
+      tick=$((1000 + mono)) wall=$((wall_start + delta))
+      if drill_checkpoint; then fail "rollback or drift $offsets"; fi
+    done
+    drill_clock() { return 1; }
+    if drill_checkpoint; then fail clock_unavailable; fi
+    measure=""
+    drill_checkpoint || fail parse_only
+  )
+done
+
+(
+  name=auto.example.test
+  drill_timeout() {
+    [[ $* == "4 nslookup -type=A $name 127.0.0.1" ]] || return 1
+    printf 'Server: 127.0.0.1\nAddress: 127.0.0.1:53\n\n%s\n' "$answer"
+    return "$lookup_rc"
+  }
+  lookup_rc=0
+  good=$'Name: auto.example.test.\nAddress 1: 192.0.2.1'
+  answer=$good
+  [[ $(slot_ip "$name" 127.0.0.1) == 192.0.2.1 ]] || fail expected_slot
+  for answer in '' "${good/auto/auto2}" "${good/192/999}" "${good/192/019}" \
+      "$good"$'\nAddress 2: 192.0.2.1' "$good"$'\nAddress: 192.0.2.2' \
+      "$good"$'\nAddress: ::1' "$good trailing"; do
+    if slot_ip "$name" 127.0.0.1; then fail ambiguous_dns; fi
+  done
+  answer=$good lookup_rc=1
+  if slot_ip "$name" 127.0.0.1; then fail dns_nonzero_status; fi
+)
+
+(
+  pid=101 incumbent=192.0.2.1
+  drill_timeout() { printf '%s\n' "$table"; }
+  base='Proto Recv-Q Send-Q Local Address Foreign Address State PID/Program name
+tcp 0 0 192.0.2.9:1001 192.0.2.1:443 ESTABLISHED 101/xray'
+  table=$base
+  before=$(drill_delta_frame "" 0 1)
+  [[ $before == "old 192.0.2.9:1001 192.0.2.1:443" ]] || fail old_connections
+  incoming='tcp 0 0 127.0.0.1:4000 127.0.0.1:1070 ESTABLISHED 202/curl
+tcp 0 0 127.0.0.1:1070 127.0.0.1:4000 ESTABLISHED 101/xray'
+  new='tcp 0 0 192.0.2.9:1002 192.0.2.1:443 ESTABLISHED 101/xray'
+  table="$base
+$incoming
+$new"
+  [[ $(drill_delta_frame "$before" 202 0) == "127.0.0.1:4000 192.0.2.9:1002" ]] || fail new_connection
+  [[ -z $(drill_delta_frame "$before" 203 0) ]] || fail wrong_caller
+  if drill_delta_frame "${before/1001/1004}" 202 0; then fail old_flow_gone; fi
+  frame=$(drill_delta_frame "$before" 202 0)
+  for change in "" "${frame/1002/1004}"; do
+    delta=1 linked=0 observed=""
+    drill_note_frame ""
+    drill_note_frame "$frame"
+    drill_note_frame "$frame"
+    [[ $linked == 2 && $delta == 1 ]] || fail matching_frames
+    drill_note_frame "$change"
+    drill_note_frame "$frame"
+    [[ $delta == 0 ]] || fail intermittent_frames
+  done
+  full=$table
+  table="$full
+tcp 0 0 192.0.2.9:1003 192.0.2.2:443 ESTABLISHED 101/xray"
+  if drill_delta_frame "$before" 202 0; then fail unrelated_new_dial; fi
+  busy=$(drill_delta_frame "" 0 1)
+  table=$full
+  if drill_delta_frame "$busy" 202 0; then fail other_edge_lost; fi
+  table="$table
+${new/1002/1003}"
+  if drill_delta_frame "$before" 202 0; then fail two_new_dials; fi
+  table="${full/1002 192.0.2.1:443 ESTABLISHED/1002 192.0.2.1:443 SYN_SENT}"
+  if drill_delta_frame "$before" 202 0; then fail unfinished_dial; fi
+  drill_counter_match '30 10' '32 11' || fail expected_opens
+  for counts in '32 12' '33 11' '31 11' '32 10' '' 'bad'; do
+    if drill_counter_match '30 10' "$counts"; then fail unexpected_opens; fi
+  done
+  opens='30 10' counts='32 11' linked=2 observed=$frame delta=1 local_port=4000 measure=--measure-current
+  drill_opens() { printf '%s\n' "$counts"; }
+  evidence=' corroborated_peer=192.0.2.1:443 socket_delta=1'
+  [[ $(drill_current_result) == "$evidence active_delta=2 passive_delta=1 matching_frames=2 continuous=1" ]] || fail current_result
+  measure=--measure-isolated
+  [[ $(drill_current_result) == "$evidence" ]] || fail paired_result
+  for change in 'linked=1' 'local_port=4001' 'delta=0' 'counts=33 11'; do
+    ( export "$change"; [[ -z $(drill_current_result) ]] ) || fail "ambiguous $change"
+  done
+  opens=""
+  [[ -z $(drill_current_result) ]] || fail paired_missing_counters
+  measure=--measure-current
+  [[ $(drill_current_result) == " opens=unavailable" ]] || fail current_missing_counters
+)
+
+(
+  measure=--measure-current
+  waited=0
+  drill_require_time() { [[ $1 == 4 ]]; }
+  sleep() { ((waited+=1)); }
+  drill_opens() { printf '30 10\n'; }
+  drill_delta_frame() { if (( waited < 1 )); then return 1; fi; printf 'old client edge\n'; }
+  drill_baseline
+  [[ $waited == 2 && $delta == 1 && $prior == 'old client edge' ]] || fail stable_baseline
+  drill_delta_frame() { printf 'old client edge%s\n' "$waited"; }
+  if ( drill_baseline ) 2>/dev/null; then fail changing_baseline; fi
+  measure=--measure-isolated
+  drill_baseline
+  [[ $waited == 2 && $delta == 1 ]] || fail delayed_pair
+)
+
+if [[ $OSTYPE != linux* ]]; then
+  echo 'profile drill budget tests passed (Linux process and flock checks skipped)'
+  exit 0
+fi
+drill_clock || fail real_clock
+fixture=$(mktemp -d)
+sleep 120 &
+pid=$!
+dispose() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  rm -f -- "$fixture"/private/* "$fixture"/* 2>/dev/null || true
+  rmdir -- "$fixture"/private 2>/dev/null || true
+  rmdir -- "$fixture"
+}
+trap dispose EXIT
+drill_stat "$pid"
+birth=$proc_birth
+locks=("$fixture"/{one,two,three,four})
+
+run_case() {
+  local expected=$1 rc
+  shift
+  set +e
+  ( set -e; drill_init; "$@" ) >"$fixture/out" 2>"$fixture/err"
+  rc=$?
+  set -e
+  if [[ $rc != "$expected" ]]; then
+    cat "$fixture/err" >&2
+    fail "$* expected $expected got $rc"
+  fi
+  if (( rc != 0 )) && [[ -s $fixture/out ]]; then fail "output on failure $*"; fi
+  drill_stat "$pid" && [[ $proc_birth == "$birth" && $proc_state != Z ]] || fail original_process
+}
+
+take_locks() {
+  local lock
+  for lock in "${locks[@]}"; do drill_lock "$lock" || exit 75; done
+}
+check_released() {
+  local lock
+  for lock in "${locks[@]}"; do
+    ( exec 9>>"$lock"; flock -n 9 ) || fail "leaked lock $lock"
+  done
+}
+
+exec 8>>"${locks[2]}"
+flock -n 8
+run_case 75 take_locks
+exec 8>&-
+check_released
+
+interrupted() {
+  local fd child try
+  take_locks
+  if ( exec 9>>"${locks[0]}"; flock -n 9 ); then fail unlocked_early; fi
+  drill_timeout 3 bash -c 'for fd; do [[ ! -e /proc/$$/fd/$fd ]] || exit 1; done' _ "${lock_fds[@]}"
+  tmp=$fixture/private
+  mkdir "$tmp"
+  touch "$tmp"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,metrics}
+  registering=1
+  drill_exec_child bash -c 'trap "" TERM; : >"$1"; exec sleep 20' _ "$fixture/ready" &
+  probe_pid=$!
+  drill_stat "$probe_pid"
+  probe_birth=$proc_birth
+  drill_registered
+  registering=1
+  drill_exec_child sleep 20 &
+  curl_pid=$!
+  kill -TERM "$BASHPID"
+  drill_stat "$curl_pid"
+  curl_birth=$proc_birth
+  for try in 1 2 3; do
+    [[ ! -e $fixture/ready || -e /proc/$curl_pid/fd/${lock_fds[0]} ]] || break
+    sleep 1
+  done
+  [[ -f $fixture/ready && $pending_exit == 143 ]] || fail deferred_signal
+  for child in "$probe_pid" "$curl_pid"; do
+    for fd in "${lock_fds[@]}"; do [[ ! -e /proc/$child/fd/$fd ]] || fail child_lock_fd; done
+  done
+  if drill_stop_child "$probe_pid" "$((probe_birth + 1))"; then fail wrong_birth; fi
+  if drill_stop_child "$pid" "$birth"; then fail signalled_original; fi
+  printf '%s %s\n' "$probe_pid" "$curl_pid" >"$fixture/children"
+  drill_registered
+  fail ignored_signal
+}
+start=$SECONDS
+run_case 143 interrupted
+(( SECONDS - start <= 12 )) || fail unbounded_cleanup
+read -r probe curl <"$fixture/children"
+[[ ! -d /proc/$probe && ! -d /proc/$curl && ! -e $fixture/private ]] || fail incomplete_cleanup
+check_released
+unsafe_cleanup() {
+  take_locks
+  probe_pid=$pid probe_birth=$birth
+}
+run_case 90 unsafe_cleanup
+check_released
+
+# Run a harmless interpreter with the same argv shape as the private probe.
+# Kill only this fixture's parent and check that the orphan guard releases it.
+orphan_case() {
+  local action=$1 try
+  take_locks
+  tmp=$fixture/private
+  mkdir "$tmp"
+  cd "$fixture"
+  parser=$(command -v bash)
+  printf '%s\n' 'touch started' 'read -r -t 20 _ <>hold' >run
+  if [[ $action == deadline ]]; then
+    drill_clock
+    group_seconds=25
+    group_start=$((tick - 20)) # Only five seconds remain when the guard starts.
+  fi
+  drill_arm_guard || fail guard_start
+  touch "$tmp"/{baseline,private.json,probe-password,curl.conf}
+  drill_exec_private &
+  probe_pid=$!
+  drill_stat "$probe_pid"
+  probe_birth=$proc_birth
+  for try in 1 2 3; do
+    [[ ! -f started ]] || break
+    sleep 1
+  done
+  [[ -f started ]] || fail private_start
+  printf '%s %s\n' "$probe_pid" "$probe_birth" >children
+  case $action in
+    crash) kill -KILL "$BASHPID" ;;
+    ordinary) drill_guard_ready || fail guard_missing ;;
+    stopped|lost|deadline)
+      if [[ $action == stopped ]]; then kill -STOP "$guard_pid"; fi
+      if [[ $action == lost ]]; then kill -KILL "$guard_pid"; fi
+      for try in {1..8}; do
+        if [[ $action == deadline && ! -d $tmp ]]; then break; fi
+        if [[ $action != deadline ]] && ! drill_guard_ready; then break; fi
+        sleep 1
+      done
+      if [[ $action == deadline ]]; then
+        [[ ! -e $tmp ]] || fail guard_deadline
+        if drill_owned_child "$probe_pid" "$probe_birth" && [[ $proc_state != Z ]]; then fail deadline_child_alive; fi
+      fi
+      measure=""
+      drill_require_time
+      fail broken_guard_accepted ;;
+  esac
+}
+mkfifo "$fixture/hold"
+run_case 0 orphan_case ordinary
+[[ ! -e $fixture/private ]] || fail normal_guard_cleanup
+rm -f -- "$fixture/started"
+run_case 137 orphan_case crash
+read -r probe born <"$fixture/children"
+for try in 1 2 3 4 5; do
+  if [[ ! -e $fixture/private ]] && { ! drill_stat "$probe" || [[ $proc_state == Z || $proc_birth != "$born" ]]; }; then
+    break
+  fi
+  sleep 1
+done
+[[ ! -e $fixture/private ]] || fail guard_files
+if drill_stat "$probe" && [[ $proc_birth == "$born" && $proc_state != Z ]]; then fail orphaned_private; fi
+drill_stat "$pid" && [[ $proc_birth == "$birth" && $proc_state != Z ]] || fail guard_original
+check_released
+for action in stopped lost deadline; do
+  rm -f -- "$fixture/started"
+  run_case 90 orphan_case "$action"
+  grep -q 'private cleanup guard lost' "$fixture/err" || fail "unexpected $action error"
+  [[ ! -e $fixture/private ]] || fail "$action guard files"
+  check_released
+done
+
+# Simulate drift only after the last of the fifteen postflight answers.
+finish_case() {
+  local problem=$1 slot
+  local -A before_slot
+  measure=$2
+  drill_limits "$measure"
+  take_locks
+  RUNTIME_JSON=$fixture/runtime
+  printf '{}\n' >"$RUNTIME_JSON"
+  baseline_sha=$(sha256sum <"$RUNTIME_JSON")
+  incumbent=192.0.2.1 candidate=192.0.2.2
+  for slot in auto auto1 auto2 auto3 auto4; do before_slot[$slot]=$slot; done
+  : >"$fixture/answers"
+  slot_ip() {
+    printf x >>"$fixture/answers"
+    printf '%s\n' "${1%%.*}"
+  }
+  last_answer() { [[ $(<"$fixture/answers") == xxxxxxxxxxxxxxx ]]; }
+  pidof() {
+    printf '%s' "$pid"
+    if last_answer; then
+      case $problem in
+        extra_pid) printf ' 12345' ;;
+        pid_error) return 1 ;;
+      esac
+    fi
+  }
+  test_listener_count() {
+    if last_answer && [[ $problem == occupied ]]; then echo 1; else echo 0; fi
+    if last_answer && [[ $problem == netstat_error ]]; then return 1; fi
+  }
+  drill_clock() {
+    tick=1000 wall=$((midnight + 43200))
+    if last_answer; then
+      case $problem in
+        replaced) birth=$((birth + 1)) ;;
+        expired) ((tick+=group_seconds, wall+=group_seconds)) ;;
+        changed) printf 'changed\n' >"$RUNTIME_JSON" ;;
+      esac
+    fi
+  }
+  drill_finish
+  [[ ${#lock_fds[@]} == 0 ]] || fail locks_at_receipt
+}
+receipt='VM36_PROFILE_DRILL=PASS auto_A_record=192.0.2.1 candidate=192.0.2.2 parsed=3 malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 production_candidate_samples=0'
+run_case 0 finish_case ok --measure-isolated
+[[ $(<"$fixture/out") == "$receipt" ]] || fail legacy_receipt
+run_case 0 finish_case ok --measure-low-speed
+[[ $(<"$fixture/out") == "$receipt timing=low_speed_v1" ]] || fail slow_receipt
+for problem in extra_pid replaced pid_error occupied netstat_error expired changed; do
+  run_case 1 finish_case "$problem" --measure-low-speed
+  [[ $(<"$fixture/answers") == xxxxxxxxxxxxxxx ]] || fail "early rejection $problem"
+  check_released
+done
+echo 'profile drill budget tests passed'

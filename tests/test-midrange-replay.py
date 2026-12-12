@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +18,8 @@ OBS = ROOT / "tests/fixtures/midrange-sidecar-20261208-12.tsv"
 # docs/cfip-stable-reserve-implementation-2026-12-12.zh-CN.md (pre-sync values).
 SLOTS = ROOT / "tests/fixtures/midrange-slots-before-sync-20261208-12.tsv"
 DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-sanitized.txt"
+SLOW_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1630-sanitized.txt"
+DRILL_IP = "104.17.142.200"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(supply)
@@ -118,6 +120,96 @@ class MidrangeReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             supply.add_drill(results, DRILL, later)
 
+    def test_dec12_slow_drill_removes_only_failed_retest_at_next_decision(self):
+        later = date.fromisoformat(day(5))
+        candidate = supply.IPv4Address("104.26.14.168")
+        results = {}
+        # Without this synthetic Dec 11 pass the Dec 10 seed expires on its own.
+        prior = self.synthetic_drill([5] * 6, n=3, ip=str(candidate))
+        supply.add_drill(results, prior, date.fromisoformat(day(4)))
+        supply.add_drill(results, DRILL, later)
+        slots = supply.read_slots(SLOTS)
+        # The next date is simulated with the observed post-sync five slots.
+        slots[later] = {supply.IPv4Address(ip) for ip in (
+            "162.159.237.251", "104.26.1.38", "104.17.129.81", "104.21.37.100", "104.17.131.246")}
+        cycles = supply.read_cycles(OBS)
+        control = list(supply.shadow_queues(cycles, slots, results))
+        self.assertEqual(ips(control[-1]), [DRILL_IP, str(candidate), None])
+        self.assertEqual(control[-1]["queue"][1]["verified_probe_days"], [day(3)])
+        supply.add_drill(results, SLOW_DRILL, later)
+        self.assertEqual(results[later - timedelta(days=1)][candidate], supply.Result(later, False))
+        plans = list(supply.shadow_queues(cycles, slots, results))
+        self.assertEqual(plans[:-1], control[:-1])
+        self.assertIn(str(candidate), ips(plans[-2]))
+        self.assertEqual(ips(plans[-1]), [DRILL_IP, "162.159.131.3", None])
+        self.assertEqual(plans[-1]["queue"][0]["verified_probe_days"], [day(4)])
+        self.assertEqual(plans[-1]["three_verified_days"], [])
+        self.assertEqual(plans[-1]["isolated_pending_review"], [])
+
+    def test_newer_slow_drill_supersedes_late_fast_receipt_in_either_input_order(self):
+        ip = "104.26.14.168"
+        fast = self.synthetic_drill([5, 5, 3, 3, 5, 5], n=3, ip=ip)
+        cycles, slots = supply.read_cycles(OBS), supply.read_slots(SLOTS)
+        for n in (5, 6):
+            slots[date.fromisoformat(day(n))] = slots[date.fromisoformat(day(4))]
+
+        def replay(drills):
+            results = {}
+            for path, visible in drills:
+                supply.add_drill(results, path, date.fromisoformat(day(visible)))
+            return list(supply.shadow_queues(cycles, slots, results))
+
+        control = replay([(fast, 5)])
+        self.assertEqual(control[5]["isolated_pending_review"][0]["ip"], ip)
+        for visible in (5, 6):
+            drills = [(fast, visible), (SLOW_DRILL, 5)]
+            reports = replay(drills)
+            self.assertEqual(reports, replay(reversed(drills)))
+            self.assertEqual(reports[:5], control[:5])
+            self.assertTrue(all(not r["isolated_pending_review"] for r in reports))
+            self.assertNotIn(ip, ips(reports[visible]))
+        self.assertEqual(replay([(fast, 5), (SLOW_DRILL, 6)])[5], control[5])
+
+    def test_active_socket_delta_is_diagnostic_only(self):
+        source = DRILL.read_text(encoding="utf-8")
+        drill = self.tmp / "delta.txt"
+        delta = source.replace("production_socks_1070 peer=unknown local=unknown",
+                               "production_socks_1070_delta peer=162.159.237.251:443 local=redacted")
+        drill.write_text(delta, encoding="utf-8")
+        self.assertEqual(self.drill_result(drill), self.drill_result(DRILL))
+        for value in ("unknown", "104.17.142.200:443"):
+            drill.write_text(delta.replace("162.159.237.251:443", value, 1), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.drill_result(drill)
+
+    def test_ordinary_socket_corroboration_is_optional_and_diagnostic_only(self):
+        suffix = " corroborated_peer=162.159.237.251:443 socket_delta=1"
+        path = self.tmp / "corroborated.txt"
+        for source in (DRILL, self.synthetic_drill([3, 5, 38.461538, 38.461538, 5, 3])):
+            lines = source.read_text(encoding="utf-8").splitlines()
+            expected = self.drill_result(source)
+            for indices in ((0,), (5,), (0, 5)):
+                annotated = [line + suffix if i in indices else line for i, line in enumerate(lines)]
+                path.write_text("\n".join(annotated) + "\n", encoding="utf-8")
+                self.assertEqual(self.drill_result(path), expected)
+        self.assertEqual(expected, supply.Result(date.fromisoformat(day(5)), False))
+
+        source = DRILL.read_text(encoding="utf-8").splitlines()
+        legacy = source[0].replace("production_socks_1070 peer=unknown local=unknown",
+                                   "production_socks_1070_delta peer=162.159.237.251:443 local=redacted")
+        for i, bad in ((0, source[0] + suffix.replace("162.159.237.251", DRILL_IP)),
+                       (5, source[5] + suffix.replace(":443", ":80")),
+                       (0, source[0] + suffix.replace("delta=1", "delta=0")),
+                       (0, source[0] + suffix.split(" socket_delta")[0]),
+                       (0, source[0] + " socket_delta=1"), (0, source[0] + suffix * 2),
+                       (0, source[0].replace("local=unknown", "local=redacted") + suffix),
+                       (0, legacy + suffix), (1, source[1] + suffix), (2, source[2] + suffix)):
+            lines = source.copy()
+            lines[i] = bad
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with self.subTest(line=bad), self.assertRaises(ValueError):
+                self.drill_result(path)
+
     def test_drill_recomputes_unrounded_rate_at_midrange_floor(self):
         source = DRILL.read_text(encoding="utf-8")
         drill = self.tmp / "near-floor.txt"
@@ -128,6 +220,176 @@ class MidrangeReplay(unittest.TestCase):
                 results = {}
                 supply.add_drill(results, drill, date.fromisoformat(day(5)))
                 self.assertEqual(results[date.fromisoformat(day(4))][supply.IPv4Address("104.17.142.200")].passed, ok)
+
+    def synthetic_drill(self, durations, n=4, marked=True, gap=2, offsets=None, clock="15:18:20", ip=DRILL_IP):
+        # Only the receipt format and peers come from the fixture. No live measurements.
+        source = DRILL.read_text(encoding="utf-8").replace(DRILL_IP, ip).splitlines()
+        drill = self.tmp / f"synthetic-{n}.txt"
+        base = int(datetime.fromisoformat(f"{day(n)}T{clock}+08:00").timestamp())
+        start = base
+        lines = []
+        for i, seconds in enumerate(durations):
+            if offsets is not None:
+                start = base + offsets[i]
+            rest = source[i].partition(" mode=")[2].partition(" elapsed=")[0]
+            elapsed = supply.Decimal(f"{seconds:.6f}")
+            rate = supply.Decimal(20) / elapsed
+            lines.append(f"sample={start} mode={rest} elapsed={elapsed:.6f} MiBps={rate:.3f} "
+                         f"body_sha256={supply.OBJECT_SHA}")
+            start += int(seconds) + 1 + gap
+        lines.append(source[-1] + (" timing=low_speed_v1" if marked else ""))
+        drill.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return drill
+
+    def drill_result(self, drill):
+        results = {}
+        supply.add_drill(results, drill, date.fromisoformat(day(5)))
+        return results[date.fromisoformat(day(4))][supply.IPv4Address(DRILL_IP)]
+
+    def test_drill_isolated_local_requires_endpoint_or_explicit_redaction(self):
+        path = self.tmp / "local.txt"
+        for marked in (False, True):
+            source = self.synthetic_drill([5] * 6, marked=marked).read_text(encoding="utf-8")
+            path.write_text(source.replace("local=redacted", "local=192.0.2.1:65535"), encoding="utf-8")
+            self.assertTrue(self.drill_result(path).passed)
+            for i in (1, 2, 3, 4):
+                for local in ("unknown", "999.1.1.1:1234", "192.0.2.1:0", "192.0.2.1:65536"):
+                    lines = source.splitlines()
+                    lines[i] = lines[i].replace("redacted", local)
+                    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    with self.subTest(marked=marked, leg=i, local=local), self.assertRaises(ValueError):
+                        self.drill_result(path)
+
+    def test_serial_clock_carries_fractional_seconds_through_windows_and_midnight(self):
+        # A single fractional carry fits the recorded second, two here cannot.
+        for marked in (False, True):
+            self.assertTrue(self.drill_result(self.synthetic_drill(
+                [4.9] * 6, marked=marked, offsets=[0, 4, 10, 15, 20, 25])).passed)
+            with self.assertRaisesRegex(ValueError, "sequence"):
+                self.drill_result(self.synthetic_drill(
+                    [4.9] * 6, marked=marked, offsets=[0, 4, 8, 15, 20, 25]))
+
+        # Nominal finish 599.9 s, earliest serial finish 600.328571 s.
+        durations = [71.428571, 71.428571, 5, 5, 71.428571, 71.9]
+        for clock, first_gap in (("15:18:20", 280), ("23:50:00", 280), ("23:50:01", 279)):
+            offsets = [0] + [first_gap + d for d in (0, 75, 130, 177, 248)]
+            with self.subTest(clock=clock), self.assertRaisesRegex(ValueError, "window"):
+                self.drill_result(self.synthetic_drill(durations, offsets=offsets, clock=clock))
+
+        # Fractional carry into the second control pushes ABBA from 300 to 300.9 s.
+        self.assertFalse(self.drill_result(self.synthetic_drill(
+            [5, 90, 5, 4.9, 90, 5], offsets=[0, 10, 125, 216, 220, 350])).passed)
+
+    def test_low_speed_mode_preserves_legacy_and_comparison_windows(self):
+        def load(durations, **kwargs):
+            return self.drill_result(self.synthetic_drill(durations, **kwargs)).passed
+
+        self.assertTrue(load([71.428571, 71.428571, 5, 5, 71.428571, 71.428571]))
+        self.assertTrue(load([38.461538, 38.461538, 5, 5, 38.461538, 38.461538]))
+        self.assertFalse(load([71.428571] * 6))  # complete low-speed diagnostic
+        self.assertFalse(load([5, 90, 5, 5, 90, 5], gap=30))  # a pair exceeds 120 s
+        with self.assertRaises(ValueError):
+            load([71.428571] * 6, marked=False)
+        with self.assertRaises(ValueError):
+            load([90.000001] * 6)
+        with self.assertRaises(ValueError):
+            load([90] * 6, gap=20)  # group exceeds 600 s
+        limits = [5, 90, 5, 5, 60, 5]
+        self.assertTrue(load(limits, offsets=[0, 10, 125, 190, 250, 595]))
+        self.assertFalse(load(limits, offsets=[0, 10, 126, 190, 250, 595]))
+        self.assertFalse(load(limits, offsets=[0, 10, 125, 189, 250, 595]))
+        self.assertFalse(load(limits, offsets=[0, 10, 125, 191, 251, 595]))
+
+    def drill_reports(self, drills, seeds, occupied=None):
+        slots = snapshots(5)
+        for row in slots:
+            row["auto"] = "162.159.237.251"
+        if occupied is not None:
+            slots[occupied]["auto4"] = DRILL_IP
+        obs = self.tsv("seeds.tsv", list(seeds[0]) if seeds else supply.OBS_FIELDS, seeds)
+        args = [obs, "--slots", self.tsv("slots.tsv", supply.SLOT_FIELDS, slots)]
+        for path, visible in drills:
+            args.extend(["--drill", path, day(visible)])
+        return [json.loads(line) for line in self.cli(*args).splitlines()]
+
+    def test_cli_three_distinct_synthetic_drills_from_empty_history(self):
+        seeds = [sample(ip=DRILL_IP), sample(ip=B, formal_top3="1")]
+        drills = [(self.synthetic_drill([slow, slow, 5, 5, slow, slow], n=n), n + 1)
+                  for n, slow in enumerate((71.428571, 38.461538, 71.428571))]
+        self.assertEqual(self.drill_reports(drills, []), self.drill_reports([], []))
+        baseline = self.drill_reports([], seeds)
+        reports = self.drill_reports(drills, seeds)
+        self.assertEqual(reports[0], baseline[0])
+        self.assertEqual([r["formal_top3"] for r in reports], [r["formal_top3"] for r in baseline])
+        for n, role in enumerate(("discovery", "retest", "retest")):
+            row = next(row for row in reports[n]["queue"] if row["ip"] == DRILL_IP)
+            self.assertEqual((row["role"], row["verified_probe_days"]), (role, [day(i) for i in range(n)]))
+        self.assertEqual([r["three_verified_days"] for r in reports[:4]], [[], [], [], [DRILL_IP]])
+        self.assertEqual(reports[3]["planned_bytes"], 0)
+        self.assertTrue(all(r["mode"] == "shadow" and not r["isolated_pending_review"] for r in reports))
+        late = self.drill_reports([*drills[:2], (drills[2][0], 4)], seeds)
+        self.assertEqual(late[:4], self.drill_reports(drills[:2], seeds)[:4])
+        self.assertEqual(late[4]["three_verified_days"], [DRILL_IP])
+
+    def test_cli_fast_isolated_pair_is_review_only_on_first_visible_decision(self):
+        seeds = [sample(ip=DRILL_IP)]
+        # Both sides of the cutoff display 6.500. Only the unrounded minimum counts.
+        fast = self.synthetic_drill([5, 5, 3, 3.076923, 5, 5], n=0)
+        drills = [(fast, 2)]
+        reports = self.drill_reports(drills, seeds)
+        self.assertEqual(reports[:2], self.drill_reports([], seeds)[:2])
+        self.assertEqual([r["isolated_pending_review"] for r in reports], [[], [], [
+            {"ip": DRILL_IP, "probe_day": day(0), "available_day": day(2), "min_MiBps": "6.500000"}
+        ], [], []])
+        self.assertTrue(all(not r["three_verified_days"] for r in reports))
+        self.assertEqual(reports[2]["planned_rounds"], 0)
+        for seed_rows, occupied in (([], None), (seeds, 2), (seeds + [sample(2, DRILL_IP, formal_top3="1")], None)):
+            self.assertFalse(self.drill_reports(drills, seed_rows, occupied)[2]["isolated_pending_review"])
+        near = self.synthetic_drill([5, 5, 3, 3.076924, 5, 5], n=0)
+        report = self.drill_reports([(near, 1)], seeds)[1]
+        self.assertEqual(report["isolated_pending_review"], [])
+        self.assertEqual(report["queue"][0]["verified_probe_days"], [day(0)])
+        stale = self.synthetic_drill([5, 5, 3, 3, 5, 5], n=0, offsets=[0, 10, 130, 140, 150, 160])
+        self.assertFalse(self.drill_reports([(stale, 1)], seeds)[1]["isolated_pending_review"])
+
+    def test_fast_review_expires_by_measurement_and_cannot_survive_invalidation(self):
+        fast = self.synthetic_drill([5, 5, 3, 3, 5, 5], n=0)
+        seeds = [sample(ip=DRILL_IP, available_day=day(0))]
+        control = self.drill_reports([(fast, 2)], seeds)
+        self.assertEqual(len(control[2]["isolated_pending_review"]), 1)
+        self.assertFalse(self.drill_reports([(fast, 3)], seeds)[3]["isolated_pending_review"])
+        self.assertFalse(self.drill_reports([(fast, 2)], seeds, occupied=1)[2]["isolated_pending_review"])
+        for change in (dict(formal_top3="1"), dict(occupied_before_sync="1"),
+                       dict(http2="503"), dict(bytes1="1"), dict(min_MiBps="0.52")):
+            with self.subTest(change=change):
+                later = sample(1, DRILL_IP, available_day=day(2), **change)
+                reports = self.drill_reports([(fast, 2)], seeds + [later])
+                self.assertEqual(reports[:2], control[:2])
+                self.assertFalse(reports[2]["isolated_pending_review"])
+        future = sample(1, DRILL_IP, available_day=day(3), http2="503")
+        self.assertEqual(self.drill_reports([(fast, 2)], seeds + [future])[:3], control[:3])
+
+    def test_only_latest_visible_matched_drill_can_request_review(self):
+        fast = self.synthetic_drill([5, 5, 3, 3, 5, 5], n=0)
+        newer = self.synthetic_drill([5, 5, 2, 2, 5, 5], n=1)
+        seeds = [sample(ip=DRILL_IP)]
+        reports = self.drill_reports([(newer, 2), (fast, 2)], seeds)
+        self.assertEqual([row["probe_day"] for row in reports[2]["isolated_pending_review"]], [day(1)])
+        mid = self.synthetic_drill([5] * 6, n=1)
+        self.assertFalse(self.drill_reports([(fast, 2), (mid, 2)], seeds)[2]["isolated_pending_review"])
+
+    def test_late_older_failure_does_not_hide_a_newer_issued_fast_drill(self):
+        seeds = [sample(ip=DRILL_IP)]
+        slow = self.synthetic_drill([5, 5, 38.461538, 38.461538, 5, 5], n=0)
+        fast = self.synthetic_drill([5, 5, 3, 3, 5, 5], n=1)
+        reports = self.drill_reports([(slow, 2), (fast, 2)], seeds)
+        self.assertIn(DRILL_IP, ips(reports[1]))
+        self.assertEqual([row["probe_day"] for row in reports[2]["isolated_pending_review"]], [day(1)])
+        self.assertEqual(reports[2]["planned_rounds"], 0)
+        self.assertEqual(reports[2]["three_verified_days"], [])
+        early = self.drill_reports([(slow, 1), (fast, 2)], seeds)
+        self.assertNotIn(DRILL_IP, ips(early[1]))
+        self.assertEqual(early[2]["isolated_pending_review"], [])
 
     def test_real_five_day_queues_and_budget(self):
         reports = [json.loads(line) for line in self.cli(OBS, "--slots", SLOTS).splitlines()]

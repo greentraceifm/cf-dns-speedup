@@ -274,6 +274,18 @@ exec /usr/bin/xray "$@"
         check(counts == expected, "split_window_verdicts")
     check(owner() == (pid, active), "unexpected_paired_process_change")
     print("LAB_OK split_startup same_process=1 distinct_edges=2 verified=3 ambiguous_rejected=2 scope_denials=4")
+    cmd("/etc/init.d/passwall", "stop")
+    logs = [WORK / name for name in ("access", "info")]
+    sizes = [file.stat().st_size for file in logs]
+    config = json.loads((WORK / "original").read_bytes())
+    runtime["overlay"](lab, config, vmess, origin.server_port, passwords, split=True, quiet=True)
+    runtime["check_config"](lab, pair)
+    cmd("/etc/init.d/passwall", "start")
+    pid, quiet_path = owner()
+    check(quiet_path == active and json.loads(quiet_path.read_bytes()) == config, "quiet_config_missing")
+    lab.quiet_window(pid, upstream, origin, passwords, split=True)
+    lab.existing_traffic_window(pid, upstream, origin, passwords, split=True)
+    check(owner() == (pid, active) and [file.stat().st_size for file in logs] == sizes, "quiet_drift")
     exercise_recovery(pid, saved, (a, b))
     _, restored = owner()
     check(restored == path and json.loads(path.read_bytes()) == baseline, "startup_restore_differs")

@@ -1,26 +1,463 @@
 #!/usr/bin/env bash
 # Rehearse on a private tmpfs copy. Optional isolated measurements never publish eligibility.
+set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
 
-[[ ( $# == 1 || ( $# == 2 && $2 == --measure-isolated ) ) && $(id -u) == 0 ]] || exit 64
+drill_limits() {
+  leg_seconds=35
+  group_seconds=300
+  # Two children, each with two seconds for TERM and two for KILL, plus
+  # integer clock rounding, file cleanup and descriptor release.
+  cleanup_seconds=12
+  group_start=""
+  timing=""
+  ports=()
+  case "$1" in
+    "") ;;
+    --measure-current)
+      ports=(1070)
+      timing=" timing=current_only_v1"
+      ;;
+    --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
+    --measure-low-speed)
+      # 20 MiB at 0.28 MiB/s needs 71.43 s, before connection setup.
+      leg_seconds=90
+      group_seconds=600
+      timing=" timing=low_speed_v1"
+      ports=(1070 19170 19171 19171 19170 1070)
+      ;;
+    *) return 64 ;;
+  esac
+}
+
+drill_time_allowed() {
+  # Reserve the entire run before locking. Beijing 04:15-05:05 is off limits.
+  local second=$(( ($1 + 28800) % 86400 )) duration=${2:-0}
+  (( (second < 255*60 && second + duration < 255*60) ||
+     (second >= 305*60 && second + duration < 86400) ))
+}
+
+drill_clock() {
+  local up unused
+  read -r up unused </proc/uptime || return 1
+  tick=${up%%.*}
+  wall=$(date +%s) || return 1
+  [[ $tick =~ ^(0|[1-9][0-9]*)$ && $wall =~ ^[1-9][0-9]{9}$ ]]
+}
+
+# Run in the parent shell so a rollback between two steps cannot restore budget.
+drill_checkpoint() {
+  [[ -n $measure ]] || return 0
+  local elapsed wall_elapsed
+  drill_clock || return 1
+  if [[ -z $group_start ]]; then
+    drill_time_allowed "$wall" "$group_seconds" || return 1
+    group_start=$tick
+    wall_start=$wall
+    last_tick=$tick
+    last_wall=$wall
+  fi
+  (( tick >= last_tick && wall >= last_wall &&
+     (wall + 28800) / 86400 == (wall_start + 28800) / 86400 )) || return 1
+  elapsed=$((tick - group_start))
+  wall_elapsed=$((wall - wall_start))
+  (( wall_elapsed <= elapsed + 2 && elapsed <= wall_elapsed + 2 )) || return 1
+  if (( wall_elapsed > elapsed )); then elapsed=$wall_elapsed; fi
+  remaining=$((group_seconds - elapsed - cleanup_seconds))
+  (( remaining >= ${1:-1} )) && drill_time_allowed "$wall" "$((remaining + cleanup_seconds))" || return 1
+  last_tick=$tick
+  last_wall=$wall
+}
+
+drill_require_time() {
+  if [[ -n ${guard_pid:-} ]]; then
+    drill_guard_ready || die "private cleanup guard lost"
+  fi
+  drill_checkpoint "${1:-1}" || die "drill clock, protected sync window or total budget"
+}
+
+drill_leg_budget() {
+  drill_require_time
+  started=$wall
+  budget=$((remaining < leg_seconds ? remaining : leg_seconds))
+  leg_end=$((tick + budget))
+}
+
+drill_lock() {
+  local lock=$1 fd
+  [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || return 1
+  exec {fd}>>"$lock" || return 1
+  lock_fds+=("$fd")
+  flock -n "$fd"
+}
+
+drill_begin() {
+  local name
+  # Nonblocking, same order as the release transaction.
+  drill_require_time
+  for name in cfip-sidecar-auto-sync cfip-candidate-gate cf-dns-speedup cf-dns-speedup-passwall-node-observe; do
+    drill_lock "/tmp/$name.lock" || die "project busy or unexpected lock"
+  done
+  drill_require_time
+}
+
+drill_close_locks() {
+  local fd failed=0
+  for fd in "${lock_fds[@]}"; do exec {fd}>&- || failed=1; done
+  lock_fds=()
+  return "$failed"
+}
+
+drill_exec_child() {
+  drill_close_locks || exit 1
+  exec "$@"
+}
+
+drill_timeout() ( drill_exec_child timeout -s KILL "$@"; )
+
+slot_ip() {
+  local reply
+  reply=$(drill_timeout 4 nslookup -type=A "$1" "$2" 2>/dev/null) || return 1
+  awk -v expected="$1" '
+    $1=="Name:" {
+      sub(/[.]$/, "", $2)
+      if (NF!=2 || tolower($2)!=expected || ++names!=1) bad=1
+      next
+    }
+    names && /^Address([[:space:]][0-9]+)?:/ {
+      sub(/^Address([[:space:]][0-9]+)?:[[:space:]]*/, "")
+      if (NF!=1 || split($1,octet,/[.]/)!=4 || ++count!=1) bad=1
+      for (i=1;i<=4;i++) if (octet[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || octet[i]+0>255) bad=1
+      ip=$1
+    }
+    END {if (bad || names!=1 || count!=1) exit 1; print ip}
+  ' <<<"$reply"
+}
+
+drill_stat() {
+  local line
+  local -a fields
+  read -r line 2>/dev/null <"/proc/$1/stat" || return 1
+  # comm can contain spaces and parentheses. The suffix starts at field 3.
+  read -ra fields <<<"${line##*) }"
+  [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+  proc_state=${fields[0]}
+  proc_parent=${fields[1]}
+  proc_birth=${fields[19]}
+}
+
+drill_owned_child() {
+  [[ $1 =~ ^[1-9][0-9]*$ && $1 != "${pid:-}" ]] && drill_stat "$1" &&
+    [[ $proc_parent == "$drill_owner" && $proc_birth == "$2" ]]
+}
+
+drill_stop_child() {
+  local child=$1 born=$2 signal attempt
+  [[ -n $child ]] || return 0
+  [[ $child =~ ^[1-9][0-9]*$ && $child != "${pid:-}" ]] || return 1
+  for signal in TERM KILL; do
+    for attempt in 0 1 2; do
+      if ! kill -0 "$child" 2>/dev/null; then
+        [[ ! -d /proc/$child ]] || return 1
+        wait "$child" 2>/dev/null || true
+        return 0
+      fi
+      if ! drill_owned_child "$child" "$born"; then
+        kill -0 "$child" 2>/dev/null || continue
+        return 1
+      fi
+      if [[ $proc_state == Z ]]; then wait "$child" 2>/dev/null || true; return 0; fi
+      if (( attempt == 0 )); then kill "-$signal" "$child" 2>/dev/null || true; fi
+      if (( attempt < 2 )); then sleep 1; fi
+    done
+  done
+  return 1
+}
+
+# Anchor the watchdog in the original directory. Never follow a replacement
+# path or terminate a process based on a PID file alone.
+drill_remove_files() {
+  rm -f -- "$1"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,metrics,guard,private.pid}
+}
+
+drill_owner_alive() {
+  drill_stat "$drill_owner" && [[ $proc_state != Z && $proc_birth == "$owner_birth" ]]
+}
+
+drill_guard_ready() {
+  [[ -f $tmp/guard ]] && drill_owned_child "$guard_pid" "$guard_birth" &&
+    [[ $proc_state != [ZTtX] ]]
+}
+
+drill_guard() {
+  trap - EXIT
+  trap '' HUP INT TERM
+  drill_close_locks || exit 1
+  cd -- "$tmp" || exit 1
+  local child born attempt up unused deadline
+  local -a cmd
+  # Include the cost of locking, DNS and preflight in the absolute deadline.
+  # Parse-only rehearsals have no lock clock, so start theirs here.
+  read -r up unused </proc/uptime || exit 1
+  deadline=$(( ${group_start:-${up%%.*}} + group_seconds ))
+  : >guard
+  while [[ . -ef $tmp ]] && drill_owner_alive; do
+    read -r up unused </proc/uptime && (( ${up%%.*} < deadline )) || break
+    sleep 1
+  done
+  [[ . -ef $tmp ]] || exit 0
+  rm -f -- guard
+  # Registration precedes the child's last parent check. Allow for the short
+  # transition from the shell through nice to the private executable.
+  if [[ -f private.pid ]] && read -r child born <private.pid &&
+     [[ $child =~ ^[1-9][0-9]*$ && $child != "$pid" && $born =~ ^[0-9]+$ ]]; then
+    for attempt in 1 2 3; do
+      drill_stat "$child" && [[ $proc_state != Z && $proc_birth == "$born" ]] || break
+      if mapfile -d '' -t cmd <"/proc/$child/cmdline" && [[ ${#cmd[@]} == 4 &&
+           ${cmd[0]} == "$parser" && ${cmd[1]} == run && ${cmd[2]} == -c &&
+           ${cmd[3]} == "$tmp/private.json" ]] && drill_stat "$child" && [[ $proc_birth == "$born" ]]; then
+        kill -KILL "$child" 2>/dev/null || true
+        break
+      fi
+      sleep 1
+    done
+  fi
+  drill_remove_files .
+  if [[ . -ef $tmp ]]; then rmdir -- "$tmp"; fi
+}
+
+drill_arm_guard() {
+  local attempt
+  drill_stat "$drill_owner" || return 1
+  owner_birth=$proc_birth
+  drill_guard </dev/null >/dev/null 2>&1 &
+  guard_pid=$!
+  for attempt in 1 2 3; do
+    drill_stat "$guard_pid" && [[ $proc_parent == "$drill_owner" && $proc_state != Z ]] || return 1
+    guard_birth=$proc_birth
+    [[ ! -f $tmp/guard ]] || return 0
+    sleep 1
+  done
+  return 1
+}
+
+drill_exec_private() {
+  drill_close_locks || exit 1
+  drill_stat "$BASHPID" || exit 1
+  printf '%s %s\n' "$BASHPID" "$proc_birth" >"$tmp/private.pid" || exit 1
+  drill_owner_alive && drill_guard_ready || exit 1
+  exec nice -n 10 "$parser" run -c "$tmp/private.json"
+}
+
+drill_cleanup() {
+  local failed=0 attempt
+  drill_stop_child "$curl_pid" "$curl_birth" || failed=1
+  drill_stop_child "$probe_pid" "$probe_birth" || failed=1
+  if [[ -n $tmp ]]; then
+    drill_remove_files "$tmp" && rmdir -- "$tmp" && tmp="" || failed=1
+  fi
+  if [[ -n $guard_pid && -z $tmp ]]; then
+    # A stopped guard cannot notice the removed directory. Never wait on it
+    # indefinitely while holding all four locks.
+    for attempt in 1 2; do
+      drill_owned_child "$guard_pid" "$guard_birth" && [[ $proc_state != Z ]] || break
+      sleep 1
+    done
+    if drill_owned_child "$guard_pid" "$guard_birth" && [[ $proc_state != Z ]]; then
+      kill -KILL "$guard_pid" 2>/dev/null || true
+      failed=1
+    fi
+    if ! kill -0 "$guard_pid" 2>/dev/null || { drill_stat "$guard_pid" && [[ $proc_state == Z ]]; }; then
+      wait "$guard_pid" || failed=1
+    else
+      failed=1
+    fi
+    guard_pid=""
+  fi
+  return "$failed"
+}
+
+drill_exit() {
+  local rc=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  drill_cleanup || rc=90
+  drill_close_locks || rc=90
+  if (( rc == 90 )); then printf '%s\n' 'drill cleanup incomplete' >&2; fi
+  exit "$rc"
+}
+
+# Defer exit only across creation and registration of a resource.
+drill_signal() {
+  if (( registering )); then pending_exit=$1; else exit "$1"; fi
+}
+
+drill_registered() {
+  registering=0
+  if (( pending_exit )); then exit "$pending_exit"; fi
+}
+
+drill_init() {
+  lock_fds=()
+  drill_owner=$BASHPID
+  tmp="" probe_pid="" curl_pid="" probe_birth="" curl_birth="" guard_pid="" guard_birth=""
+  registering=0 pending_exit=0
+  trap drill_exit EXIT
+  trap 'drill_signal 129' HUP
+  trap 'drill_signal 130' INT
+  trap 'drill_signal 143' TERM
+}
+
+drill_runtime_intact() {
+  local listeners live
+  listeners=$(test_listener_count) && [[ $listeners == 0 ]] &&
+    live=$(pidof xray) && [[ $live == "$pid" ]] &&
+    drill_stat "$pid" && [[ $proc_birth == "$birth" && $proc_state != Z ]]
+}
+
+# Diagnostic only. Keep existing connections in memory, never in receipts or
+# command arguments. The two new active opens are curl and the upstream dial.
+drill_opens() {
+  awk '$1=="Tcp:" && !header {
+         for(i=2;i<=NF;i++){if($i=="ActiveOpens")a=i; if($i=="PassiveOpens")p=i}
+         header=1; next
+       }
+       $1=="Tcp:" && a && p && $a~/^[0-9]+$/ && $p~/^[0-9]+$/ {print $a,$p; n++}
+       END {exit (n!=1)}' /proc/net/snmp
+}
+
+drill_counter_match() {
+  local active passive current accepted
+  [[ $1 =~ ^[0-9]+\ [0-9]+$ && $2 =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r active passive <<<"$1"
+  read -r current accepted <<<"$2"
+  (( current - active == 2 && accepted - passive == 1 ))
+}
+
+drill_delta_frame() {
+  # A disappearing old dial can look like a replacement. Require every old
+  # endpoint to remain, and match both sides of the curl -> 1070 connection.
+  { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
+    awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
+        -v report="${4:-0}" '
+    $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad=1; next}
+    $1=="Proto" && /PID\/Program/ {header++; next}
+    $1~/^tcp/ {
+      l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
+      if(!header || NF!=7)bad=1
+      if(r==edge && $6!="TIME_WAIT" && $7=="-")bad=1
+      if(index($7,client)==1 && r=="127.0.0.1:1070" && $6=="ESTABLISHED"){c=l; nc++}
+      if(index($7,owner)!=1)next
+      key=l SUBSEP r
+      if($6!="ESTABLISHED")transient++
+      if(seen[key]++)bad=1
+      if(base){print "old",l,r; next}
+      if(key in old)next
+      if(l=="127.0.0.1:1070"){ingress[r]++; ni++; next}
+      if(r!=edge || l!~/^[0-9.]+:[0-9]+$/)unexpected++
+      dial=l; n++
+    }
+    END {
+      for(l in old)if(!(l in seen))lost++
+      if(header!=1 || bad || transient || unexpected || lost || n>1 || nc>1 || ni>1) {
+        if(report)printf "ordinary_frame invalid=%d transient=%d unexpected=%d lost=%d outbound=%d caller=%d inbound=%d\n",
+          (header!=1 || bad),transient,unexpected,lost,n,nc,ni > "/dev/stderr"
+        exit 1
+      }
+      if(!base && n==1 && nc==1 && ingress[c]==1)print c,dial
+    }'
+}
+
+drill_baseline() {
+  local attempt before anchor snapshot
+  delta=0
+  # A current-only diagnostic can wait briefly without spending download
+  # bytes. Paired measurements keep the original timing between legs.
+  for attempt in 1 2 3 4 5; do
+    drill_require_time 4
+    if opens=$(drill_opens) && prior=$(drill_delta_frame "" 0 1) &&
+       before=$(drill_opens) && [[ $before == "$opens" ]]; then
+      if [[ $measure != --measure-current ]]; then delta=1; return; fi
+      if [[ -n ${anchor+x} && $anchor == "$opens" && $snapshot == "$prior" ]]; then
+        delta=1
+        return
+      fi
+      anchor=$opens
+      snapshot=$prior
+    else
+      unset anchor
+    fi
+    if [[ $measure != --measure-current ]]; then return 0; fi
+    if (( attempt < 5 )); then sleep 1; fi
+  done
+  die "ordinary baseline busy; no download started"
+}
+
+drill_note_frame() {
+  if [[ -n $observed && $1 != "$observed" ]]; then
+    delta=0
+  elif [[ -n $1 ]]; then
+    observed=$1
+    linked=$((linked+1))
+  fi
+}
+
+drill_current_result() {
+  local after active passive current accepted
+  if [[ -z $opens ]] || ! after=$(drill_opens); then
+    if [[ $measure == --measure-current ]]; then printf ' opens=unavailable'; fi
+    return 0
+  fi
+  read -r active passive <<<"$opens"
+  read -r current accepted <<<"$after"
+  if (( delta && linked >= 2 )) && [[ $observed == "127.0.0.1:$local_port "* ]] &&
+     drill_counter_match "$opens" "$after"; then
+    printf ' corroborated_peer=%s:443 socket_delta=1' "$incumbent"
+  fi
+  if [[ $measure == --measure-current ]]; then
+    printf ' active_delta=%d passive_delta=%d matching_frames=%d continuous=%d' \
+      "$((current-active))" "$((accepted-passive))" "$linked" "$delta"
+  fi
+}
+
+drill_finish() {
+  local slot resolver answer digest
+  drill_cleanup || die "private file cleanup failed"
+  drill_require_time 3
+  drill_runtime_intact || die "live process or private listener drift after cleanup"
+  for slot in auto auto1 auto2 auto3 auto4; do
+    for resolver in 127.0.0.1 192.168.1.1 1.1.1.1; do
+      drill_require_time 4
+      answer=$(slot_ip "$slot.greentraceifm.top" "$resolver") || die "slot resolver failed"
+      [[ ${before_slot[$slot]} == "$answer" ]] || die "slot changed during rehearsal"
+    done
+  done
+  drill_require_time 3
+  digest=$(sha256sum <"$RUNTIME_JSON") && [[ $digest == "$baseline_sha" ]] &&
+    drill_runtime_intact || die "live configuration, process or ports changed before receipt"
+  drill_require_time
+  drill_close_locks || die "project lock release failed"
+  printf 'VM36_PROFILE_DRILL=PASS auto_A_record=%s candidate=%s parsed=3 malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 production_candidate_samples=0%s\n' \
+    "$incumbent" "$candidate" "$timing"
+}
+
+[[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]] || return 0
+[[ ( $# == 1 || ( $# == 2 && -n $2 ) ) && $(id -u) == 0 ]] || exit 64
+drill_limits "${2:-}"
 . /root/cf-dns-speedup/router-candidate-gate.sh
 candidate=$1
 measure=${2:-}
+drill_init
 if [[ -n $measure ]]; then
-  # Nonblocking, same order as the release transaction. Children are bounded.
-  for name in cfip-sidecar-auto-sync cfip-candidate-gate cf-dns-speedup cf-dns-speedup-passwall-node-observe; do
-    lock="/tmp/$name.lock"
-    [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || die "unexpected project lock"
-    exec {fd}>>"$lock"
-    flock -n "$fd" || die "project busy"
-  done
+  drill_begin
   awk '$1=="MemAvailable:" {ok=($2>=160*1024)} END{exit !ok}' /proc/meminfo ||
     die "insufficient memory for shadow measurement"
 fi
 is_cloudflare_ipv4 "$candidate" || die "candidate outside project ranges"
-assert_runtime_json
+assert_runtime_json >&2
 awk '$2=="/tmp" {n++; fs=$3} END {exit !(n==1 && fs=="tmpfs")}' /proc/mounts ||
   die "private temporary files need tmpfs"
 pid=$(pidof xray)
@@ -28,30 +465,29 @@ pid=$(pidof xray)
 mapfile -d '' -t args <"/proc/$pid/cmdline"
 [[ ${#args[@]} == 4 && ${args[1]} == run && ${args[2]} == -c && ${args[3]} == "$RUNTIME_JSON" ]] ||
   die "unexpected live configuration arguments"
-birth=$(awk '{print $22}' "/proc/$pid/stat")
+drill_stat "$pid" || die "missing live process"
+birth=$proc_birth
 parser="/proc/$pid/exe"
 [[ $(sha256sum <"$parser") == 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d  -' ]] ||
   die "Xray differs from reviewed binary"
 test_listener_count() {
-  netstat -lnt | awk '$1=="Proto" {header=1}
+  drill_timeout 3 netstat -lnt | awk '$1=="Proto" {header=1}
     $1 ~ /^tcp/ && $4 ~ /:(19170|19171)$/ {n++} END {if (!header) exit 1; print n+0}'
 }
-[[ $(test_listener_count) == 0 ]] || die "test port already occupied"
+drill_require_time 3
+listeners=$(test_listener_count) && [[ $listeners == 0 ]] || die "cannot confirm free test ports"
 
-slot_ip() {
-  timeout 4 nslookup -type=A "$1" "$2" 2>/dev/null | awk '
-    /^Name:/ {in_answer=1; next}
-    in_answer && /^Address([[:space:]][0-9]+)?:/ && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {ips[$NF]=1}
-    END {for (ip in ips) {answer=ip; n++} if (n==1) print answer; else exit 1}'
-}
 declare -A occupied before_slot
 for slot in auto auto1 auto2 auto3 auto4; do
   name=$slot.greentraceifm.top
+  drill_require_time 4
   ip=$(slot_ip "$name" 127.0.0.1)
   is_cloudflare_ipv4 "$ip" && [[ $ip != "$candidate" && ! ${occupied[$ip]+x} ]] ||
     die "unexpected slot or candidate already occupied"
   for resolver in 192.168.1.1 1.1.1.1; do
-    [[ $(slot_ip "$name" "$resolver") == "$ip" ]] || die "slot resolver disagreement"
+    drill_require_time 4
+    answer=$(slot_ip "$name" "$resolver") || die "slot resolver failed"
+    [[ $answer == "$ip" ]] || die "slot resolver disagreement"
   done
   occupied[$ip]=1
   before_slot[$slot]=$ip
@@ -59,30 +495,17 @@ for slot in auto auto1 auto2 auto3 auto4; do
 done
 
 compgen -G '/tmp/cfip-profile-drill.*' >/dev/null && die "previous drill still present"
+registering=1
 tmp=$(mktemp -d /tmp/cfip-profile-drill.XXXXXXXX)
-probe_pid=""
-curl_pid=""
-cleanup() {
-  local child
-  for child in "$curl_pid" "$probe_pid"; do
-    [[ -n $child ]] || continue
-    if [[ $(awk '{print $4}' "/proc/$child/stat" 2>/dev/null) == "$$" ]]; then
-      kill -TERM "$child" 2>/dev/null || true
-    fi
-    wait "$child" 2>/dev/null || true
-  done
-  rm -f -- "$tmp"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,metrics} && rmdir -- "$tmp"
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+drill_arm_guard || die "private cleanup guard unavailable"
+drill_registered
 cp -- "$RUNTIME_JSON" "$tmp/baseline"
 baseline_sha=$(sha256sum <"$tmp/baseline")
 cp -- "$tmp/baseline" "$tmp/profile.json"
 check_config() {
   local output
-  output=$(timeout 20 "$parser" run -test -c "$tmp/profile.json" 2>&1) &&
+  drill_require_time 20
+  output=$(drill_timeout 20 "$parser" run -test -c "$tmp/profile.json" 2>&1) &&
     [[ $output == *"Configuration OK"* ]]
 }
 # Only the reviewed production shape is supported. No logging paths or live API.
@@ -122,7 +545,8 @@ if [[ -n $measure ]]; then
   jq '{log:{loglevel:"warning"},inbounds:.inbounds[-2:],
     outbounds:(.outbounds[2:3]+.outbounds[-4:]),routing:{domainStrategy:"AsIs",rules:.routing.rules[:3]}}' \
     "$tmp/profile.json" >"$tmp/private.json"
-  timeout 20 "$parser" run -test -c "$tmp/private.json" >/dev/null 2>&1 || die "private profile invalid"
+  drill_require_time 20
+  drill_timeout 20 "$parser" run -test -c "$tmp/private.json" >/dev/null 2>&1 || die "private profile invalid"
 fi
 # Removing only the appended entries and the three guarded rules must yield the original.
 jq -e --slurpfile old "$tmp/baseline" '
@@ -132,47 +556,71 @@ printf '{' >"$tmp/profile.json"
 if check_config; then die "malformed profile unexpectedly passed"; fi
 cp -- "$tmp/baseline" "$tmp/profile.json"
 cmp -s "$tmp/profile.json" "$tmp/baseline" && check_config || die "staged restore failed"
-[[ $(pidof xray) == "$pid" && $(awk '{print $22}' "/proc/$pid/stat") == "$birth" ]] &&
-  cmp -s "$RUNTIME_JSON" "$tmp/baseline" && [[ $(test_listener_count) == 0 ]] ||
+drill_require_time 3
+drill_runtime_intact && cmp -s "$RUNTIME_JSON" "$tmp/baseline" ||
   die "live runtime changed during rehearsal"
 if [[ -n $measure ]]; then
   printf 'proxy-user = "probe:%s"\n' "$(<"$tmp/probe-password")" >"$tmp/curl.conf"
   start_private() {
-    [[ $(test_listener_count) == 0 ]] || die "private ports busy"
-    GOMAXPROCS=1 GOMEMLIMIT=64MiB nice -n 10 "$parser" run -c "$tmp/private.json" >/dev/null 2>&1 &
+    local listeners
+    drill_require_time 3
+    drill_runtime_intact && cmp -s "$RUNTIME_JSON" "$tmp/baseline" || die "live runtime or ports changed"
+    drill_require_time 10
+    registering=1
+    GOMAXPROCS=1 GOMEMLIMIT=64MiB drill_exec_private >/dev/null 2>&1 &
     probe_pid=$!
+    drill_stat "$probe_pid" || die "private process exited"
+    probe_birth=$proc_birth
+    drill_registered
     for ((try=0;try<10;try++)); do
-      kill -0 "$probe_pid" || die "private process exited"
-      [[ $(test_listener_count) != 2 ]] || break
+      drill_require_time 4
+      drill_owned_child "$probe_pid" "$probe_birth" || die "private process exited"
+      listeners=$(test_listener_count) || die "private listener check failed"
+      [[ $listeners != 2 ]] || break
       sleep 1
     done
-    netstat -lntp | awk -v owner="$probe_pid/" '
+    drill_require_time 3
+    drill_timeout 3 netstat -lntp | awk -v owner="$probe_pid/" '
       $4~/:(19170|19171)$/ {if(index($7,owner)!=1 || $4!~/^127[.]0[.]0[.]1:/) bad=1; n++}
       END{exit (bad || n!=2)}' || die "unexpected private listeners"
   }
-  for port in 1070 19170 19171 19171 19170 1070; do
+  for port in "${ports[@]}"; do
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
+    delta=0; linked=0; prior=""; observed=""; corroboration=""
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent
       if [[ $port == 19171 ]]; then mode=isolated_fixed_candidate; expected=$candidate; fi
       start_private
+    else
+      drill_baseline
     fi
-    [[ $(awk '{print $22}' "/proc/$pid/stat") == "$birth" ]] &&
+    drill_stat "$pid" && [[ $proc_birth == "$birth" && $proc_state != Z ]] &&
       cmp -s "$RUNTIME_JSON" "$tmp/baseline" || die "production changed"
-    started=$(date +%s)
-    curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
-      --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time 35 \
+    drill_leg_budget
+    registering=1
+    drill_exec_child curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
+      --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time "$budget" \
       --limit-rate 12M --max-filesize 20971520 -H 'Accept-Encoding: identity' -o "$tmp/body" \
       -w '%{http_code} %{size_download} %{time_total} %{local_port}\n' \
       'https://greentrace-speedtest.pages.dev/20mb.bin' >"$tmp/metrics" &
     curl_pid=$!
+    drill_stat "$curl_pid" || die "download exited before registration"
+    curl_birth=$proc_birth
+    drill_registered
     cl=""
+    # A dial in SYN_SENT is not a usable frame. Let the initial handshake
+    # finish first. TCP counters still span the full interval from baseline.
+    if [[ $measure == --measure-current ]]; then sleep 1; fi
     while kill -0 "$curl_pid" 2>/dev/null; do
+      drill_require_time
+      (( tick <= leg_end )) || die "download deadline exceeded"
       if [[ $port != 1070 ]]; then
+        drill_require_time 4
+        drill_owned_child "$probe_pid" "$probe_birth" || die "private process changed"
         # Isolated process, one caller, mux off. Reject additional sockets,
         # including another private lane or an unexpected outbound.
-        frame=$(netstat -ntp 2>/dev/null | awk -v xp="$probe_pid/" -v cp="$curl_pid/" \
+        frame=$(drill_timeout 3 netstat -ntp 2>/dev/null | awk -v xp="$probe_pid/" -v cp="$curl_pid/" \
           -v socks="127.0.0.1:$port" -v edge="$expected:443" '
           $1=="Proto" && /PID\/Program/ {header=1}
           $6=="ESTABLISHED" {
@@ -187,40 +635,37 @@ if [[ -n $measure ]]; then
           [[ -z $cl || $frame == "$cl $tuple" ]] || die "private connection changed"
           read -r cl tuple <<<"$frame"
         fi
+      elif (( delta )); then
+        drill_require_time 4
+        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1); then
+          delta=0
+        else
+          drill_note_frame "$frame"
+        fi
       fi
       sleep 1
     done
     rc=0; wait "$curl_pid" || rc=$?; curl_pid=""
+    drill_require_time
     read -r http bytes elapsed local_port <"$tmp/metrics" || die "missing curl metrics"
-    if [[ -n $cl && $cl == "127.0.0.1:$local_port" ]]; then peer="$expected:443"; fi
+    if [[ $port == 1070 ]]; then
+      corroboration=$(drill_current_result)
+    elif [[ -n $cl && $cl == "127.0.0.1:$local_port" ]]; then peer="$expected:443"; fi
     sha=unknown
     if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
     [[ $rc == 0 && $http == 200 && $bytes == 20971520 && $(wc -c <"$tmp/body") -eq 20971520 &&
       $sha == ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3 ]] ||
       die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
-    rate=$(awk -v t="$elapsed" 'BEGIN{if(t<=0)exit 1; printf "%.3f",20/t}')
-    printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s\n' \
-      "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha"
+    rate=$(awk -v t="$elapsed" -v limit="$budget" 'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",20/t}')
     [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
+    if [[ $port != 1070 ]]; then tuple=redacted; fi
+    printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \
+      "$started" "$mode" "$peer" "$tuple" "$http" "$bytes" "$elapsed" "$rate" "$sha" "$corroboration"
     if [[ -n $probe_pid ]]; then
-      [[ $(awk '{print $4}' "/proc/$probe_pid/stat") == "$$" ]] || die "private child changed"
-      kill -TERM "$probe_pid"
-      wait "$probe_pid" || true
+      drill_owned_child "$probe_pid" "$probe_birth" || die "private child changed"
+      drill_stop_child "$probe_pid" "$probe_birth" || die "private child failed to stop"
       probe_pid=""
     fi
   done
 fi
-cleanup || die "private file cleanup failed"
-trap - EXIT
-[[ $(test_listener_count) == 0 && $(pidof xray) == "$pid" &&
-   $(awk '{print $22}' "/proc/$pid/stat") == "$birth" ]] || die "live process or private listener drift after cleanup"
-for slot in auto auto1 auto2 auto3 auto4; do
-  for resolver in 127.0.0.1 192.168.1.1 1.1.1.1; do
-    answer=$(slot_ip "$slot.greentraceifm.top" "$resolver")
-    [[ ${before_slot[$slot]} == "$answer" ]] || die "slot changed during rehearsal"
-  done
-done
-[[ $(sha256sum <"$RUNTIME_JSON") == "$baseline_sha" &&
-   $(awk '{print $22}' "/proc/$pid/stat") == "$birth" ]] || die "production configuration changed before receipt"
-printf 'VM36_PROFILE_DRILL=PASS auto_A_record=%s candidate=%s parsed=3 malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 production_candidate_samples=0\n' \
-  "$incumbent" "$candidate"
+drill_finish

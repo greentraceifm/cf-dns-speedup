@@ -156,6 +156,7 @@ def read_slots(path):
 class Result:
     available: date
     passed: bool
+    review_minimum: Decimal = None
 
 
 def read_results(path):
@@ -182,41 +183,65 @@ def add_drill(results, path, available):
     receipt = re.fullmatch(
         r"VM36_PROFILE_DRILL=PASS auto_A_record=([0-9.]+) candidate=([0-9.]+) parsed=3 "
         r"malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 "
-        r"live_pid_unchanged=1 production_candidate_samples=0", lines[-1])
+        r"live_pid_unchanged=1 production_candidate_samples=0( timing=low_speed_v1)?", lines[-1])
     if not receipt:
         raise ValueError("missing isolated drill completion or recovery checks")
-    incumbent, ip = map(IPv4Address, receipt.groups())
+    incumbent, ip = map(IPv4Address, receipt.group(1, 2))
+    leg_limit, group_limit = (90, 600) if receipt[3] else (35, 300)
     if incumbent == ip:
         raise ValueError("occupied drill candidate")
     ordinary = ("production_socks_1070", "unknown")
     control = ("isolated_fixed_incumbent", f"{incumbent}:443")
     candidate = ("isolated_fixed_candidate", f"{ip}:443")
-    times, rates = [], []
-    previous_end = 0
+    times, ends, rates = [], [], []
     for line, expected in zip(lines, (ordinary, control, candidate, candidate, control, ordinary)):
         sample = re.fullmatch(
-            r"sample=([0-9]{10}) mode=(\w+) peer=([0-9.:]+|unknown) local=(?:unknown|redacted|[0-9.]+:[0-9]+) "
+            r"sample=([0-9]{10}) mode=(\w+) peer=([0-9.:]+|unknown) local=(unknown|redacted|[0-9.]+:[0-9]{1,5}) "
             r"http=200 bytes=20971520 elapsed=([0-9]{1,2}\.[0-9]{6}) MiBps=([0-9]+\.[0-9]{3}) "
-            r"body_sha256=" + OBJECT_SHA, line)
-        if not sample or (sample[2], sample[3]) != expected:
+            r"body_sha256=" + OBJECT_SHA + r"(?: corroborated_peer=([0-9.]+):443 socket_delta=1)?", line)
+        ordinary_delta = (expected == ordinary and sample and
+                          (sample[2], sample[3], sample[4]) ==
+                          ("production_socks_1070_delta", f"{incumbent}:443", "redacted"))
+        if not sample or ((sample[2], sample[3]) != expected and not ordinary_delta):
             raise ValueError("invalid VM36 isolated drill sample or peer order")
-        start, elapsed = int(sample[1]), Decimal(sample[4])
-        # Start timestamps are whole seconds. Reject overlapping or reused legs.
-        if not 0 < elapsed <= 35 or (times and (start <= times[-1] or start < int(previous_end))):
+        local = sample[4]
+        if sample[7] and (expected != ordinary or ordinary_delta or local != "unknown"
+                          or sample[7] != str(incumbent)):
+            raise ValueError("invalid ordinary drill socket corroboration")
+        if local == "unknown" and expected != ordinary:
+            raise ValueError("missing isolated drill local endpoint")
+        if local not in ("unknown", "redacted"):
+            host, port = local.split(":")
+            IPv4Address(host)
+            if not 1 <= int(port) <= 65535:
+                raise ValueError("invalid drill local port")
+        start, elapsed = int(sample[1]), Decimal(sample[5])
+        # Each recorded second denotes [start, start + 1). Carry fractional
+        # time across serial legs so rounding cannot hide overlaps or midnight.
+        earliest = max(start, ends[-1]) if ends else start
+        if (not 0 < elapsed <= leg_limit or (times and start <= times[-1])
+                or earliest >= start + 1):
             raise ValueError("invalid drill elapsed time or sequence")
         times.append(start)
-        previous_end = start + elapsed
+        ends.append(earliest + elapsed)
         rate = Decimal(20) / elapsed
-        if abs(rate - Decimal(sample[5])) > Decimal("0.0005"):
+        if abs(rate - Decimal(sample[6])) > Decimal("0.0005"):
             raise ValueError("inconsistent isolated drill speed")
         if expected == candidate:
             rates.append(rate)
     day = datetime.fromtimestamp(times[0], BEIJING).date()
-    end = datetime.fromtimestamp(times[-1], BEIJING) + timedelta(microseconds=int(elapsed * 1000000))
-    if (end.date() != day or end.timestamp() - times[0] > 300 or available <= day
+    end = datetime.fromtimestamp(int(ends[-1]), BEIJING)
+    if (end.date() != day or ends[-1] - times[0] > group_limit or available <= day
             or ip in results.get(day, {})):
         raise ValueError("invalid VM36 drill window, visibility or duplicate result")
-    results.setdefault(day, {})[ip] = Result(available, MINIMUM <= min(rates) < EXCELLENT)
+    # Extra time for the two ordinary downloads does not extend comparison
+    # windows. A slow diagnostic alone cannot earn a shadow follow-up day.
+    comparable = not receipt[3] or (ends[4] - times[1] <= 300 and
+                                    ends[2] - times[1] <= 120 and ends[4] - times[3] <= 120)
+    minimum = min(rates)
+    results.setdefault(day, {})[ip] = Result(
+        available, comparable and MINIMUM <= minimum < EXCELLENT,
+        review_minimum=minimum if comparable and minimum >= EXCELLENT else None)
 
 
 @dataclass
@@ -234,34 +259,45 @@ class Candidate:
 
 def candidates_at(decision, cycles, slots, issued, results):
     """Rebuild in measurement order using only inputs visible at this decision."""
-    pool = {}
+    pool, reviews = {}, {}
     for day in sorted(d for d in cycles.keys() | slots.keys() if d <= decision):
         pool = {ip: c for ip, c in pool.items() if c.fresh_on(day)}
+        blocked = set(slots.get(day, ()))
         samples, formal = cycles.get(day, ([], []))
         if samples and samples[0].available <= decision:
             for row in samples:
                 if row.ip in formal or not row.free_mid():
-                    pool.pop(row.ip, None)
+                    blocked.add(row.ip)
                 elif row.ip in pool:
                     pool[row.ip].known_since = min(pool[row.ip].known_since, row.available)
                     pool[row.ip].latest, pool[row.ip].sample = day, row
                 else:
                     pool[row.ip] = Candidate(row.available, day, row)
-        for ip in slots.get(day, ()):
+        for ip in blocked:
             pool.pop(ip, None)
+            reviews.pop(ip, None)
         for ip in issued.get(day, ()):
-            if ip not in pool:
+            if ip in blocked:
                 continue
-            pool[ip].last_plan = day
+            candidate = pool.get(ip)
+            if candidate is not None:
+                candidate.last_plan = day
             result = results.get(day, {}).get(ip)
-            if result and result.available <= decision:
-                if not result.passed:
-                    del pool[ip]
-                else:
-                    pool[ip].pass_days.append(day)
+            if result is None or result.available > decision:
+                continue
+            # Late feedback can end a seed retroactively, but cannot undo
+            # an already issued later probe. Review only its latest evidence.
+            if result.review_minimum is not None:
+                reviews[ip] = (day, result)
+            else:
+                reviews.pop(ip, None)
+            if not result.passed:
+                pool.pop(ip, None)
+            elif candidate is not None:
+                candidate.pass_days.append(day)
     for candidate in pool.values():
         candidate.pass_days = [d for d in candidate.pass_days if (decision - d).days <= PASS_WINDOW]
-    return pool
+    return pool, sorted((day, ip, result) for ip, (day, result) in reviews.items())
 
 
 def queue_row(role, candidate):
@@ -286,10 +322,11 @@ def shadow_queues(observations, slots, results, through=None):
         exports[day] = {"mode": mode, "ips": [str(ip) for ip in top]}
 
     issued = {}
+    previous_decision = date.min
     for day in sorted(slots):
         if through is not None and day > through:
             break
-        pool = candidates_at(day, cycles, slots, issued, results)
+        pool, reviews = candidates_at(day, cycles, slots, issued, results)
         complete = sorted(ip for ip, c in pool.items() if len(c.pass_days) >= PASS_DAYS)
         eligible = [c for ip, c in pool.items() if ip not in complete]
         # Today's first VM36 selection is the discovery. Reserve it before ranking retests.
@@ -307,8 +344,17 @@ def shadow_queues(observations, slots, results, through=None):
         issued[day] = {c.sample.ip for c in picks}
         rounds = 2 * len(picks)
         current = observations.get(day)
+        formal = exports[day] if current and current[0].available <= day else None
+        # Report newly visible matched receipts separately from follow-up credit.
+        pending = [
+            {"ip": str(ip), "probe_day": str(probe_day), "available_day": str(result.available),
+             "min_MiBps": f"{result.review_minimum:.6f}"}
+            for probe_day, ip, result in reviews
+            if previous_decision < result.available and (day - probe_day).days <= MAX_AGE
+        ]
+        previous_decision = day
         yield {"decision_day": str(day), "mode": "shadow",
-               "formal_top3": exports[day] if current and current[0].available <= day else None,
+               "formal_top3": formal, "isolated_pending_review": pending,
                "queue": queue, "three_verified_days": [str(ip) for ip in complete],
                "candidate_budget": 3, "round_budget": 6, "byte_budget": 6 * ROUND_BYTES,
                "planned_candidates": len(picks), "planned_rounds": rounds,
@@ -344,7 +390,18 @@ seed's follow-up. Three distinct passing dates in the preceding five Beijing day
 finish shadow follow-up. Plans and Sidecar observations alone earn zero days.
 
 --drill FILE YYYY-MM-DD adds the six sample lines and final PASS receipt from
-rehearse-vm36-probe-profile.sh --measure-isolated. Only local= may be redacted.
+rehearse-vm36-probe-profile.sh --measure-isolated (35 s per leg, 300 s total)
+or --measure-low-speed (90 s per leg, 600 s total, timing=low_speed_v1).
+Slow-mode credit requires each isolated pair within 120 s and ABBA within
+300 s. Ordinary legs with unknown peer and local may append
+corroborated_peer=<auto_A_record>:443 socket_delta=1 after the body digest.
+This and legacy production_socks_1070_delta are diagnostic only.
+Isolated local= must be IPv4:port or redacted. A matched comparable drill
+with both candidate rounds >=6.5 MiB/s ends midrange follow-up. Only the
+latest visible matched result can appear in isolated_pending_review, once,
+within two Beijing days of measurement. Occupancy, formal selection or
+ineligible Sidecar observations invalidate it. This advisory earns no
+verified days and grants no production eligibility.
 Supply the first later decision date. The transfer day comes from the samples.
 The receipt is a trusted operator input, never proof of a production path.
 """
