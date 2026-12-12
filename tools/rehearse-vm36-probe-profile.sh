@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise Xray's config parser and byte-for-byte recovery on a private tmpfs copy.
+# Rehearse on a private tmpfs copy. Optional isolated measurements never publish eligibility.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -78,6 +78,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cp -- "$RUNTIME_JSON" "$tmp/baseline"
+baseline_sha=$(sha256sum <"$tmp/baseline")
 cp -- "$tmp/baseline" "$tmp/profile.json"
 check_config() {
   local output
@@ -162,7 +163,7 @@ if [[ -n $measure ]]; then
     started=$(date +%s)
     curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
       --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time 35 \
-      --max-filesize 20971520 -H 'Accept-Encoding: identity' -o "$tmp/body" \
+      --limit-rate 12M --max-filesize 20971520 -H 'Accept-Encoding: identity' -o "$tmp/body" \
       -w '%{http_code} %{size_download} %{time_total} %{local_port}\n' \
       'https://greentrace-speedtest.pages.dev/20mb.bin' >"$tmp/metrics" &
     curl_pid=$!
@@ -219,5 +220,7 @@ for slot in auto auto1 auto2 auto3 auto4; do
     [[ ${before_slot[$slot]} == "$answer" ]] || die "slot changed during rehearsal"
   done
 done
+[[ $(sha256sum <"$RUNTIME_JSON") == "$baseline_sha" &&
+   $(awk '{print $22}' "/proc/$pid/stat") == "$birth" ]] || die "production configuration changed before receipt"
 printf 'VM36_PROFILE_DRILL=PASS auto_A_record=%s candidate=%s parsed=3 malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 production_candidate_samples=0\n' \
   "$incumbent" "$candidate"

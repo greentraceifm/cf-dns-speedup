@@ -66,6 +66,32 @@ jobs:
             --mount "type=bind,src=$GITHUB_WORKSPACE/tests/test-xray-client-route.py,dst=/lab/test.py,readonly" \
             python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 \
             python -B /lab/test.py
+          install -m 0555 "$lab/xray" "$RUNNER_TEMP/cfip-generator-xray"
+
+      - name: Rehearse stock PassWall generation and withdrawal offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          materials=$(mktemp -d "$RUNNER_TEMP/cfip-generator.XXXXXXXX")
+          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
+            https://downloads.openwrt.org/releases/25.12.4/targets/x86/64/openwrt-25.12.4-x86-64-rootfs.tar.gz \
+            -o "$materials/rootfs.tar.gz"
+          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
+            https://github.com/Openwrt-Passwall/openwrt-passwall/releases/download/26.12.1-1/25.12%2B_luci-app-passwall-26.12.1-r1.apk \
+            -o "$materials/passwall.apk"
+          python3 -B tests/test-passwall-generator.py "$materials" "$RUNNER_TEMP/cfip-generator-xray" --prepare-cache
+          python3 -B tests/test-passwall-generator.py "$materials" "$RUNNER_TEMP/cfip-generator-xray"
+          tar -czf "$RUNNER_TEMP/cfip-generator-materials.tgz" -C "$materials" rootfs.tar.gz passwall.apk cache \
+            -C "$RUNNER_TEMP" cfip-generator-xray
+
+      - name: Retain verified public generator inputs for offline replay
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: passwall-generator-materials
+          path: ${{ runner.temp }}/cfip-generator-materials.tgz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Verify VM36 release package and transaction with BusyBox
         shell: bash
@@ -76,6 +102,7 @@ jobs:
             sudo apt-get install -y busybox
           fi
           busybox awk 'BEGIN {exit mktime("2026 12 12 00 00 00") <= 0}'
+          bash tests/test-stable-supply-audit.sh
           python3 -B tests/test-vm36-release-package.py
           bash tests/test-vm36-release.sh
           git diff --exit-code HEAD -- cf-dns-speedup.sh router-candidate-gate.sh sidecar-auto-sync.sh tools/vm36-paired-probe.sh
