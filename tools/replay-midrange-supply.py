@@ -16,6 +16,8 @@ from pathlib import Path
 OBS_FIELDS = "beijing_day ip min_MiBps avg_MiBps occupied_before_sync formal_top3 http1 http2 bytes1 bytes2".split()
 SLOT_FIELDS = "beijing_day auto auto1 auto2 auto3 auto4".split()
 RESULT_FIELDS = "probe_day available_day ip path_mode status min_MiBps http1 http2 bytes1 bytes2".split()
+DRILL_FIELDS = "probe_day available_day daily_count filename sha256".split()
+DRILL_INDEX = "midrange-drills.tsv"
 MINIMUM, EXCELLENT = Decimal("3.5"), Decimal("6.5")
 ROUND_BYTES = 20 * 1024 * 1024
 MAX_AGE = 2  # Beijing calendar days after an actual, eligible measurement
@@ -256,6 +258,8 @@ def read_slots(path):
 
 def evidence_digest(report):
     data = [report[key] for key in ("decision_day", "sidecar_audit", "sidecar_samples", "vm36_snapshot")]
+    if "drill_evidence" in report:
+        data.append(report["drill_evidence"])
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -323,9 +327,12 @@ def read_results(path):
     return results
 
 
-def read_drill(path, available):
+def read_drill(path, available, *, expected_sha=None):
     """Validate a complete, restored VM36 drill before aggregating any day."""
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    text = path.read_text(encoding="utf-8-sig")
+    if expected_sha is not None and hashlib.sha256(text.encode()).hexdigest() != expected_sha:
+        raise ValueError(f"drill digest mismatch: {path.name}")
+    lines = text.splitlines()
     if len(lines) != 7:
         raise ValueError("expected six samples and one VM36 drill receipt")
     receipt = re.fullmatch(
@@ -388,11 +395,39 @@ def read_drill(path, available):
     return day, incumbent, ip, times[0], ends[-1], min(rates) if comparable else Decimal(0)
 
 
-def add_drills(results, drills):
+def indexed_drills(index):
+    """Read the reviewed inventory, including all repeats, before selecting a queue."""
+    inventory, files, totals, entries = {}, set(), defaultdict(int), []
+    for row in rows(index, [DRILL_FIELDS]):
+        day, visible = (date.fromisoformat(row[k]) for k in ("probe_day", "available_day"))
+        name, digest = row["filename"], row["sha256"]
+        count = int(row["daily_count"])
+        path = index.parent / name
+        if (not re.fullmatch(rf"midrange-drill-{day:%Y%m%d}(?:-[0-9]{{4}})?-sanitized\.txt", name)
+                or name in files or path.is_symlink() or not path.is_file()
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+                or inventory.setdefault(day, (visible, count)) != (visible, count)):
+            raise ValueError("invalid, duplicate or missing indexed drill")
+        sample = read_drill(path, visible, expected_sha=digest)
+        if sample[0] != day:
+            raise ValueError("indexed drill date mismatch")
+        files.add(name)
+        totals[day] += 1
+        entries.append((sample, visible, digest))
+    if (not files or files != {p.name for p in index.parent.glob("midrange-drill-*-sanitized.txt")}
+            or any(totals[d] != count for d, (_, count) in inventory.items())):
+        raise ValueError("incomplete drill inventory")
+    return sorted(entries)
+
+
+def add_drills(results, drills, *, indexed=()):
     """Group disjoint receipts visible at the same decision; never award two days."""
     grouped = defaultdict(list)
-    for path, available in drills:
-        day, incumbent, ip, start, end, minimum = read_drill(path, available)
+    entries = [(read_drill(path, available), available, None) for path, available in drills]
+    sealed = {sample[0] for sample, _, _ in indexed}
+    if sealed.intersection(results) or any(sample[0] in sealed for sample, _, _ in entries):
+        raise ValueError("standalone feedback conflicts with an indexed day")
+    for (day, incumbent, ip, start, end, minimum), available, _ in [*entries, *indexed]:
         if ip in results.get(day, {}):
             raise ValueError("duplicate result for VM36 drill")
         grouped[day, ip].append((start, end, incumbent, available, minimum))
@@ -414,6 +449,20 @@ def add_drills(results, drills):
 
 def add_drill(results, path, available):
     add_drills(results, [(path, available)])
+
+
+def bind_drill_evidence(reports, indexed):
+    """Match visible measurements to issued slots. Never credit an unplanned IP."""
+    issued = {r["decision_day"]: {c["ip"] for c in r["queue"]} for r in reports}
+    for report in reports:
+        evidence = []
+        for (day, _, ip, _, _, _), visible, digest in indexed:
+            if str(visible) > report["decision_day"]:
+                continue
+            if str(ip) not in issued.get(str(day), ()):
+                raise ValueError("indexed drill does not match historical queue")
+            evidence.append([str(day), str(visible), str(ip), digest])
+        report["drill_evidence"] = evidence
 
 
 @dataclass
@@ -558,7 +607,13 @@ No raw journal is printed or saved. Use --journal for delayed inputs.
 Retain each trusted JSON result and pass it with --prior-live FILE at later
 decisions, along with the same historical inputs and receipts. The planner
 rebuilds each earlier queue from the measurements and both occupancy sets.
-Missing inputs that change an issued decision stop the replay.
+Missing inputs that change an issued decision stop the replay. Live and
+prior decisions load midrange-drills.tsv next to the observation TSV when
+it or any sanitized receipt is present. Use --indexed-drills to require
+the inventory explicitly, including for offline runs. Each receipt is
+hashed as UTF-8 with LF newlines and no BOM. Register every completed
+repeat before issuing the next decision. The inventory is trusted input.
+Standalone --drill and --results can add feedback for other days.
 
 One discovery takes a previously unplanned IP from a newly available cycle.
 Two retests draw from seeds already known before today, including IPs absent
@@ -612,10 +667,12 @@ def main():
     parser.add_argument("--results", type=Path, help="optional sanitized shadow probe results TSV")
     parser.add_argument("--drill", nargs=2, action="append", metavar=("FILE", "AVAILABLE_DAY"),
                         help="completed isolated drill and its first visible decision date")
+    parser.add_argument("--indexed-drills", action="store_true", help="replay the reviewed drill inventory")
     parser.add_argument("--queue-day", type=date.fromisoformat, help="Beijing decision date YYYY-MM-DD")
     args = parser.parse_args()
-    if (args.queue_day or args.results or args.drill or args.journal or args.prior_live) and not args.slots:
-        parser.error("--queue-day, --results, --journal, --prior-live and --drill require --slots")
+    live = args.live_cycle or args.prior_live
+    if (args.queue_day or args.results or args.drill or args.journal or live or args.indexed_drills) and not args.slots:
+        parser.error("queue, feedback and live modes require --slots")
     if args.live_cycle:
         today = datetime.now(BEIJING).date()
         if not args.slots or args.queue_day not in (None, today):
@@ -625,9 +682,15 @@ def main():
         cycles = read_cycles(args.observations)
         if args.slots:
             slots = read_slots(args.slots)
+            index = args.observations.resolve().with_name(DRILL_INDEX)
+            use_index = args.indexed_drills or (live and (
+                index.exists() or any(index.parent.glob("midrange-drill-*-sanitized.txt"))))
+            indexed = indexed_drills(index) if use_index else []
             prior = {}
             for path in args.prior_live or ():
                 day, saved = restore_live_decision(path, cycles, slots)
+                if saved.get("drill_evidence") and not indexed:
+                    raise ValueError("missing drill inventory for prior decision")
                 if args.queue_day and day > args.queue_day:
                     raise ValueError("prior decision is later than requested queue")
                 prior[str(day)] = saved
@@ -657,7 +720,7 @@ def main():
                 cycles[day] = samples
             results = read_results(args.results) if args.results else {}
             add_drills(results, [(Path(path), date.fromisoformat(available))
-                                 for path, available in args.drill or ()])
+                                 for path, available in args.drill or ()], indexed=indexed)
             if args.live_cycle:
                 for samples in cycles.values():
                     for sample in samples:
@@ -670,6 +733,8 @@ def main():
                     raise ValueError("stale or inconsistent live slot snapshot")
                 slots.setdefault(today, set()).update(current.values())
             reports = list(shadow_queues(cycles, slots, results, args.queue_day))
+            if use_index:
+                bind_drill_evidence(reports, indexed)
             for report in reports:
                 saved = prior.get(report["decision_day"])
                 if saved and any(saved.get(key) != value for key, value in report.items()):

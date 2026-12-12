@@ -4,7 +4,7 @@ root=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 # Replace the single production entry call. No credentials, network or real loader.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-sed '/^stable_live$/d' "$root/tools/audit-vm36-stable-live.sh" >"$work/functions.sh"
+sed '/^stable_live$/,$d' "$root/tools/audit-vm36-stable-live.sh" >"$work/functions.sh"
 . "$work/functions.sh"
 app=$work
 : >"$app/cf-dns-speedup.sh"
@@ -69,4 +69,19 @@ for scenario in stale valid failed invalid dns recovered missing ambiguous reuse
     case "$output" in *PRIVATE*) exit 1 ;; esac
     case "$result:$output" in unknown:*final=*) exit 1 ;; esac
 done
+if command -v jq >/dev/null 2>&1; then
+    stock='{"inbounds":[{"protocol":"socks","port":1070}],"outbounds":[{"protocol":"vmess","settings":{"address":"auto.greentraceifm.top","port":443,"id":"PRIVATE"}}]}'
+    [ "$(printf '%s\n' "$stock" | probe_shape)" = 'PAIR_LAYOUT=absent inbounds=1 vmess=1 api=false probe_ports=0' ]
+    for change in '.api={}' '.inbounds[0].port=19170' '.outbounds+=.outbounds' \
+        '.outbounds[0].settings.address="PRIVATE"' '.outbounds[0].streamSettings.sockopt.dialerProxy="PRIVATE"'; do
+        output=$(printf '%s\n' "$stock" | jq "$change" | probe_shape)
+        case "$output" in *PRIVATE*) exit 1 ;; PAIR_LAYOUT=unverified*) ;; *) exit 1 ;; esac
+    done
+    for invalid in '' '{' '{}' "$stock $stock" '{"inbounds":[{}],"outbounds":[{}]}'; do
+        if printf '%s\n' "$invalid" | probe_shape >"$work/output"; then exit 1; fi
+        [ ! -s "$work/output" ]
+    done
+else
+    echo 'probe layout fixture checks skipped: jq unavailable'
+fi
 echo 'stable live audit tests passed'

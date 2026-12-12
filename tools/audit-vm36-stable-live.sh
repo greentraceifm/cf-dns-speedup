@@ -85,4 +85,39 @@ stable_live() {
     case "$verdict" in verified\ *) echo STABLE_LIVE=verified ;; *) echo STABLE_LIVE=unknown ;; esac
 }
 
+probe_shape() {
+    # Only describe the reviewed layout. A configured port never proves attribution.
+    jq -ers '
+      if length != 1 then error("expected one profile") else .[0] end |
+      if (.inbounds|type) != "array" or (.outbounds|type) != "array" or
+         (.inbounds|length) == 0 or (.outbounds|length) == 0 or
+         any(.inbounds[]; (.port|type) != "number" or (.protocol|type) != "string") or
+         any(.outbounds[]; (.protocol|type) != "string")
+      then error("unrecognized layout") else . end |
+      [.outbounds[] | select(.protocol=="vmess")] as $vm |
+      [.inbounds[] | select(.port==19170 or .port==19171)] as $lanes |
+      (if ($lanes|length)==0 and ($vm|length)==1 and .api==null and
+          $vm[0].settings.address=="auto.greentraceifm.top" and
+          $vm[0].settings.port==443 and $vm[0].streamSettings.sockopt.dialerProxy==null
+       then "absent" else "unverified" end) as $state |
+      "PAIR_LAYOUT=\($state) inbounds=\(.inbounds|length) vmess=\($vm|length) " +
+      "api=\(.api!=null) probe_ports=\($lanes|length)"
+    ' 2>/dev/null
+}
+
+live_probe_layout() (
+    set -eu
+    config=/tmp/etc/passwall/acl/default/global.json
+    pid=$(pidof xray) || exit 1
+    case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+    [ -f "$config" ] && [ ! -L "$config" ] && [ "$(wc -c <"$config")" -le 131072 ] || exit 1
+    args=$(tr '\000' '\n' <"/proc/$pid/cmdline" | tail -n +2) || exit 1
+    [ "$args" = "$(printf 'run\n-c\n%s' "$config")" ] || exit 1
+    before=$(sha256sum <"$config") || exit 1
+    shape=$(probe_shape <"$config") || exit 1
+    [ "$(pidof xray)" = "$pid" ] && [ "$(sha256sum <"$config")" = "$before" ] || exit 1
+    printf '%s\n' "$shape"
+)
+
 stable_live
+live_probe_layout 2>/dev/null || echo PAIR_LAYOUT=unknown

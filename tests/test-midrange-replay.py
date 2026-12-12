@@ -24,6 +24,7 @@ SLOW_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1630-sanitized.txt"
 DISCOVERY_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1744-sanitized.txt"
 EVENING_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1802-sanitized.txt"
 PEAK_DRILL = ROOT / "tests/fixtures/midrange-drill-20261212-1929-sanitized.txt"
+INDEX = OBS.with_name("midrange-drills.tsv")
 DRILL_IP = "104.17.142.200"
 spec = importlib.util.spec_from_file_location("supply", TOOL)
 supply = importlib.util.module_from_spec(spec)
@@ -260,6 +261,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
         self.assertEqual(ips(plan)[-1], "104.17.2.4")
         self.assertEqual(plan["sidecar_audit"]["invocation"], "a" * 32)
         self.assertEqual(plan["vm36_snapshot"]["slots"]["auto4"], FIVE[-1])
+        self.assertEqual(ips(plan)[:2], ["172.67.67.80", "104.18.30.89"])
+        self.assertEqual(len(plan["drill_evidence"]), 5)
 
     def test_live_cycle_uses_current_occupancy_with_or_without_prior_snapshot(self):
         dns = self.live_dns(["104.17.2.4", *FIVE[1:]])
@@ -292,6 +295,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
         saved = self.tmp / "decision.json"
         snap = plan["vm36_snapshot"]
         for invalid in ({"queue": []}, {"sidecar_samples": plan["sidecar_samples"][:-1]},
+                        {"drill_evidence": plan["drill_evidence"][:-1]},
                         {"vm36_snapshot": {**snap, "epoch": snap["started"] - 1}},
                         {"vm36_snapshot": {**snap, "prior_ips": FIVE[:4]}},
                         {"decision_day": day(6)}, {"sidecar_audit": {}}):
@@ -473,6 +477,72 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$@"
         self.assertEqual(plan["planned_bytes"], 4 * FULL)
         self.assertEqual(plan["three_verified_days"], [])
         self.assertEqual(plan["isolated_pending_review"], [])
+
+    def test_indexed_replay_matches_complete_batch_only_when_visible(self):
+        with SLOTS.open(encoding="utf-8-sig", newline="") as source:
+            slots = list(csv.DictReader(source, delimiter="\t"))
+        slots.append({**slots[-1], "beijing_day": day(5), "auto3": "104.21.37.100"})
+        simulated = self.tsv("simulated.tsv", supply.SLOT_FIELDS, slots)
+        args = [OBS, "--slots", simulated, "--indexed-drills"]
+        reports = [json.loads(line) for line in self.cli(*args).splitlines()]
+        self.assertTrue(all(r["drill_evidence"] == [] for r in reports[:-1]))
+        self.assertEqual(len(reports[-1]["drill_evidence"]), 5)
+        self.assertEqual(ips(reports[-1]), ["172.67.67.80", "104.18.30.89", None])
+        self.assertEqual(reports[-1]["planned_bytes"], 4 * FULL)
+        self.assertTrue(all(not row.get("verified_probe_days") for row in reports[-1]["queue"]))
+        overlap = self.tsv("overlap.tsv", supply.RESULT_FIELDS, [result(4)])
+        for option in (["--drill", DRILL, day(5)], ["--results", overlap]):
+            proc = subprocess.run([sys.executable, "-B", TOOL, *args, *option], capture_output=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, b"")
+            self.assertIn(b"conflicts with an indexed day", proc.stderr)
+        next_day = self.tsv("new.tsv", supply.RESULT_FIELDS, [result(5, "172.67.67.80")])
+        self.assertEqual(self.cli(*args, "--results", next_day), self.cli(*args))
+        slots[4]["auto3"] = DRILL_IP
+        self.tsv("simulated.tsv", supply.SLOT_FIELDS, slots)
+        proc = subprocess.run([sys.executable, "-B", TOOL, *args], capture_output=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"historical queue", proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+
+    def drill_inventory(self):
+        records = list(supply.rows(INDEX, [supply.DRILL_FIELDS]))
+        for row in records:
+            name = row["filename"]
+            text = (INDEX.parent / name).read_text(encoding="utf-8")
+            (self.tmp / name).write_bytes(text.replace("\n", "\r\n").encode())
+        return records
+
+    def test_indexed_drills_order_independent_but_no_missing_duplicate_or_extra(self):
+        records = self.drill_inventory()
+        def load(batch):
+            return supply.indexed_drills(self.tsv("inventory.tsv", supply.DRILL_FIELDS, batch))
+        self.assertEqual(load(records[::-1]), supply.indexed_drills(INDEX))
+        for changed in ([], records[:-1], records + records[:1],
+                        [*records[:-1], {**records[-1], "daily_count": "4"}],
+                        [*records[:-1], {**records[-1], "available_day": day(6)}],
+                        [*records[:-1], {**records[-1], "filename": "../" + PEAK_DRILL.name}]):
+            with self.assertRaises(ValueError):
+                load(changed)
+        (self.tmp / PEAK_DRILL.name).unlink()
+        for changed in (records, records[:-1]):
+            with self.assertRaises(ValueError):
+                load(changed)
+
+    def test_tampered_evening_drill_blocks_before_live_ssh(self):
+        self.tsv(INDEX.name, supply.DRILL_FIELDS, self.drill_inventory())
+        observations = self.tmp / OBS.name
+        observations.write_bytes(OBS.read_bytes())
+        (self.tmp / PEAK_DRILL.name).write_bytes(DRILL.read_bytes())
+        args = ["tool", str(observations), "--slots", str(SLOTS), "--live-cycle"]
+        err, out = io.StringIO(), io.StringIO()
+        with patch.object(sidecar_cycle, "_read") as read, \
+                patch.object(sys, "argv", args), contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                supply.main()
+        read.assert_not_called()
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("drill digest mismatch", err.getvalue())
 
     def test_same_day_drills_must_be_distinct_and_visible_together(self):
         later = date.fromisoformat(day(5))
