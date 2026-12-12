@@ -71,12 +71,13 @@ debugfs -w -R 'rm /etc/rc.local' root.img >/dev/null
 debugfs -w -R 'write rc.local /etc/rc.local' root.img >/dev/null
 debugfs -R 'cat /etc/rc.local' root.img 2>/dev/null | cmp - rc.local
 dd if=root.img of=disk.img bs=512K oflag=seek_bytes seek=17301504 conv=notrunc status=none
-timeout -k 10 600 qemu-system-x86_64 -accel tcg -cpu max -smp 2 -m 1024 -nic none \
+timeout -k 10 1800 qemu-system-x86_64 -accel tcg -cpu max -smp 2 -m 1024 -nic none \
     -smbios type=1,product=PWGen-OpenWrt-Offline-25.12.5 \
     -display none -monitor none -serial stdio -no-reboot \
     -drive file=disk.img,format=raw,if=virtio \
     -drive file=seed.img,format=raw,if=virtio,readonly=on >console 2>&1 || result=$?
 tr -d '\r' <console | sed -n '/^LAB_/p'
+if test "${result:-0}" != 0; then printf 'LAB_FAIL qemu_exit=%s\n' "$result"; fi
 test "${result:-0}" = 0 && tr -d '\r' <console | grep -qx 'LAB_FINISH stage=complete rc=0'
 """
 
@@ -132,7 +133,7 @@ def main():
         result = subprocess.run(["docker", "run", "--rm", "--name", name, "--pull=never", "--platform=linux/amd64",
                         "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                         *mounts, "--entrypoint", "/bin/sh", image, "-ec", BOOT, "fixture",
-                        FEED, BASE["XRAY"], BASE["APK"]], timeout=690)
+                        FEED, BASE["XRAY"], BASE["APK"]], timeout=1890)
         if result.returncode:
             raise SystemExit("offline full-system fixture failed")
     finally:

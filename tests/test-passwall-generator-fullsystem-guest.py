@@ -52,7 +52,6 @@ from contextlib import ExitStack
 import json
 import re
 import runpy
-import socket
 import threading
 import time
 from types import SimpleNamespace
@@ -62,6 +61,7 @@ import uuid
 SEED = Path("/tmp/seed")
 UCI = Path("/etc/config/passwall")
 EXTRA = 29080
+WORK = Path("/tmp/pw-lab-evidence")
 lab = SimpleNamespace(**runpy.run_path("/lab/test-xray-client-route.py"))
 runtime = runpy.run_path(str(SEED / "test-passwall-generator-runtime.py"))
 
@@ -76,11 +76,12 @@ def cmd(*args):
 
 
 def listening(port):
-    try:
-        with socket.create_connection((lab.LOOPBACK, port), timeout=.5):
-            return True
-    except OSError:
-        return False
+    for family in ("tcp", "tcp6"):
+        for line in Path("/proc/net", family).read_text().splitlines()[1:]:
+            row = line.split()
+            if row[3] == "0A" and int(row[1].split(":")[1], 16) == port:
+                return True
+    return False
 
 
 def owner():
@@ -177,10 +178,115 @@ def cross_reload(origin, phase):
               f"ended_before_body_release={int(cut_while_held)}")
 
 
+def exercise_recovery(pid, saved, ports):
+    # The short-lived observer lives inside the offline guest, independently
+    # of the paired client. Restore the saved UCI after the client exits.
+    backup = WORK / "saved-uci"
+    backup.write_bytes(saved)
+    observer = r"""
+set -eu
+test -d /proc/"$1"
+echo ready
+while test -d /proc/"$1"; do sleep 1; done
+/etc/init.d/passwall stop
+cp "$2" /etc/config/passwall
+/etc/init.d/passwall start
+"""
+    with subprocess.Popen(["/bin/sh", "-ec", observer, "observer", str(pid), str(backup)],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as recovery:
+        try:
+            check(recovery.stdout.readline() == b"ready\n", "recovery_not_armed")
+            check(owner()[0] == pid, "wrong_fixture_owner")
+            cmd("kill", "-KILL", str(pid))
+            recovery.communicate(timeout=380)
+            check(recovery.returncode == 0, "recovery_failed")
+        finally:
+            if recovery.poll() is None:
+                recovery.kill()
+    check(not any(listening(port) for port in ports), "restored_lane_open")
+    check(owner()[0] != pid, "paired_process_not_replaced")
+
+
+def exercise_startup(origin, upstream, saved, path, baseline, initial_files, firewall, fw4):
+    # This executable exists only in the disposable guest. Feed the original
+    # config to Xray if generation changed or validation failed.
+    launcher = WORK / "fixture-xray"
+    launcher.write_text(r"""#!/bin/sh
+set -eu
+work=/tmp/pw-lab-evidence
+if [ "$#" = 3 ] && [ "$1" = run ] && [ "$2" = -c ] && [ "$3" = "$(cat "$work/path")" ]; then
+    umask 077
+    if python3 -IB -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' "$3" "$work/original" &&
+            /usr/bin/xray run -test -c "$work/pair.json" >/dev/null 2>&1 &&
+            cp "$work/pair.json" "$3.pair.json"; then
+        echo paired > "$work/decision"
+        exec /usr/bin/xray run -c "$3.pair.json"
+    fi
+    echo fallback > "$work/decision"
+fi
+exec /usr/bin/xray "$@"
+""")
+    launcher.chmod(0o700)
+    (WORK / "path").write_text(str(path))
+    (WORK / "original").write_bytes(path.read_bytes())
+    pair = WORK / "pair.json"
+    decision = WORK / "decision"
+    cmd("/etc/init.d/passwall", "stop")
+    cmd("uci", "set", f"passwall.@global_app[0].xray_file={launcher}")
+    cmd("uci", "commit", "passwall")
+    # A truncated optional profile must not take the ordinary listener down.
+    pair.write_bytes(b"{")
+    cmd("/etc/init.d/passwall", "start")
+    _, fallback_path = owner()
+    check(decision.read_text().strip() == "fallback" and fallback_path == path, "startup_fallback_missing")
+    check(json.loads(path.read_bytes()) == baseline, "fallback_baseline_differs")
+    check(not any(listening(lane.listener[1]) for lane in lab.FIXED_LANES), "fallback_lane_open")
+    objects(origin, lab.ORDINARY_PORT)
+    print("LAB_OK startup_invalid_profile ordinary_fallback_sha256 restricted_closed")
+    cmd("/etc/init.d/passwall", "stop")
+    decision.unlink()
+    passwords = {lane.listener[1]: uuid.uuid4().hex for lane in lab.FIXED_LANES}
+    config = json.loads((WORK / "original").read_bytes())
+    vmess, = [out for out in config["outbounds"] if out["protocol"] == "vmess"]
+    deny, = [out["tag"] for out in config["outbounds"] if out["protocol"] == "blackhole"]
+    runtime["overlay"].__globals__["CONFIG"] = pair
+    runtime["overlay"](lab, config, vmess, origin.server_port, passwords, split=True)
+    runtime["check_config"](lab, pair)
+    print("LAB_OK paired_profile_preflight")
+    cmd("/etc/init.d/passwall", "start")
+    pid, active = owner()
+    check(decision.read_text().strip() == "paired" and active == Path(str(path) + ".pair.json"),
+          "paired_startup_missing")
+    check(json.loads(path.read_bytes()) == baseline, "generated_config_mutated")
+    check(table_state(rules()) == table_state(firewall), "paired_firewall_drift")
+    print("LAB_OK paired_owner_and_firewall")
+    listeners = {local for local, _ in lab.owned_tcp(pid, "0A")}
+    a, b = [lane.listener[1] for lane in lab.FIXED_LANES]
+    for lane in lab.FIXED_LANES:
+        port = lane.listener[1]
+        check({s for s in listeners if s[1] == port} == {lane.listener}, "wrong_listener_binding")
+        lab.check_test_auth(port, passwords[b if port == a else a])
+        runtime["verify_deny"](lab, lane, passwords[port], "other.route.test", origin.server_port, deny)
+        runtime["verify_deny"](lab, lane, passwords[port], lab.FIXED_HOST, 1, deny)
+    for extra, expected in (([], (2, 0)), ([b], (1, 2))):
+        counts = lab.fixed_window(pid, upstream, WORK, origin, passwords,
+                                  [lab.ORDINARY_PORT, a, b] + extra, mutations=not extra, split=True)
+        check(counts == expected, "split_window_verdicts")
+    check(owner() == (pid, active), "unexpected_paired_process_change")
+    print("LAB_OK split_startup same_process=1 distinct_edges=2 verified=3 ambiguous_rejected=2 scope_denials=4")
+    exercise_recovery(pid, saved, (a, b))
+    _, restored = owner()
+    check(restored == path and json.loads(path.read_bytes()) == baseline, "startup_restore_differs")
+    check(UCI.read_bytes() == saved and generated_files() == initial_files, "startup_files_differ")
+    check(table_state(rules()) == table_state(firewall), "startup_nft_drift")
+    check(cmd("nft", "-s", "list", "table", "inet", "fw4") == fw4, "startup_fw4_drift")
+    objects(origin, lab.ORDINARY_PORT)
+    print("LAB_OK process_exit_recovered ordinary_sha256 restricted_closed uci_json_fw4_equal")
+
+
 def run():
-    work = Path("/tmp/pw-lab-evidence")
-    work.mkdir()
-    runtime["make_test_ca"].__globals__["WORK"] = work
+    WORK.mkdir(mode=0o700)
+    runtime["make_test_ca"].__globals__["WORK"] = WORK
     identity = str(uuid.uuid4())
     cmd("uci", "set", f"passwall.node_a.uuid={identity}")
     cmd("uci", "set", "passwall.node_a.tls_pinSHA256=" + runtime["make_test_ca"]())
@@ -194,7 +300,7 @@ def run():
         stack.callback(origin.server_close)
         threading.Thread(target=origin.serve_forever, daemon=True).start()
         stack.callback(origin.shutdown)
-        runtime["serve_edge"](lab, stack, identity, origin)
+        upstream = runtime["serve_edge"](lab, stack, identity, origin, split=True)
         cmd("/etc/init.d/passwall", "start")
         p1, path = owner()
         original = json.loads(path.read_bytes())
@@ -232,6 +338,7 @@ def run():
         check(cmd("nft", "-s", "list", "table", "inet", "fw4") == fw4, "fw4_stateless_text_differs")
         print("LAB_OK restored_uci_bytes generated_json files_equal passwall_nft extra_closed fw4_equal "
               f"passwall_nft_text_equal={int(r1 == r3)}")
+        exercise_startup(origin, upstream, saved, path, original, base_files, r1, fw4)
 
 
 if __name__ == "__main__":

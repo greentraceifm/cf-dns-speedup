@@ -119,7 +119,7 @@ def make_test_ca():
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca.decode())).hexdigest()
 
 
-def serve_edge(lab, stack, identity, origin):
+def serve_edge(lab, stack, identity, origin, *, split=False):
     server = {
         "inbounds": [{"listen": lab.NORMAL, "port": lab.UPSTREAM_PORT, "protocol": "vmess",
                       "settings": {"clients": [{"id": identity}]}, "streamSettings": {
@@ -134,29 +134,46 @@ def serve_edge(lab, stack, identity, origin):
         "routing": {"rules": [{"type": "field", "domain": ["full:" + lab.FIXED_HOST], "network": "tcp",
                                "port": origin.server_port, "outboundTag": "object"}]},
     }
+    if split:
+        # Use the same process, transport and origin. Only the TCP peer and
+        # the origin-visible source address differ for the second edge.
+        inbound = deepcopy(server["inbounds"][0])
+        inbound.update(listen=lab.CANDIDATE, tag="second-edge")
+        server["inbounds"].append(inbound)
+        outbound = deepcopy(server["outbounds"][1])
+        outbound.update(tag="second-object", sendThrough=lab.CANDIDATE)
+        server["outbounds"].append(outbound)
+        rule = deepcopy(server["routing"]["rules"][0])
+        rule.update(inboundTag=["second-edge"], outboundTag="second-object")
+        server["routing"]["rules"].insert(0, rule)
     path = WORK / "edge.json"
     path.write_text(json.dumps(server))
     check_config(lab, path)
     pid, _ = lab.start_xray(stack, path, lab.NORMAL, lab.UPSTREAM_PORT)
     lab.verify_wss_listener(lab.NORMAL, WORK / "ca.pem")
+    if split:
+        lab.verify_wss_listener(lab.CANDIDATE, WORK / "ca.pem")
     return pid
 
 
-def overlay(lab, config, vmess, origin_port, passwords):
+def overlay(lab, config, vmess, origin_port, passwords, *, split=False):
     rules = []
+    deny, = [out["tag"] for out in config["outbounds"] if out["protocol"] == "blackhole"]
     for lane in lab.FIXED_LANES:
+        peer = lab.CANDIDATE if split and lane == lab.FIXED_LANES[1] else lab.NORMAL
         config["inbounds"].append({"tag": lane.inbound, "listen": lane.listener[0], "port": lane.listener[1],
                                    "protocol": "socks", "settings": {"auth": "password", "udp": False,
                                    "accounts": [{"user": "lab", "pass": passwords[lane.listener[1]]}]}})
         outbound = deepcopy(vmess)
         outbound["tag"] = lane.outbound
+        outbound["settings"]["address"] = peer
         outbound["streamSettings"]["sockopt"]["dialerProxy"] = lane.dialer
         config["outbounds"].extend([outbound, {"tag": lane.dialer, "protocol": "freedom", "settings": {
-            "finalRules": [{"action": "allow", "network": "tcp", "ip": [lab.NORMAL + "/32"],
+            "finalRules": [{"action": "allow", "network": "tcp", "ip": [peer + "/32"],
                             "port": lab.UPSTREAM_PORT}, {"action": "block"}]}}])
         rules.extend([{"type": "field", "inboundTag": [lane.inbound], "domain": ["full:" + lab.FIXED_HOST],
                        "network": "tcp", "port": origin_port, "outboundTag": lane.outbound},
-                      {"type": "field", "inboundTag": [lane.inbound], "outboundTag": "blackhole"}])
+                      {"type": "field", "inboundTag": [lane.inbound], "outboundTag": deny}])
     config["routing"]["rules"][:0] = rules
     config["log"].update(access=str(WORK / "access"), error=str(WORK / "info"), loglevel="info")
     CONFIG.write_text(json.dumps(config))
@@ -175,7 +192,7 @@ def verify_ordinary(lab, origin):
         require(arrival.origin_source[0] == lab.NORMAL, "wrong ordinary upstream")
 
 
-def verify_deny(lab, lane, password, host, port):
+def verify_deny(lab, lane, password, host, port, deny="blackhole"):
     # Use only fixed fixture names. Verify the selected deny route even when
     # SOCKS has already acknowledged CONNECT before asynchronous dispatch.
     offset = (WORK / "access").stat().st_size
@@ -194,7 +211,7 @@ def verify_deny(lab, lane, password, host, port):
         records.seek(offset)
         rows = records.read().decode().splitlines()
     expected = rf"{re.escape(caller[0])}:{caller[1]} accepted tcp:{re.escape(host)}:{port} "
-    require(any(re.search(expected + rf"\[{lane.inbound} (?:->|>>) blackhole\]", row) for row in rows),
+    require(any(re.search(expected + rf"\[{lane.inbound} (?:->|>>) {re.escape(deny)}\]", row) for row in rows),
             "missing scoped deny decision")
 
 

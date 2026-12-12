@@ -477,7 +477,7 @@ def assert_closed(port):
         pass
 
 
-def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False):
+def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False, split=False):
     lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
     if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
         raise AssertionError("fixed-target window started with a busy lane")
@@ -498,7 +498,8 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 rows.append(data.decode().splitlines())
         return rows
 
-    target, edge = (FIXED_HOST, origin.server_port), (NORMAL, UPSTREAM_PORT)
+    target = (FIXED_HOST, origin.server_port)
+    edges = [(CANDIDATE if split and port == TEST_PORT + 1 else NORMAL, UPSTREAM_PORT) for port in ports]
     ingress = {}
     ready = threading.Barrier(len(ports) + 1, timeout=10)
     release = origin.fixed_gate = threading.Event()
@@ -512,7 +513,7 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
         for index, port in enumerate(ports):
             if port not in lanes:
                 continue
-            args = (lanes[port], ingress[index], target, edge, access, info, sockets)
+            args = (lanes[port], ingress[index], target, edges[index], access, info, sockets)
             if window_ports.count(port) > 1:
                 must_reject(fixed_peer_evidence, *args)
             else:
@@ -527,13 +528,14 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
             ready.wait()
             sockets = owned_tcp(pid)
             oracle_sockets = owned_tcp(upstream_pid)
-            if sum(remote == edge for _, remote in sockets) != len(ports):
-                raise AssertionError("fixed-target transfers did not overlap at one edge")
+            for edge in set(edges):
+                if sum(remote == edge for _, remote in sockets) != edges.count(edge):
+                    raise AssertionError("wrong simultaneous fixed-target dial count")
             access, info = read_window()
             live = proofs(access, info, ports)
             if mutations:
                 a, b = live.values()
-                args = (a.lane, a.ingress, target, edge, access, info, sockets)
+                args = (a.lane, a.ingress, target, (NORMAL, UPSTREAM_PORT), access, info, sockets)
                 for wrong in (b, replace(a, session=b.session), replace(a, dial=b.dial),
                               replace(a, ingress=b.ingress), replace(a, lane=b.lane)):
                     must_reject(fixed_peer_evidence, *args, wrong)
@@ -575,8 +577,10 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
     if len(set(receipts)) != len(ports):
         raise AssertionError("reused oracle receipt")
     oracle = []
-    for receipt in receipts:
+    for receipt, edge in zip(receipts, edges):
         arrival = only(origin.received(receipt), "fixed-target oracle receipt")
+        if arrival.origin_source[0] != edge[0]:
+            raise AssertionError("wrong edge observed at origin")
         dial = (arrival.upstream_source, edge)
         if (edge, arrival.upstream_source) not in oracle_sockets or dial not in sockets:
             raise AssertionError("oracle transport socket absent")
