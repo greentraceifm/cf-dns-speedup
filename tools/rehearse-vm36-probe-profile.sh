@@ -16,6 +16,10 @@ drill_limits() {
   ports=()
   account=0
   completed_legs=0
+  object_host=greentrace-speedtest.pages.dev
+  object_path=/20mb.bin
+  object_bytes=20971520
+  object_sha=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
   case "$1" in
     "") ;;
     --measure-current|--measure-current-low-speed)
@@ -33,6 +37,15 @@ drill_limits() {
       timing=" timing=contrast_v1"
       ;;
     --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
+    --measure-video)
+      # A single public clip for diagnosis. Never allow a caller-supplied URL.
+      ports=(1070 19170 19171 19171 19170 1070)
+      timing=" timing=video_only_v1"
+      object_host=video.twimg.com
+      object_path=/amplify_video/2110094814733651969/vid/avc1/1920x1080/Iw3FOQxVrNtU6UEJ.mp4
+      object_bytes=2451219
+      object_sha=cb06e0a7090d6973e5e91dec1e46571a930c79132bf9c19e7fb12f2f286bd6f7
+      ;;
     --measure-low-speed)
       # 20 MiB at 0.28 MiB/s needs 71.43 s, before connection setup.
       leg_seconds=90
@@ -433,7 +446,7 @@ drill_baseline() {
     if (( !account )); then return 0; fi
     if (( attempt < 10 )); then sleep 1; fi
   done
-  die "ordinary baseline busy; leg=$((completed_legs+1)) skipped completed_legs=$completed_legs verified_bytes=$((completed_legs*20971520))"
+  die "ordinary baseline busy; leg=$((completed_legs+1)) skipped completed_legs=$completed_legs verified_bytes=$((completed_legs*object_bytes))"
 }
 
 drill_note_frame() {
@@ -548,8 +561,8 @@ drill_transfer_phases() {
 
 drill_transfer_diagnostic() {
   local status=rejected
-  if [[ $rc == 0 && $http == 200 && $bytes == 20971520 && $1 == 20971520 &&
-        $sha == ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3 ]]; then
+  if [[ $rc == 0 && $http == 200 && $bytes == "$object_bytes" && $1 == "$object_bytes" &&
+        $sha == "$object_sha" ]]; then
     status=complete
   fi
   printf 'leg=%d mode=%s transfer=%s rc=%s http=%s bytes=%s file_bytes=%s elapsed=%s %s\n' \
@@ -655,7 +668,7 @@ jq -e '
 ' "$tmp/baseline" >/dev/null || die "runtime outside reviewed profile"
 check_config || die "baseline parse failed"
 head -c 32 /dev/urandom | base64 >"$tmp/probe-password"
-jq --arg incumbent "$incumbent" --arg challenger "$candidate" --rawfile secret "$tmp/probe-password" '
+jq --arg incumbent "$incumbent" --arg challenger "$candidate" --arg host "$object_host" --rawfile secret "$tmp/probe-password" '
   .outbounds[0] as $base | .outbounds[2].tag as $deny |
   def inlet($tag;$port): {tag:$tag, listen:"127.0.0.1", port:$port, protocol:"socks",
     settings:{auth:"password",accounts:[{user:"probe",pass:($secret|rtrimstr("\n"))}],udp:false}};
@@ -664,7 +677,7 @@ jq --arg incumbent "$incumbent" --arg challenger "$candidate" --rawfile secret "
     {tag:($id+"-dial"),protocol:"freedom",streamSettings:{sockopt:$base.streamSettings.sockopt},
      settings:{finalRules:[{action:"allow",network:"tcp",ip:[($ip+"/32")],port:443},{action:"block"}]}};
   def rule($id): {type:"field",inboundTag:[$id],network:"tcp",port:443,
-    domain:["full:greentrace-speedtest.pages.dev"],outboundTag:($id+"-path")};
+    domain:[("full:"+$host)],outboundTag:($id+"-path")};
   "cfip-drill-a" as $a | "cfip-drill-b" as $b |
   .inbounds += [inlet($a;19170),inlet($b;19171)] |
   .outbounds += [path(($a+"-path");$incumbent),path(($b+"-path");$challenger)] |
@@ -737,9 +750,9 @@ if [[ -n $measure ]]; then
     registering=1
     drill_exec_child curl -q "${auth[@]}" --globoff -s --proto '=https' --noproxy '' --http1.1 \
       --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time "$budget" \
-      --limit-rate 12M --max-filesize 20971520 -H 'Accept-Encoding: identity' -o "$tmp/body" \
+      --limit-rate 12M --max-filesize "$object_bytes" -H 'Accept-Encoding: identity' -o "$tmp/body" \
       -w '%{http_code} %{size_download} %{time_total} %{local_port} %{time_appconnect} %{time_starttransfer}\n' \
-      'https://greentrace-speedtest.pages.dev/20mb.bin' >"$tmp/metrics" &
+      "https://$object_host$object_path" >"$tmp/metrics" &
     curl_pid=$!
     drill_stat "$curl_pid" || die "download exited before registration"
     curl_birth=$proc_birth
@@ -802,7 +815,8 @@ if [[ -n $measure ]]; then
     file_bytes=$(wc -c <"$tmp/body")
     drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
       die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
-    rate=$(awk -v t="$elapsed" -v limit="$budget" 'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",20/t}')
+    rate=$(awk -v t="$elapsed" -v limit="$budget" -v size="$object_bytes" \
+      'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",size/1048576/t}')
     [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
     if [[ $port != 1070 ]]; then tuple=redacted; fi
     printf 'sample=%s mode=%s peer=%s local=%s http=%s bytes=%s elapsed=%s MiBps=%s body_sha256=%s%s\n' \

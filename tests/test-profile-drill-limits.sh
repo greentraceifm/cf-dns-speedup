@@ -45,6 +45,17 @@ done
   if http=206 drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail partial_http_accepted; fi
   receipt=$(drill_transfer_diagnostic "$bytes" 2>/dev/null) || fail complete_rejected
   [[ -z $receipt ]] || fail polluted_stdout
+  drill_limits --measure-video
+  [[ $object_host == video.twimg.com && $object_path == /amplify_video/*.mp4 && $object_bytes == 2451219 &&
+     $account == 0 && $timing == ' timing=video_only_v1' && ${ports[*]} == '1070 19170 19171 19171 19170 1070' ]] ||
+    fail video_limits
+  if drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail mismatched_video_object; fi
+  bytes=2451219 sha=cb06e0a7090d6973e5e91dec1e46571a930c79132bf9c19e7fb12f2f286bd6f7
+  drill_transfer_diagnostic "$bytes" 2>/dev/null || fail rejected_clip
+  drill_limits --measure-isolated
+  [[ $object_host == greentrace-speedtest.pages.dev && $object_path == /20mb.bin &&
+     $object_bytes == 20971520 ]] || fail stale_video_limits
+  if drill_transfer_diagnostic "$bytes" 2>/dev/null; then fail clip_counted; fi
 )
 
 midnight=$((20000 * 86400 - 28800))
@@ -512,6 +523,8 @@ run_case 0 finish_case ok --measure-isolated
 [[ $(<"$fixture/out") == "$receipt" ]] || fail legacy_receipt
 run_case 0 finish_case ok --measure-low-speed
 [[ $(<"$fixture/out") == "$receipt timing=low_speed_v1" ]] || fail slow_receipt
+run_case 0 finish_case ok --measure-video
+[[ $(<"$fixture/out") == "$receipt timing=video_only_v1" ]] || fail video_receipt
 for problem in extra_pid replaced pid_error occupied netstat_error expired changed; do
   run_case 1 finish_case "$problem" --measure-low-speed
   [[ $(<"$fixture/answers") == xxxxxxxxxxxxxxx ]] || fail "early rejection $problem"
