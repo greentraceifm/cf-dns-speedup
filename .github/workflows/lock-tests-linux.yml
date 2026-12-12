@@ -146,6 +146,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           export CFIP_REQUIRE_REAL_FLOCK=1
+          node --test tests/test-video-playback.cjs
           bash tests/run-all-regression-tests.sh
 
       - name: Validate reserve bootstrap package
