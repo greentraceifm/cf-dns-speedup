@@ -19,6 +19,10 @@ ORDER = ("incumbent", "candidate", "candidate", "incumbent")
 DNS_FAILURE = re.compile(
     r"slot=(auto[1-4]?) resolver=(127\.0\.0\.1|192\.168\.1\.1|1\.1\.1\.1) "
     r"attempt=([123]) reason=(timeout|NXDOMAIN|SERVFAIL|invalid_or_failed)")
+TRANSFER_FAILURE = re.compile(
+    r"leg=([1-4]) mode=isolated_fixed_(incumbent|candidate) transfer=rejected "
+    r"rc=([0-9]{1,3}) http=([0-9]{3}) bytes=([0-9]{1,8}) file_bytes=([0-9]{1,8}) "
+    r"elapsed=([0-9]{1,3}\.[0-9]{6}) ")
 
 
 def production_status():
@@ -179,6 +183,28 @@ def parse(lines, incumbent, candidate, start, end):
     return samples
 
 
+def failed_transfer(lines, completed):
+    failures = [line for line in lines if "transfer=rejected" in line]
+    if len(failures) != 1 or completed >= len(ORDER):
+        return {}
+    match = TRANSFER_FAILURE.match(failures[0])
+    if not match or int(match[1]) != completed+1 or match[2] != ORDER[completed]:
+        return {}
+    curl_rc, http, received, size = map(int, match.group(3, 4, 5, 6))
+    if curl_rc == 28:
+        reason = "curl_timeout"
+    elif curl_rc:
+        reason = "curl_failed"
+    elif http != 200:
+        reason = "http_status"
+    elif received != 20971520 or size != received:
+        reason = "byte_count"
+    else:
+        reason = "body_digest"
+    return dict(reason=reason, failed_leg=completed+1, role=match[2], curl_rc=curl_rc, http=http,
+                received=received, file_bytes=size, seconds=float(match[7]))
+
+
 def record_response(result, raw, end):
     # Store only bounded, allowlisted diagnostics. Remote stderr can contain private data.
     result.update(response_sha256=inv.digest(raw), end=end, status="rejected")
@@ -195,6 +221,8 @@ def record_response(result, raw, end):
                             ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
         if any(message in line for line in lines):
             result["status"] = status
+            if status == "transfer_failed":
+                result.update(failed_transfer(lines, result["complete_legs"]))
             return
     if rc == 1 and len(lines) >= 3 and lines[-2].endswith((" ERROR: slot resolver failed",
                                                            " ERROR: local slot resolver failed")):

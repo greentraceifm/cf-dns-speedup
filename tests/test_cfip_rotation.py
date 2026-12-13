@@ -101,6 +101,24 @@ class Rotation(unittest.TestCase):
             self.assertNotIn("private", json.dumps(report))
             self.assertNotIn("samples", report)
 
+    def test_transfer_diagnostics_never_earn_credit(self):
+        line = ("leg=1 mode=isolated_fixed_incumbent transfer=rejected rc=28 http=200 "
+                "bytes=9367700 file_bytes=9367700 elapsed=35.000000 phases=unknown")
+        full = line.replace("9367700", "20971520").replace("rc=28", "rc=0")
+        for diagnostic, reason in [(line, "curl_timeout"), (line.replace("rc=28", "rc=56"), "curl_failed"),
+                                   (line.replace("rc=28", "rc=0"), "byte_count"), (full, "body_digest"),
+                                   (full.replace("http=200", "http=503"), "http_status")]:
+            report = {}
+            raw = f"RETEST_RESERVED=83886080\n{diagnostic} private\nDRILL_RC=1\n".encode()
+            rot.record_response(report, raw, NOW)
+            self.assertEqual((report["status"], report["reason"]), ("transfer_failed", reason))
+            self.assertNotIn("samples", report)
+            self.assertNotIn("private", json.dumps(report))
+            if reason == "curl_timeout":
+                self.assertEqual((report["received"], report["seconds"]), (9367700, 35))
+        for lines in ([line, line], [line.replace("incumbent", "candidate")], [line.replace("leg=1", "leg=3")]):
+            self.assertEqual(rot.failed_transfer(lines, 0), {})
+
     def test_recovered_timeout_and_cleanup(self):
         lines = ["slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout"] + receipt()
         for suffix, status in [([], "isolated_complete"), (["drill cleanup incomplete", "DRILL_RC=90"],
