@@ -28,6 +28,7 @@ case "$*" in
   'is-active cfip-sidecar.timer') echo active ;;
   'show -p LoadState --value cfip-sidecar.service') echo loaded ;;
   'show -p ActiveState --value cfip-sidecar.service') echo inactive ;;
+  'show -p Result --value cfip-sidecar.service') echo success ;;
   'show -p ActiveState -p Result -p ExecMainStatus cfip-sidecar.service') echo ActiveState=inactive ;;
   'show -p ActiveState -p UnitFileState cfip-sidecar.timer') echo UnitFileState=enabled ;;
   *) exit 64 ;;

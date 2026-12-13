@@ -2,9 +2,17 @@
 
 维护路径为本机 → `192.168.1.140` OpenClaw → `192.168.1.110`。自然采集与 VM36 导入另走已有生产链路。
 
-## 2026-12-13 签名升级机制（研发版）
+## 2026-12-13 签名升级机制
 
-线上摘要仍为 `4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293`。现有四个命令不能升级入口自身。以下流程适用于完成审核的新版，当前没有生产签名或生效的新版授权。
+管理员已完成一次性登记和升级。线上 v1 对应 `10b3f1443348b242bc1eed918857bc3b41883f2f`，入口摘要 `d58633c53d14948043051f3faffda0a3e27c18b85574c2608890d534f1a45af3`，备份 `/var/backups/cfip-root-maintenance/upgrade-ai8NQOBq`。信任文件与本机登记公钥匹配，未决事务为零。下次直接执行后续发布流程，无需再登记。
+
+`.140` 调用端 v1 摘要 `02ce5a660233ad955b9740301f0c81c4238e36139d4bbba9f78b21c930b71569`。替换后的检查段曾报告 `unexpected end of file`，独立重连复核了文件、备份、权限、语法和两端状态、自检。原件在 `/home/ubuntu/.openclaw/tools/cfip-110-client-rtqnorpt/previous`。
+
+### 库存操作（v2 待正式签名）
+
+1. 验收 v1 到 v2 的生产签名升级及 `.140` 调用端后，确认 `CFIP_ROOT_CHANNEL_READ_INVENTORY=supported`。单独审核 `approved-release.txt` 的四行内容，在原三行后加入同一提交的 `cfip_inventory.py` 摘要及文件名。用 `-DeploySidecar` 发布并核对三份文件摘要和备份。
+2. 保持原应急导出启用，使用默认目录。`-EnableInventory` 仅创建 root 所有的空开关文件。显式 `SIDECAR_INVENTORY_SHADOW` 值优先，配置冲突时停止，避免误报已启用。`-DisableInventory` 只移除受管标记，即使模块缺失也可关闭。显式配置须单独核查。
+3. 等待自然任务成功，六小时内用 `-ReadInventory` 取最新交付包。仅在开关有效、服务空闲且上次成功时读取，遇到锁忙或最新包异常不得回退。原始包按字节接收，禁止用 Windows PowerShell 文本重定向重编码。另取独立调度证据核对周期和来源。此入口仅供维护验收，生产调度不依赖 `.140`。
 
 ### 首次启用
 

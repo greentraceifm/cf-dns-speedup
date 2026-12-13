@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Versioned, private, offline-only handoff of all sidecar observations."""
 import argparse
 import csv

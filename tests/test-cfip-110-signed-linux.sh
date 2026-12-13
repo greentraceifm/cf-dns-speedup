@@ -13,7 +13,12 @@ manifest=$remote/main/sidecar/approved-channel.txt
 source_file=$remote/$commit/tools/cfip-110-root-maintenance-bootstrap.sh
 mkdir -p "${manifest%/*}" "${source_file%/*}" /etc/cfip-sidecar /run/cfip-sidecar
 touch /etc/cfip-sidecar/sidecar.env
-cp "$live" /fixture/base
+# Exercise the exact v1 that will process the first production signature.
+git -c safe.directory="$root" -C "$root" --no-replace-objects show \
+  10b3f1443348b242bc1eed918857bc3b41883f2f:tools/cfip-110-root-maintenance-bootstrap.sh >/fixture/v1.sh
+sed -n '/^  cat <<.WRAPPER_BODY.$/,/^WRAPPER_BODY$/{ /^  cat <<.WRAPPER_BODY.$/d; /^WRAPPER_BODY$/d; p; }' /fixture/v1.sh >/fixture/base
+echo 'd58633c53d14948043051f3faffda0a3e27c18b85574c2608890d534f1a45af3  /fixture/base' | sha256sum -c -
+install -m 0755 /fixture/base "$live"
 baseline=$(sha256sum "$live" | cut -d' ' -f1)
 unchanged=$(sha256sum /etc/sudoers.d/cfip-root-maintenance-v1 /home/ollama/.ssh/authorized_keys /opt/cfip-sidecar/*)
 cat >/usr/bin/curl <<'MOCK'
@@ -43,7 +48,7 @@ sign() {
   ssh-keygen -q -Y sign -f "/fixture/${1:-release}" -n "${2:-cfip-110-channel-v1}" <"$manifest" >"$manifest.sig"
 }
 prepare() {
-  sed "s/^CHANNEL_VERSION=1$/CHANNEL_VERSION=$1/" "$bootstrap" >"$source_file"
+  sed "s/^CHANNEL_VERSION=2$/CHANNEL_VERSION=$1/" "$bootstrap" >"$source_file"
   if [[ -n ${2:-} ]]; then
     sed -i "/^  'cfip-root-maintenance-v1 self-test')/a\\    $2" "$source_file"
   fi
@@ -77,7 +82,7 @@ prepare 2
   git config user.email test@example.invalid
   mkdir tools
   file=tools/cfip-110-root-maintenance-bootstrap.sh
-  cp "$bootstrap" "$file"
+  cp /fixture/v1.sh "$file"
   git add "$file"
   git commit -qm v1
   v1=$(git rev-parse HEAD)
@@ -178,6 +183,7 @@ call upgrade-signed | grep -Fx 'CFIP_CHANNEL_UPDATE=PASS'
 cmp "$live" /fixture/new
 call status | grep -Fx 'CFIP_CHANNEL_VERSION=2'
 call upgrade-signed | grep -Fx 'CFIP_CHANNEL_UPDATE=already_current'
+bash "$root/tests/test-cfip-110-inventory-linux.sh"
 prepare 1
 reject version_or_baseline
 baseline=$(sha256sum "$live" | cut -d' ' -f1)

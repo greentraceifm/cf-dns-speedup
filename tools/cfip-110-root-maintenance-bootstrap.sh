@@ -25,7 +25,7 @@ APP=/opt/cfip-sidecar
 RUN=/run/cfip-sidecar
 BACKUPS=/var/backups/cfip-root-maintenance
 REPO=https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup
-CHANNEL_VERSION=1
+CHANNEL_VERSION=2
 CHANNEL_SIGNERS=/etc/cfip-sidecar/channel.allowed_signers
 READER_MANIFEST_SHA256=7da66a1af8722f399e0433264ec72d4ec567e2ed61ffb01e30f710f7b153ea67
 files=(cfip-sidecar.sh export-reserve-candidates.py)
@@ -170,9 +170,51 @@ lock_sidecar() {
     [[ $(grep -Ec '^[[:space:]]*(export[[:space:]]+)?SIDECAR_RUN_DIR=' /etc/cfip-sidecar/sidecar.env) == 1 ]] || die ambiguous_run_dir
   fi
   protected "$RUN"; [[ ! -L $RUN/sidecar.lock && ( ! -e $RUN/sidecar.lock || -f $RUN/sidecar.lock ) ]] || die unsafe_lock
-  exec 9>>"$RUN/sidecar.lock"; flock -n 9 || die sidecar_busy
+  if [[ ${1:-} == read ]]; then
+    [[ -f $RUN/sidecar.lock ]] || die missing_sidecar_lock
+    exec 9<"$RUN/sidecar.lock"
+    flock -sn 9 || die sidecar_busy
+  else
+    exec 9>>"$RUN/sidecar.lock"; flock -n 9 || die sidecar_busy
+  fi
   [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
 }
+inventory() (
+  local flag=/etc/cfip-sidecar/inventory-shadow.enabled cfg=/etc/cfip-sidecar/sidecar.env path
+  channel_lock -s
+  for path in /etc /etc/cfip-sidecar /run /opt; do protected "$path"; done
+  [[ -f $cfg ]] || die missing_sidecar_config
+  protected "$cfg"
+  lock_sidecar "$1"
+  [[ ! -L $flag && ( ! -e $flag || ( -f $flag && $(stat -c %u:%g:%a:%s "$flag") == 0:0:600:0 ) ) ]] || die inventory_flag_conflict
+  if [[ $1 == disable ]]; then
+    if [[ -e $flag ]]; then rm -- "$flag"; fi
+    printf 'CFIP_INVENTORY_FLAG=absent\n'
+    exit 0
+  fi
+  check_files; check_systemd
+  [[ -f $APP/cfip_inventory.py && -x $APP/cfip_inventory.py ]] || die inventory_missing
+  protected "$APP/cfip_inventory.py"
+  grep -Fq "$flag" "$APP/cfip-sidecar.sh" || die shadow_switch_unsupported
+  awk '
+    /^[[:space:]]*(export[[:space:]]+)?SIDECAR_RESERVE_ENABLED=/ {reserve++; if ($0 != "SIDECAR_RESERVE_ENABLED=1") bad=1}
+    /^[[:space:]]*(export[[:space:]]+)?SIDECAR_INVENTORY_SHADOW=/ {bad=1}
+    /^[[:space:]]*(export[[:space:]]+)?SIDECAR_DATA_DIR=/ {dirs++; if ($0 != "SIDECAR_DATA_DIR=/var/lib/cfip-sidecar") bad=1}
+    END {exit (bad || reserve != 1 || dirs > 1)}
+  ' "$cfg" || die inventory_config_override
+  if [[ $1 == read ]]; then
+    [[ -f $flag ]] || die inventory_disabled
+    for path in /var /var/lib /var/lib/cfip-sidecar /var/lib/cfip-sidecar/observations; do
+      [[ -d $path ]] || die missing_inventory_directory
+      protected "$path"
+    done
+    [[ $(systemctl show -p Result --value cfip-sidecar.service) == success ]] || die observation_failed
+    exec timeout 5 python3 -I -B "$APP/cfip_inventory.py" --read-latest
+  fi
+  syntax "$APP"
+  if [[ ! -e $flag ]]; then (set -C; : >"$flag"); fi
+  printf 'CFIP_INVENTORY_FLAG=enabled\n'
+)
 deploy() (
   channel_lock -s
   local index
@@ -532,6 +574,12 @@ case ${SSH_ORIGINAL_COMMAND:-} in
       printf 'CFIP_CHANNEL_PENDING=0\n'
     fi
     printf 'CFIP_ROOT_CHANNEL_DEPLOY_INVENTORY=supported\n'
+    printf 'CFIP_ROOT_CHANNEL_READ_INVENTORY=supported\n'
+    if [[ -e /etc/cfip-sidecar/inventory-shadow.enabled ]]; then
+      echo CFIP_INVENTORY_FLAG=present
+    else
+      echo CFIP_INVENTORY_FLAG=absent
+    fi
     if [[ -e $APP/cfip_inventory.py || -L $APP/cfip_inventory.py ]]; then
       [[ -f $APP/cfip_inventory.py && -x $APP/cfip_inventory.py ]] || die unexpected_inventory
       protected "$APP/cfip_inventory.py"
@@ -546,6 +594,9 @@ case ${SSH_ORIGINAL_COMMAND:-} in
     check_files; check_systemd; syntax "$APP"; printf 'CFIP_ROOT_CHANNEL_SELFTEST=PASS\n' ;;
   'cfip-root-maintenance-v1 deploy-sidecar') deploy </dev/null ;;
   'cfip-root-maintenance-v1 deploy-reader') deploy_reader </dev/null ;;
+  'cfip-root-maintenance-v1 read-inventory') inventory read </dev/null ;;
+  'cfip-root-maintenance-v1 enable-inventory') inventory enable </dev/null ;;
+  'cfip-root-maintenance-v1 disable-inventory') inventory disable </dev/null ;;
   'cfip-root-maintenance-v1 upgrade-signed') upgrade_signed </dev/null ;;
   *) die unsupported_command ;;
 esac

@@ -31,7 +31,13 @@ mkdir -p "$tmp"/{app,backups,run,remote/main/sidecar,bin}
 manifest=$ROOT/sidecar/approved-release.txt
 read -r release <"$manifest"; [[ $release =~ ^[a-f0-9]{40}$ ]]
 mkdir -p "$tmp/remote/$release/sidecar"; export CFIP_TEST_FIXTURE=$tmp
-for file in cfip-sidecar.sh export-reserve-candidates.py; do
+files=(cfip-sidecar.sh export-reserve-candidates.py)
+case $(wc -l <"$manifest") in
+  3) ;;
+  4) files+=(cfip_inventory.py) ;;
+  *) exit 1 ;;
+esac
+for file in "${files[@]}"; do
   # Shallow CI checkouts need the pinned blob or an exact matching worktree copy.
   if git -C "$ROOT" cat-file -e "$release:sidecar/$file" 2>/dev/null; then
     git -C "$ROOT" show "$release:sidecar/$file" >"$tmp/remote/$release/sidecar/$file"
@@ -40,7 +46,7 @@ for file in cfip-sidecar.sh export-reserve-candidates.py; do
   fi
 done
 (cd "$tmp/remote/$release/sidecar" && tail -n +2 "$manifest" | sha256sum -c -)
-cp "$manifest" "$tmp/remote/main/sidecar/approved-release.txt"
+head -n 3 "$manifest" >"$tmp/remote/main/sidecar/approved-release.txt"
 printf '#!/bin/bash\nexit 0\n' >"$tmp/app/cfip-sidecar.sh"
 printf 'pass\n' >"$tmp/app/export-reserve-candidates.py"; chmod +x "$tmp/app/"*
 # Exercise the actual wrapper against a temporary filesystem, with local service and HTTP fixtures.
@@ -203,13 +209,14 @@ test "$(find "$tmp/app" -name '.maintenance-*' | wc -l)" -eq 1
 /bin/rm -rf -- "$tmp"/app/.maintenance-*
 remote="$tmp/remote/$release/sidecar"
 approved="$tmp/remote/main/sidecar/approved-release.txt"
-cp "$ROOT/sidecar/cfip_inventory.py" "$remote/"
+if [[ ${#files[@]} == 2 ]]; then cp "$ROOT/sidecar/cfip_inventory.py" "$remote/"; fi
 hash=$(sha256sum "$remote/cfip_inventory.py" | cut -d' ' -f1)
 printf '%s  other.py\n' "$hash" >>"$approved"
 if deploy >"$tmp/error" 2>&1; then exit 1; fi
 grep -Fxq CFIP_ROOT_CHANNEL_ERROR=invalid_release_manifest "$tmp/error"
-cp "$manifest" "$approved"
+head -n 3 "$manifest" >"$approved"
 printf '%s  cfip_inventory.py\n' "$hash" >>"$approved"
+if [[ ${#files[@]} == 3 ]]; then cmp "$approved" "$manifest"; fi
 if MOCK_FAIL_INVENTORY_MOVE=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
 grep -q '^CFIP_ROOT_CHANNEL_ROLLBACK=' "$tmp/error"
 test ! -e "$tmp/app/cfip_inventory.py"

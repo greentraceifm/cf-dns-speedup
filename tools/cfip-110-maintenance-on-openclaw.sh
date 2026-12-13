@@ -36,8 +36,12 @@ case "${1:-}" in
     [ "$#" -eq 1 ] || exit 64
     command='cfip-root-maintenance-v1 upgrade-signed'
     ;;
+  --read-inventory|--enable-inventory|--disable-inventory)
+    [ "$#" -eq 1 ] || exit 64
+    command="cfip-root-maintenance-v1 ${1#--}"
+    ;;
   *)
-    printf 'Usage: %s --status | --self-test | --deploy-sidecar | --deploy-reader | --upgrade-signed\n' "$0" >&2
+    printf 'Usage: %s --status | --self-test | --deploy-sidecar | --deploy-reader | --upgrade-signed | --read-inventory | --enable-inventory | --disable-inventory\n' "$0" >&2
     exit 64
     ;;
 esac
