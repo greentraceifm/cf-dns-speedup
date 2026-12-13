@@ -10,6 +10,7 @@ from test_replay_emergency_decision import NOW, PROFILE, cycle, pair, streak
 import cfip_v2_shadow as v2
 import cfip_retest as retest
 import collect_cfip_inventory as collector
+import audit_vm36_reserve as reserve_audit
 from cfip_v2_shadow import inventory as inv
 
 
@@ -51,6 +52,26 @@ def write_table(file, fields, rows):
 
 
 class TestV2(unittest.TestCase):
+    def test_reserve_live_lookup(self):
+        source = reserve_audit.source
+        slots = {name: source.project_ip(f"104.17.1.{i}") for i, name in enumerate(SLOTS, 1)}
+        lines = [f"slot={name}.greentraceifm.top" for name in slots] + list(map(str, slots.values()))
+        for response, after, end, valid in (
+            (lines, slots, 120, True),
+            (lines[:-1], slots, 120, False),
+            (lines[:4] + lines[3:], slots, 120, False),
+            (lines[:5] + lines[5:][::-1], slots, 120, False),
+            (lines, {}, 120, False),
+            (lines, slots, 221, False),
+        ):
+            with (patch.object(source, "read_live_slots", side_effect=[(100, 103, slots), (110, end, after)]),
+                  patch.object(source, "_read", return_value=response)):
+                if valid:
+                    reserve_audit.check()
+                else:
+                    with self.assertRaises(ValueError):
+                        reserve_audit.check()
+
     def test_preflight_descriptor_race(self):
         lab = v2.runpy.run_path(str(Path(__file__).with_name("test-xray-client-route.py")))
         frame = lab["quiet_frame"]
