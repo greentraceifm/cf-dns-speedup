@@ -46,8 +46,14 @@ cat > "$BIN/curl" <<'EOF'
 #!/usr/bin/env sh
 case " $* " in
   *" -X GET https://api.cloudflare.com/"*)
-    printf '%s\n' '{"success":true,"result":[{"content":"104.17.1.11"}]}'
-    exit 0 ;;
+    for arg do
+      case "$arg" in
+        *'&name=auto'|*'&name=auto'[1-4])
+          printf '{"success":true,"result":[{"name":"%s","type":"A","content":"104.17.1.11"}]}\n' "${arg##*=}"
+          exit 0 ;;
+      esac
+    done
+    exit 64 ;;
   *' https://www.google.com/generate_204 '*|*' https://www.youtube.com/generate_204 '*)
     printf '204'; exit 0 ;;
   *" --socks5-hostname 127.0.0.1:19080 "*) ;;
