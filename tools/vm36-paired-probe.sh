@@ -14,6 +14,32 @@ DOWNLOAD_PID=""
 STOP_REASON=""
 LEGS_STARTED=0
 
+# Reserve the entire four-leg run under the project lock. No refunds on
+# partial downloads, termination or retries. Beijing has a fixed UTC+8 offset.
+reserve_pair_budget() (
+  local now="$1" size="$2" file="$APP_DIR/shadow-download.budget" previous=0 spent=0 day temp
+  umask 077
+  [[ "$now" =~ ^[1-9][0-9]{9}$ && ( "$size" == 8388608 || "$size" == 20971520 ) ]] || return 1
+  day=$(((now+28800)/86400))
+  (( (now+28800)%86400 < 86100 )) || return 1
+  [[ ! -L "$file" && ! -L "$file.lock" ]] || return 1
+  exec 7>>"$file.lock" || return 1
+  flock -n 7 || return 1
+  if [[ -e "$file" ]]; then
+    [[ -f "$file" && "$(wc -c <"$file")" -le 24 ]] || return 1
+    IFS=' ' read -r previous spent <"$file" || return 1
+    [[ "$previous" =~ ^[1-9][0-9]{9}$ && "$spent" =~ ^(0|[1-9][0-9]{0,9})$ ]] || return 1
+    cmp -s "$file" <(printf '%s %s\n' "$previous" "$spent") || return 1
+    (( previous <= now && spent <= 1073741824 )) || return 1
+    if (( (previous+28800)/86400 < day )); then spent=0; fi
+  fi
+  spent=$((spent+4*size))
+  (( spent <= 1073741824 )) || return 1
+  temp="$(mktemp "$file.XXXXXX")" || return 1
+  trap 'rm -f "$temp"' EXIT
+  printf '%s %s\n' "$now" "$spent" >"$temp" && mv -f "$temp" "$file"
+)
+
 stop_download() {
   local stat_line
   if [[ -n "$DOWNLOAD_PID" ]] && read -r stat_line 2>/dev/null <"/proc/$DOWNLOAD_PID/stat"; then
@@ -323,6 +349,7 @@ run_pair() {
   initial_frame="$(socket_frame "$prod" 0 1070 "$upstream")" || initial_frame=invalid
   if [[ "$initial_frame" == wait ]]; then
     assert_canary_port_free
+    reserve_pair_budget "$(date +%s)" "$OBJECT_BYTES" || die "shadow budget unavailable or exhausted"
     render_canary_config "$candidate" "$tag" single
     start_canary
     [[ "$(listener_pid 19080)" == "$CANARY_PID" ]] || die "private listener ownership changed"
@@ -360,7 +387,9 @@ run_pair() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  [[ $# == 2 && "$1" == run ]] || { echo "Usage: bash $0 run IDLE_CLOUDFLARE_IPV4" >&2; exit 2; }
+  [[ $# == 2 && ( "$1" == run || "$1" == full-shadow ) ]] ||
+    { echo "Usage: bash $0 run|full-shadow IDLE_CLOUDFLARE_IPV4" >&2; exit 2; }
+  if [[ "$1" == full-shadow ]]; then OBJECT_BYTES=20971520; fi
   trap pair_cleanup EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT

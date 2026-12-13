@@ -7,6 +7,32 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "paired probe test failed: $*" >&2; exit 1; }
 
+(
+  if ! command -v flock >/dev/null; then
+    [[ ${CFIP_REQUIRE_REAL_FLOCK:-0} != 1 ]] || fail missing_flock
+    echo 'SKIP budget ledger: requires Linux flock'
+    exit 0
+  fi
+  APP_DIR="$tmp"
+  ledger="$tmp/shadow-download.budget"
+  now=$((20000*86400))
+  exec 9>>"$ledger.lock"
+  flock -n 9
+  if reserve_pair_budget "$now" 20971520; then fail busy_budget; fi
+  exec 9>&-
+  for ((i=0;i<12;i++)); do reserve_pair_budget "$now" 20971520 || fail reserve; done
+  if reserve_pair_budget "$now" 20971520; then fail over_budget; fi
+  reserve_pair_budget "$now" 8388608 || fail range_budget
+  reserve_pair_budget "$now" 8388608 || fail exact_budget
+  grep -Fxq "$now 1073741824" "$ledger" || fail exact_limit
+  if reserve_pair_budget "$now" 8388608; then fail extra; fi
+  if reserve_pair_budget "$((now+57599))" 8388608; then fail midnight; fi
+  reserve_pair_budget "$((now+57600))" 20971520 || fail new_day
+  if reserve_pair_budget "$now" 8388608; then fail rollback; fi
+  printf 'bad\n' >"$ledger"
+  if reserve_pair_budget "$now" 8388608; then fail corrupted_budget; fi
+)
+
 if command -v jq >/dev/null; then
   (
     RUNTIME_JSON="$tmp/profile.json"
@@ -169,6 +195,9 @@ grep -Fxq 'socket_frame_invalid header=1 malformed=0 unattributed=1' "$tmp/reaso
     awk -v n="$1" -v path="$2" -v h="$hash" 'BEGIN{OFS="\t"; NF=24; $2=n; $3=path; $20=h; $22="complete"; print}' \
       >>"$PAIR_DIR/rows.partial"
   }
+  APP_DIR="$tmp/pair-app"
+  mkdir "$APP_DIR"
+  date() { if [[ "$1" == +%s ]]; then echo 1728000000; else command date "$@"; fi; }
   run_fixture() (trap pair_cleanup EXIT; run_pair "$idle")
   if ! command -v flock >/dev/null 2>&1; then flock() { :; }; fi
   # Git Bash lacks Linux CPU/file-size limits. The Linux run exercises real ulimit.

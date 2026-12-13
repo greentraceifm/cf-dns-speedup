@@ -7,6 +7,7 @@ import json
 import os
 import re
 import runpy
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -129,7 +130,38 @@ def bundle(manifest, formal, emergency, now):
     return dict(schema="cfip-delivery-v1", inventory=manifest, **exports)
 
 
+def latest_delivery(directory, now):
+    # A newer observation invalidates the previous delivery even if export failed.
+    def latest():
+        return max((p.name for p in directory.glob("sidecar-observation-*.tsv")
+                    if re.fullmatch(r"sidecar-observation-[0-9]{8}-[0-9]{6}\.tsv", p.name)),
+                   default=None)
+
+    name = latest()
+    if not name or not (directory / name).is_file() or (directory / name).is_symlink():
+        raise ValueError("missing observation")
+    cycle = name[len("sidecar-observation-"):-4]
+    raw = bounded(directory / f"delivery-{cycle}.json")
+    package = json.loads(raw)
+    if (set(package) != {"schema", "inventory", "formal", "reserve"}
+            or package["schema"] != "cfip-delivery-v1" or raw != encode(package) + b"\n"):
+        raise ValueError("invalid delivery")
+    manifest = verify(package["inventory"], now)
+    if (manifest["cycle"] != cycle or not manifest["count"] or now - manifest["completed"] > 21600
+            or any(digest(package[k].encode()) != manifest[k + "_sha256"] for k in ("formal", "reserve"))
+            or latest() != name):
+        raise ValueError("incomplete or stale delivery")
+    return raw
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--read-latest"]:
+        try:
+            payload = latest_delivery(Path("/var/lib/cfip-sidecar/observations"), int(time.time()))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            raise SystemExit("inventory unavailable") from None
+        sys.stdout.buffer.write(payload)
+        raise SystemExit(0)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("source", type=Path)
     ap.add_argument("destination", type=Path)

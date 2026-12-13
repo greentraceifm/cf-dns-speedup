@@ -51,6 +51,10 @@ check_systemd() {
 syntax() {
   bash -n "$1/cfip-sidecar.sh"
   python3 -I -c 'import ast,pathlib,sys; ast.parse(pathlib.Path(sys.argv[1]).read_bytes())' "$1/export-reserve-candidates.py"
+  if [[ -f $1/cfip_inventory.py ]]; then
+    protected "$1/cfip_inventory.py"
+    python3 -I -c 'import ast,pathlib,sys; ast.parse(pathlib.Path(sys.argv[1]).read_bytes())' "$1/cfip_inventory.py"
+  fi
 }
 fetch() {
   curl -q --fail --silent --show-error --proto '=https' --connect-timeout 5 --max-time 25 \
@@ -166,6 +170,7 @@ deploy() (
   deploy_cleanup_backup=''
   deploy_cleanup_replacing=0
   deploy_cleanup_original_metadata=()
+  deploy_inventory_new=0
   deploy_cleanup_result=''
   check_files
   check_systemd
@@ -179,6 +184,13 @@ deploy() (
     if (( deploy_cleanup_replacing )); then
       for index in "${!files[@]}"; do
         file=${files[index]}
+        if [[ $file == cfip_inventory.py && $deploy_inventory_new == 1 ]]; then
+          if ! rm -f -- "$APP/cfip_inventory.py" || [[ -e $APP/cfip_inventory.py || -L $APP/cfip_inventory.py ]]; then
+            printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FILE_FAILED=%s\n' "$file" >&2
+            cleanup_failed=1
+          fi
+          continue
+        fi
         if ! cp -p -- "$deploy_cleanup_backup/$file" "$deploy_cleanup_stage/restore"; then
           printf 'CFIP_ROOT_CHANNEL_ROLLBACK_FILE_FAILED=%s\n' "$file" >&2
           cleanup_failed=1
@@ -223,9 +235,10 @@ deploy() (
   trap 'exit 1' HUP INT TERM
   fetch main/sidecar/approved-release.txt "$stage/manifest" 350
   mapfile -t manifest <"$stage/manifest"
-  [[ ${#manifest[@]} == 3 && ${manifest[0]} =~ ^[0-9a-f]{40}$ ]] || die invalid_release
+  if [[ ${#manifest[@]} == 4 ]]; then files+=(cfip_inventory.py); fi
+  [[ ${#manifest[@]} == $((${#files[@]}+1)) && ${manifest[0]} =~ ^[0-9a-f]{40}$ ]] || die invalid_release
   release=${manifest[0]}
-  for index in 0 1; do
+  for index in "${!files[@]}"; do
     file=${files[index]}; line=${manifest[index+1]}; hash=${line%% *}
     [[ $hash =~ ^[0-9a-f]{64}$ && $line == "$hash  $file" ]] || die invalid_release_manifest
     fetch "$release/sidecar/$file" "$stage/$file" 524288
@@ -236,17 +249,32 @@ deploy() (
   # Use the same inode as the observation job. Refuse unknown local overrides.
   lock_sidecar
   printf 'CFIP_ROOT_CHANNEL_RELEASE=%s\n' "$release"
-  if cmp -s "$stage/${files[0]}" "$APP/${files[0]}" && cmp -s "$stage/${files[1]}" "$APP/${files[1]}"; then
+  local changed=0
+  if [[ -L $APP/cfip_inventory.py || -e $APP/cfip_inventory.py ]]; then
+    [[ ${#files[@]} == 3 && -f $APP/cfip_inventory.py && -x $APP/cfip_inventory.py ]] || die unexpected_inventory
+    protected "$APP/cfip_inventory.py"
+  elif [[ ${#files[@]} == 3 ]]; then
+    deploy_inventory_new=1
+  fi
+  for file in "${files[@]}"; do
+    cmp -s "$stage/$file" "$APP/$file" || changed=1
+  done
+  if (( ! changed )); then
     deploy_cleanup_result=already_current; exit 0
   fi
   for index in "${!files[@]}"; do
     file=${files[index]}
+    if [[ $file == cfip_inventory.py && $deploy_inventory_new == 1 ]]; then continue; fi
     original_hashes[index]=$(sha256sum "$APP/$file" | cut -d' ' -f1)
     deploy_cleanup_original_metadata[index]=$(stat -c '%u:%g:%a' -- "$APP/$file")
   done
   backup=$(mktemp -d "$BACKUPS/deploy-XXXXXXXX"); deploy_cleanup_backup=$backup
   for index in "${!files[@]}"; do
     file=${files[index]}
+    if [[ $file == cfip_inventory.py && $deploy_inventory_new == 1 ]]; then
+      printf 'absent\n' >"$backup/cfip_inventory.py.absent"
+      continue
+    fi
     cp -p -- "$APP/$file" "$backup/$file"
     [[ $(sha256sum "$backup/$file" | cut -d' ' -f1) == "${original_hashes[index]}" &&
       $(stat -c '%u:%g:%a' -- "$backup/$file") == "${deploy_cleanup_original_metadata[index]}" ]] || die backup_verification_failed

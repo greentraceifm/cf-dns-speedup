@@ -96,6 +96,11 @@ source=''
 destination=''
 previous=''
 for argument in "$@"; do source=$previous; destination=$argument; previous=$argument; done
+if [[ ${MOCK_FAIL_INVENTORY_MOVE:-0} == 1 &&
+  $source == "$CFIP_TEST_FIXTURE"/app/.maintenance-*/cfip_inventory.py ]]; then
+  /bin/mv "$@"
+  exit 1
+fi
 if [[ ${MOCK_FAIL_SECOND_DEPLOY_MOVE:-0} == 1 &&
   $source == "$CFIP_TEST_FIXTURE"/app/.maintenance-*/* &&
   $destination == "$CFIP_TEST_FIXTURE"/app/export-reserve-candidates.py &&
@@ -195,4 +200,24 @@ if grep -Eq '^CFIP_ROOT_CHANNEL_DEPLOY=(PASS|already_current)$' "$tmp/error"; th
 fi
 test "$(find "$tmp/app" -name '.maintenance-*' | wc -l)" -eq 1
 /bin/rm -rf -- "$tmp"/app/.maintenance-*
+remote="$tmp/remote/$release/sidecar"
+approved="$tmp/remote/main/sidecar/approved-release.txt"
+cp "$ROOT/sidecar/cfip_inventory.py" "$remote/"
+hash=$(sha256sum "$remote/cfip_inventory.py" | cut -d' ' -f1)
+printf '%s  other.py\n' "$hash" >>"$approved"
+if deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fxq CFIP_ROOT_CHANNEL_ERROR=invalid_release_manifest "$tmp/error"
+cp "$manifest" "$approved"
+printf '%s  cfip_inventory.py\n' "$hash" >>"$approved"
+if MOCK_FAIL_INVENTORY_MOVE=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -q '^CFIP_ROOT_CHANNEL_ROLLBACK=' "$tmp/error"
+test ! -e "$tmp/app/cfip_inventory.py"
+deploy | grep -Fx 'CFIP_ROOT_CHANNEL_DEPLOY=PASS'
+cmp "$remote/cfip_inventory.py" "$tmp/app/cfip_inventory.py"
+deploy | grep -Fx 'CFIP_ROOT_CHANNEL_DEPLOY=already_current'
+printf 'pass\n' >"$tmp/app/cfip_inventory.py"
+if MOCK_FAIL_INVENTORY_MOVE=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
+grep -Fxq pass "$tmp/app/cfip_inventory.py"
+deploy | grep -Fx 'CFIP_ROOT_CHANNEL_DEPLOY=PASS'
+cmp "$remote/cfip_inventory.py" "$tmp/app/cfip_inventory.py"
 echo 'cfip-110-root-maintenance: PASS'

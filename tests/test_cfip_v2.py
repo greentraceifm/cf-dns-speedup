@@ -161,6 +161,21 @@ class TestV2(unittest.TestCase):
         write_table(self.reserve, inv.reserve["EXPORT_FIELDS"], [])
         return self.manifest([4])
 
+    def test_latest_delivery_never_falls_back(self):
+        m = self.delivery_fixture()
+        package = inv.bundle(m, self.formal, self.reserve, NOW)
+        path = self.path / f"delivery-{m['cycle']}.json"
+        inv.save(path, package)
+        with self.assertRaises(ValueError):
+            inv.latest_delivery(self.path, NOW)
+        (self.path / f"sidecar-observation-{m['cycle']}.tsv").touch()
+        self.assertEqual(inv.latest_delivery(self.path, NOW), path.read_bytes())
+        with self.assertRaises(ValueError):
+            inv.latest_delivery(self.path, NOW+21601)
+        (self.path / "sidecar-observation-20990101-000000.tsv").touch()
+        with self.assertRaises(ValueError):
+            inv.latest_delivery(self.path, NOW)
+
     def test_package_atomic_receive(self):
         m = self.delivery_fixture()
         source = self.path / "package"
