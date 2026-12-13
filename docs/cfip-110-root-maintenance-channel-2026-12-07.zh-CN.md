@@ -2,6 +2,28 @@
 
 维护路径为本机 → `192.168.1.140` OpenClaw → `192.168.1.110`。自然采集与 VM36 导入另走已有生产链路。
 
+## 2026-12-13 签名升级机制（研发版）
+
+线上摘要仍为 `4eddd599a6748aef5e64bf3974bcf2128b699cdb650e46deb8547ed73c529293`。现有四个命令不能升级入口自身。以下流程适用于完成审核的新版，当前没有生产签名或生效的新版授权。
+
+### 首次启用
+
+1. 发布负责人单独保管 Ed25519 发布签名密钥，独立核对公钥的 SHA256 指纹。私钥留在签名端。禁止用 SSH 登录密钥充当发布签名密钥。签名权等同于发布特权代码的权限。
+2. 在空闲窗口由管理员确认线上旧摘要、无并行发布、定时器正常，核对批准的 bootstrap 完整提交和文件摘要。通过既有管理员通道放置经核准的公钥 `/root/cfip-release.pub` 及脚本 `/root/cfip-110-root-maintenance-bootstrap.sh`。先运行 `--self-test`，再运行 `enroll-signer <独立取得的完整SHA256指纹>` 和 `upgrade-channel`。只升级现有入口，不重新执行 `install`。不改原有 SSH 授权和 sudoers。登记公钥独立生效，即使后续升级失败也应保留登记结果供核查。
+3. `enroll-signer` 仅在管理员本地可用。信任文件 `/etc/cfip-sidecar/channel.allowed_signers` 固定为 root 所有、0600。已有公钥冲突时停止。撤销或轮换由独立管理员处理。重复登记相同公钥不改文件。
+4. 记录 `CFIP_CHANNEL_BACKUP` 和 `CFIP_ROOT_CHANNEL_UPGRADE=PASS`。核对 `.140` 调用脚本的旧摘要并备份，再部署同一审核版本的调用脚本，属主 ubuntu，模式 0700。用 `-Status` 和 `-SelfTest` 复核版本、入口摘要、签名文件摘要、`UPGRADE_SIGNED=supported`、`SIGNERS=present`、`PENDING=0` 和原有四项功能。`present` 仅表明文件存在。首次正式签名升级需单独验收。
+
+### 后续发布
+
+1. 递增 `CHANNEL_VERSION`，审核变更和 Linux 回归，保留固定命令、恢复逻辑、事务格式及签名协议。使用两个完整提交号运行 `python3 tools/cfip_channel_manifest.py <当前版本提交> <目标提交> <新目录>/approved-channel.txt`。首版管理员引导无须签名清单。工具仅生成待审材料，不会批准或发布。
+2. 核对五行 LF 文本中的协议 `cfip-110-channel-v1`、目标版本、40 位提交、线上入口 SHA256、目标入口 SHA256。后两项对应 `WRAPPER_BODY` 的原始字节。确认第四行与独立读取的线上值一致。签名负责人用 `ssh-keygen -Y sign -f <专用签名身份> -n cfip-110-channel-v1 <新目录>/approved-channel.txt` 对审核后的原文签名。清单和 `.sig` 通过发布审核后一并进入 `main/sidecar/`，签名文件不包含私钥。
+3. 维护端调用 `tools/Invoke-Cfip110RootMaintenance.ps1 -UpgradeSigned`。仅接受预设来源和命令，不接受自定义 URL、提交、脚本、签名者或命令参数。该动作按需触发，不新增定时任务。升级和日常发布互斥，锁忙时等待自然任务结束。执行后独立读取状态并自检。`already_current` 表示相同版本和摘要已通过复核。
+4. 本机制覆盖发布器本身。现有 Sidecar、读取器清单和对应发布权限仍需分别管理。固定 `main` 清单可能因缓存暂时不一致。签名验证失败时先核对原文及签名，禁止跳过验证。
+
+### 异常恢复
+
+`/var/backups/cfip-root-maintenance/` 保存 `channel.audit`、`channel-*/` 下的旧入口及签名材料和未完成事务 `channel.pending`。先核对日志与实际摘要。替换后验收失败时校验归属并恢复，恢复后再次从受限身份验证入口。遇到未决记录时，下一次 `-UpgradeSigned` 仅尝试恢复，不下载或继续发布。`rolled_back` 返回非零，重新发布需单独发起。`manual_review`、入口无法启动、签名信任异常、未知摘要或备份损坏时，保留现场，由管理员核实并恢复。禁止手工删除未决记录来继续发布。机器断电、发行密钥丢失及无法执行的入口仍可能需要管理员。
+
 ## 当前进度
 
 2026-12-07，`.110` 备用观察安装器返回 `CFIP_RESERVE_INSTALL=PASS`、`CFIP_RESERVE_ENABLED=1`、退出码 0。已有只读入口实测返回 `SERVICE=success`、`SERVICE_STATUS=inactive` 和 timer `active/enabled`。

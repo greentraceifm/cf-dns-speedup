@@ -25,6 +25,8 @@ APP=/opt/cfip-sidecar
 RUN=/run/cfip-sidecar
 BACKUPS=/var/backups/cfip-root-maintenance
 REPO=https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup
+CHANNEL_VERSION=1
+CHANNEL_SIGNERS=/etc/cfip-sidecar/channel.allowed_signers
 READER_MANIFEST_SHA256=7da66a1af8722f399e0433264ec72d4ec567e2ed61ffb01e30f710f7b153ea67
 files=(cfip-sidecar.sh export-reserve-candidates.py)
 
@@ -61,6 +63,16 @@ fetch() {
     --max-filesize "$3" --output "$2" "$REPO/$1"
   [[ -s $2 && $(stat -c %s "$2") -le $3 ]] || die invalid_download_size
 }
+channel_lock() {
+  protected "$BACKUPS"
+  [[ -f $BACKUPS/upgrade.lock && ! -L $BACKUPS/upgrade.lock ]] || die unsafe_upgrade_lock
+  protected "$BACKUPS/upgrade.lock"
+  exec 8<"$BACKUPS/upgrade.lock"
+  flock "$1" -n 8 || die upgrade_busy
+  if [[ $1 == -s && ( -e $BACKUPS/channel.pending || -L $BACKUPS/channel.pending ) ]]; then
+    die channel_pending
+  fi
+}
 deploy_reader() (
   local dir=/usr/local/libexec/cfip-sidecar name=read-cfip-reserve-export
   local export_dir=/var/lib/cfip-sidecar-export
@@ -83,9 +95,7 @@ deploy_reader() (
   done
   [[ -f /etc/cfip-sidecar/sidecar.env ]] || die missing_sidecar_config
   protected /etc/cfip-sidecar/sidecar.env
-  [[ -f $BACKUPS/upgrade.lock && ! -L $BACKUPS/upgrade.lock ]] || die unsafe_upgrade_lock
-  protected "$BACKUPS/upgrade.lock"
-  exec 8<"$BACKUPS/upgrade.lock"; flock -sn 8 || die upgrade_busy
+  channel_lock -s
   [[ -f $dest && -x $dest ]] || die missing_reader; protected "$dest"
   check_systemd
   stage=$(mktemp -d "$dir/.reader-XXXXXXXX")
@@ -164,6 +174,7 @@ lock_sidecar() {
   [[ $(systemctl show -p ActiveState --value cfip-sidecar.service) == inactive ]] || die service_busy
 }
 deploy() (
+  channel_lock -s
   local index
   local -a original_hashes
   deploy_cleanup_stage=''
@@ -285,10 +296,241 @@ deploy() (
   replacing=0; deploy_cleanup_replacing=0
   deploy_cleanup_result=PASS
 )
+upgrade_signed() (
+  [[ $(id -u) == 0 && $(hostname -s) == ollama-server ]] || die wrong_host_or_user
+  for cmd in python3 flock runuser sudo systemctl sha256sum; do
+    command -v "$cmd" >/dev/null || die "missing_dependency_$cmd"
+  done
+  for path in /usr /usr/local /usr/local/sbin /var /var/backups /etc /etc/cfip-sidecar /run; do
+    protected "$path"
+  done
+  channel_lock -x
+  check_files; check_systemd
+  protected /etc/cfip-sidecar/sidecar.env
+  lock_sidecar
+  exec python3 -I - "$CHANNEL_VERSION" <<'CHANNEL_PY'
+import hashlib, os, re, signal, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+base = Path("/var/backups/cfip-root-maintenance")
+live = Path("/usr/local/sbin/cfip-root-maintenance-v1")
+signers = Path("/etc/cfip-sidecar/channel.allowed_signers")
+pending = base / "channel.pending"
+repo = "https://raw.githubusercontent.com/greentraceifm/cf-dns-speedup/"
+version = int(sys.argv[1])
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+def checked(path, mode=None):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_uid == s.st_gid == 0 and
+            not s.st_mode & 0o022 and (mode is None or stat.S_IMODE(s.st_mode) == mode),
+            "unsafe_file")
+    return path.read_bytes()
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def flush_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def write(path, data, mode=0o600):
+    with path.open("xb") as file:
+        file.write(data)
+        file.flush()
+        os.fchmod(file.fileno(), mode)
+        os.fsync(file.fileno())
+    flush_dir(path.parent)
+
+def audit(event):
+    fd = os.open(base / "channel.audit", os.O_WRONLY | os.O_APPEND | os.O_CREAT |
+                 os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "a", encoding="ascii") as out:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == s.st_gid == 0 and
+                s.st_nlink == 1 and stat.S_IMODE(s.st_mode) == 0o600, "unsafe_audit")
+        out.write(f"{int(time.time())} {event} {context}\n")
+        out.flush()
+        os.fsync(out.fileno())
+    flush_dir(base)
+
+def run(*args, data=b"", timeout=15):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=timeout, cwd="/").stdout
+
+def fetch(relative, limit):
+    try:
+        body = run("curl", "-q", "--fail", "--silent", "--proto", "=https", "--connect-timeout",
+                   "5", "--max-time", "20", "--max-filesize", str(limit), repo + relative, timeout=23)
+    except subprocess.SubprocessError:
+        raise ValueError("download_failed") from None
+    require(0 < len(body) <= limit, "download_size")
+    return body
+
+def probe(expected, number, require_signer=True):
+    require(sha(checked(live, 0o755)) == expected, "installed_digest")
+    for op, markers in [
+        ("status", [f"CFIP_CHANNEL_VERSION={number}", "CFIP_ROOT_CHANNEL_UID=0",
+                    "CFIP_ROOT_CHANNEL_UPGRADE_SIGNED=supported", f"{expected}  {live}"]),
+        ("self-test", ["CFIP_ROOT_CHANNEL_SELFTEST=PASS"])]:
+        if op == "status" and require_signer:
+            markers.append("CFIP_ROOT_CHANNEL_SIGNERS=present")
+        try:
+            result = run("runuser", "-u", "ollama", "--", "env", "SSH_ORIGINAL_COMMAND=cfip-root-maintenance-v1 "+op,
+                         "/usr/bin/sudo", "-n", str(live)).decode().splitlines()
+        except subprocess.SubprocessError:
+            raise ValueError("postcheck") from None
+        require(all(line in result for line in markers), "postcheck")
+    require(sha(checked(live, 0o755)) == expected, "installed_digest")
+
+def restore(stage):
+    # Only recover the exact old/new pair recorded by this transaction.
+    intent = checked(pending, 0o600)
+    match = re.fullmatch(rb"(channel-[a-z0-9_]{8}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([1-9][0-9]{0,8})\n", intent)
+    require(match, "pending_corrupt")
+    name, before, after, number = (value.decode() for value in match.groups())
+    backup = base / name
+    meta = backup.lstat()
+    require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and
+            stat.S_IMODE(meta.st_mode) == 0o700, "unsafe_backup")
+    require(checked(backup / "intent", 0o600) == intent and
+            pending.samefile(backup / "intent"), "pending_conflict")
+    original = checked(backup / "wrapper", 0o600)
+    current = sha(checked(live, 0o755))
+    require(sha(original) == before and current in (before, after), "restore_conflict")
+    if current != before:
+        write(stage / "restore", original, 0o755)
+        require(sha(checked(live, 0o755)) == after, "restore_conflict")
+        os.replace(stage / "restore", live)
+        flush_dir(live.parent)
+    probe(before, int(number), require_signer=False)
+    audit("rolled_back:"+name)
+    pending.unlink()
+    flush_dir(base)
+
+def upgrade(stage):
+    global context
+    old = checked(live, 0o755)
+    current = sha(old)
+    context = f"v{version} {current}"
+    audit("started")
+    require(signers.exists(), "signer_missing")
+    key = checked(signers)
+    require(re.fullmatch(rb"cfip-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}\n", key), "signer_format")
+    manifest = fetch("main/sidecar/approved-channel.txt", 512)
+    signature = fetch("main/sidecar/approved-channel.txt.sig", 2048)
+    write(stage / "signature", signature)
+    write(stage / "signers", key)
+    try:
+        run("ssh-keygen", "-Y", "verify", "-f", str(stage / "signers"), "-I", "cfip-release",
+            "-n", "cfip-110-channel-v1", "-s", str(stage / "signature"), data=manifest)
+    except subprocess.SubprocessError:
+        raise ValueError("signature_invalid") from None
+    fields = re.fullmatch(rb"cfip-110-channel-v1\n([1-9][0-9]{0,8})\n([0-9a-f]{40})\n([0-9a-f]{64})\n([0-9a-f]{64})\n", manifest)
+    require(fields, "manifest_format")
+    target, commit, previous, digest = [part.decode() for part in fields.groups()]
+    context += f" v{target} {commit} {digest} signer={sha(key)}"
+    if int(target) == version and current == digest:
+        probe(current, version)
+        audit("already_current")
+        return "CFIP_CHANNEL_UPDATE=already_current"
+    require(int(target) > version and previous == current and digest != current, "version_or_baseline")
+    source = fetch(commit + "/tools/cfip-110-root-maintenance-bootstrap.sh", 262144)
+    wrappers = re.findall(rb"(?ms)^  cat <<'WRAPPER_BODY'\n(.*?)^WRAPPER_BODY$", source)
+    require(len(wrappers) == 1 and sha(wrappers[0]) == digest, "wrapper_digest")
+    candidate = wrappers[0]
+    require(re.findall(rb"(?m)^CHANNEL_VERSION=(.*)$", candidate) == [target.encode()], "version_mismatch")
+    require(b"'cfip-root-maintenance-v1 upgrade-signed')" in candidate, "upgrade_unsupported")
+    programs = re.findall(rb"(?ms)^  exec python3 [^\n]+ <<'CHANNEL_PY'\n(.*?)^CHANNEL_PY$", candidate)
+    require(len(programs) == 1, "upgrade_program_missing")
+    compile(programs[0], "<channel>", "exec")
+    write(stage / "new", candidate, 0o755)
+    run("/bin/bash", "-n", str(stage / "new"))
+    backup = Path(tempfile.mkdtemp(prefix="channel-", dir=base))
+    write(backup / "wrapper", old)
+    write(backup / "manifest", manifest)
+    write(backup / "signature", signature)
+    require(checked(backup / "wrapper", 0o600) == old and
+            checked(backup / "manifest", 0o600) == manifest and
+            checked(backup / "signature", 0o600) == signature, "backup_invalid")
+    audit("prepared:"+backup.name)
+    write(backup / "intent", f"{backup.name} {current} {digest} {version}\n".encode())
+    require(checked(live, 0o755) == old and checked(signers) == key, "baseline_changed")
+    os.link(backup / "intent", pending)
+    flush_dir(base)
+    try:
+        require(checked(live, 0o755) == old, "baseline_changed")
+        os.replace(stage / "new", live)
+        flush_dir(live.parent)
+        probe(digest, int(target))
+        require(checked(signers) == key, "signer_changed")
+        audit("verified:"+backup.name)
+    except BaseException:
+        recover(stage)
+        raise
+    pending.unlink()
+    flush_dir(base)
+    audit("updated:"+backup.name)
+    return f"CFIP_CHANNEL_BACKUP={backup}\nCFIP_CHANNEL_UPDATE=PASS"
+
+def recover(stage):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    try:
+        restore(stage)
+    except Exception:
+        print("CFIP_CHANNEL_RECOVERY=manual_review", file=sys.stderr)
+        audit("manual_review")
+        raise
+    print("CFIP_CHANNEL_RECOVERY=rolled_back", file=sys.stderr)
+
+def interrupted(*_):
+    raise InterruptedError()
+
+context = "preflight"
+for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(sig, interrupted)
+try:
+    with tempfile.TemporaryDirectory(dir=live.parent, prefix=".cfip-channel-") as tmp:
+        if pending.exists() or pending.is_symlink():
+            recover(Path(tmp))
+            sys.exit(2)
+        result = upgrade(Path(tmp))
+    if result:
+        print(result)
+except Exception as error:
+    reason = str(error) if type(error) is ValueError and re.fullmatch("[a-z_]+", str(error)) else type(error).__name__
+    try:
+        audit("failed:"+reason)
+    except Exception:
+        print("CFIP_CHANNEL_AUDIT=failed", file=sys.stderr)
+    sys.exit("CFIP_CHANNEL_UPDATE_BLOCKED="+reason)
+CHANNEL_PY
+)
 case ${SSH_ORIGINAL_COMMAND:-} in
   'cfip-root-maintenance-v1 status')
     check_files; printf 'CFIP_ROOT_CHANNEL=active\nCFIP_ROOT_CHANNEL_UID=%s\n' "$(id -u)"
     printf 'CFIP_ROOT_CHANNEL_DEPLOY_READER=supported\n'
+    printf 'CFIP_CHANNEL_VERSION=%s\n' "$CHANNEL_VERSION"
+    printf 'CFIP_ROOT_CHANNEL_UPGRADE_SIGNED=supported\n'
+    if [[ -f $CHANNEL_SIGNERS && ! -L $CHANNEL_SIGNERS ]]; then
+      protected "$CHANNEL_SIGNERS"
+      printf 'CFIP_ROOT_CHANNEL_SIGNERS=present\n'
+      sha256sum "$CHANNEL_SIGNERS"
+    else
+      printf 'CFIP_ROOT_CHANNEL_SIGNERS=missing\n'
+    fi
+    if [[ -e $BACKUPS/channel.pending || -L $BACKUPS/channel.pending ]]; then
+      printf 'CFIP_CHANNEL_PENDING=1\n'
+    else
+      printf 'CFIP_CHANNEL_PENDING=0\n'
+    fi
     printf 'CFIP_ROOT_CHANNEL_DEPLOY_INVENTORY=supported\n'
     if [[ -e $APP/cfip_inventory.py || -L $APP/cfip_inventory.py ]]; then
       [[ -f $APP/cfip_inventory.py && -x $APP/cfip_inventory.py ]] || die unexpected_inventory
@@ -304,6 +546,7 @@ case ${SSH_ORIGINAL_COMMAND:-} in
     check_files; check_systemd; syntax "$APP"; printf 'CFIP_ROOT_CHANNEL_SELFTEST=PASS\n' ;;
   'cfip-root-maintenance-v1 deploy-sidecar') deploy </dev/null ;;
   'cfip-root-maintenance-v1 deploy-reader') deploy_reader </dev/null ;;
+  'cfip-root-maintenance-v1 upgrade-signed') upgrade_signed </dev/null ;;
   *) die unsupported_command ;;
 esac
 WRAPPER_BODY
@@ -331,7 +574,36 @@ lock_channel() {
     mode=$(stat -c %a -- "$lock_file"); (( (8#$mode & 022) == 0 )) || { echo CFIP_READER_CHANNEL_BLOCKED=unsafe_upgrade_lock_permissions >&2; exit 1; }
   fi
   exec 8>>"$lock_file"; flock -n 8 || { echo CFIP_READER_CHANNEL_BLOCKED=upgrade_busy >&2; exit 1; }
+  [[ ! -e $BACKUPS/channel.pending && ! -L $BACKUPS/channel.pending ]] || { echo CFIP_READER_CHANNEL_BLOCKED=channel_pending >&2; exit 1; }
 }
+
+# Local admin only. Never replace an existing trust anchor through this command.
+enroll_signer() (
+  local public=/root/cfip-release.pub dest=/etc/cfip-sidecar/channel.allowed_signers
+  local expected=${1:-} kind blob comment stage actual
+  [[ $expected =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || { echo CFIP_SIGNER_BLOCKED=fingerprint_required >&2; exit 1; }
+  lock_channel enroll
+  for path in /root /etc /etc/cfip-sidecar; do channel_directory "$path" || exit 1; done
+  [[ -f $public && ! -L $public && $(stat -c %u:%g "$public") == 0:0 &&
+     $(stat -c %s "$public") -le 1024 && $(awk 'END{print NR}' "$public") == 1 ]] || exit 1
+  read -r kind blob comment <"$public" || [[ -n ${blob:-} ]]
+  [[ $kind == ssh-ed25519 && $blob =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ &&
+     $MAINT_PUBLIC_KEY != *"$blob"* ]] || { echo CFIP_SIGNER_BLOCKED=invalid_release_key >&2; exit 1; }
+  stage=$(mktemp -d /etc/cfip-sidecar/.signer-XXXXXXXX)
+  trap 'rm -f -- "$stage/key" "$stage/trust"; rmdir -- "$stage"' EXIT
+  printf '%s %s\n' "$kind" "$blob" >"$stage/key"
+  actual=$(ssh-keygen -lf "$stage/key" -E sha256 | awk '{print $2}')
+  [[ $actual == "$expected" ]] || { echo CFIP_SIGNER_BLOCKED=fingerprint_mismatch >&2; exit 1; }
+  printf 'cfip-release %s %s\n' "$kind" "$blob" >"$stage/trust"
+  if [[ -e $dest || -L $dest ]]; then
+    [[ -f $dest && ! -L $dest && $(stat -c %u:%g:%a "$dest") == 0:0:600 ]] &&
+      cmp -s "$dest" "$stage/trust" || { echo CFIP_SIGNER_BLOCKED=trust_conflict >&2; exit 1; }
+  else
+    ln -T -- "$stage/trust" "$dest"
+  fi
+  sha256sum "$dest"
+  echo CFIP_SIGNER_ENROLL=PASS
+)
 
 # Upgrade only the already registered dispatcher. Keep its SSH key and sudo rule intact.
 upgrade_channel() (
@@ -479,6 +751,7 @@ PY
   printf 'CFIP_ROOT_CHANNEL_INSTALL=PASS\nCFIP_ROOT_CHANNEL_RESTARTED=0\n'
 )
 case ${1:-} in
+  enroll-signer) [[ $# == 2 ]] || exit 64; enroll_signer "$2" ;;
   --self-test) wrapper_body | bash -n; printf 'CFIP_ROOT_CHANNEL_BOOTSTRAP_SELFTEST=PASS\n' ;;
   upgrade-channel) upgrade_channel ;;
   install) install_channel ;;

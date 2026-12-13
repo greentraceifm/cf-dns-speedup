@@ -27,6 +27,7 @@ case "$*" in
   'is-enabled cfip-sidecar.timer') echo enabled ;;
   'is-active cfip-sidecar.timer') echo active ;;
   'show -p LoadState --value cfip-sidecar.service') echo loaded ;;
+  'show -p ActiveState --value cfip-sidecar.service') echo inactive ;;
   'show -p ActiveState -p Result -p ExecMainStatus cfip-sidecar.service') echo ActiveState=inactive ;;
   'show -p ActiveState -p UnitFileState cfip-sidecar.timer') echo UnitFileState=enabled ;;
   *) exit 64 ;;
@@ -43,3 +44,4 @@ if "${caller[@]}" "$wrapper" extra || "${caller[@]}" /usr/bin/id; then exit 1; f
 bash "$bootstrap" install | grep -Fx 'CFIP_ROOT_CHANNEL_KEY=already_present'
 bash "$bootstrap" upgrade-channel | grep -Fx 'CFIP_ROOT_CHANNEL_UPGRADE=PASS'
 echo 'cfip-110-real-sudo: PASS'
+bash "$root/tests/test-cfip-110-signed-linux.sh"

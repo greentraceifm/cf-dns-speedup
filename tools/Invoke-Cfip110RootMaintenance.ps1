@@ -3,7 +3,8 @@ param(
     [Parameter(ParameterSetName='Status')][switch]$Status,
     [Parameter(Mandatory, ParameterSetName='SelfTest')][switch]$SelfTest,
     [Parameter(Mandatory, ParameterSetName='Deploy')][switch]$DeploySidecar,
-    [Parameter(Mandatory, ParameterSetName='Reader')][switch]$DeployReader
+    [Parameter(Mandatory, ParameterSetName='Reader')][switch]$DeployReader,
+    [Parameter(Mandatory, ParameterSetName='Upgrade')][switch]$UpgradeSigned
 )
 
 $operation = switch ($PSCmdlet.ParameterSetName) {
@@ -11,6 +12,10 @@ $operation = switch ($PSCmdlet.ParameterSetName) {
     'SelfTest' { '--self-test' }
     'Deploy'   { '--deploy-sidecar' }
     'Reader'   { '--deploy-reader' }
+    'Upgrade'  {
+        if (-not $UpgradeSigned) { throw 'UpgradeSigned must be enabled' }
+        '--upgrade-signed'
+    }
 }
 $identity = Join-Path $env:USERPROFILE '.ssh\openclaw_ubuntu_20261003'
 $knownHosts = Join-Path $env:USERPROFILE '.ssh\known_hosts'

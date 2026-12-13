@@ -50,6 +50,7 @@ sed -n '/^#!\/bin\/bash$/,$p' "$bootstrap" | sed -n '/^  cat <<.WRAPPER_BODY.$/,
     -e 's|^REPO=.*|REPO=$CFIP_TEST_FIXTURE/remote|' -e 's|/etc/cfip-sidecar/sidecar.env|"$CFIP_TEST_FIXTURE/sidecar.env"|g' \
     -e 's/== 0:0/== "$(id -u):$(id -g)"/' >"$tmp/wrapper"
 touch "$tmp/sidecar.env"
+touch "$tmp/backups/upgrade.lock"
 cat >"$tmp/bin/curl" <<'MOCK'
 #!/bin/bash
 set -eu
@@ -155,7 +156,7 @@ echo corrupt >"$tmp/remote/$release/sidecar/cfip-sidecar.sh"
 if deploy >"$tmp/error" 2>&1; then exit 1; fi
 grep -Fx 'CFIP_ROOT_CHANNEL_ERROR=release_digest_mismatch' "$tmp/error"
 mv "$tmp/original" "$tmp/remote/$release/sidecar/cfip-sidecar.sh"
-test -z "$(ls -A "$tmp/backups")"; grep -Fqx 'exit 0' "$tmp/app/cfip-sidecar.sh"
+test "$(ls -A "$tmp/backups")" = upgrade.lock; grep -Fqx 'exit 0' "$tmp/app/cfip-sidecar.sh"
 old_sidecar_sha=$(sha256sum "$tmp/app/cfip-sidecar.sh")
 old_exporter_sha=$(sha256sum "$tmp/app/export-reserve-candidates.py")
 if MOCK_FAIL_DEPLOY_BACKUP_CP=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
