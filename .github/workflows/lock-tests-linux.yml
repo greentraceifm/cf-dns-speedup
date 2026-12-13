@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   lock-tests:
@@ -72,19 +73,28 @@ jobs:
 
       - name: Rehearse stock PassWall generation and withdrawal offline
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           materials=$(mktemp -d "$RUNNER_TEMP/cfip-generator.XXXXXXXX")
-          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
-            https://downloads.openwrt.org/releases/25.12.4/targets/x86/64/openwrt-25.12.4-x86-64-rootfs.tar.gz \
-            -o "$materials/rootfs.tar.gz"
-          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
-            https://github.com/Openwrt-Passwall/openwrt-passwall/releases/download/26.12.1-1/25.12%2B_luci-app-passwall-26.12.1-r1.apk \
-            -o "$materials/passwall.apk"
-          python3 -B tests/test-passwall-generator.py "$materials" "$RUNNER_TEMP/cfip-generator-xray" --prepare-cache
+          # Preserve the reviewed archive byte for byte. Never extract a moving feed.
+          archive="$RUNNER_TEMP/cfip-generator-materials.tgz"
+          digest=92a41761cc7af384a76fc9f78fccfcab31d053d80fed85f722daff3ff79fa488
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts"
+          ids=$(gh api "$api?name=passwall-generator-materials&per_page=10" \
+            --jq '.artifacts[] | select(.expired == false and .size_in_bytes < 35000000) | .id')
+          for id in $ids 16623875336; do
+            if gh api "$api/$id/zip" > "$materials/input.zip" &&
+               unzip -p "$materials/input.zip" cfip-generator-materials.tgz | head -c 35000000 > "$archive" &&
+               echo "$digest  $archive" | sha256sum -c -; then
+              break
+            fi
+          done
+          echo "$digest  $archive" | sha256sum -c -
+          unset GH_TOKEN
+          tar -xzf "$archive" -C "$materials" rootfs.tar.gz passwall.apk cache
           python3 -B tests/test-passwall-generator.py "$materials" "$RUNNER_TEMP/cfip-generator-xray"
-          tar -czf "$RUNNER_TEMP/cfip-generator-materials.tgz" -C "$materials" rootfs.tar.gz passwall.apk cache \
-            -C "$RUNNER_TEMP" cfip-generator-xray
 
       - name: Retain verified public generator inputs for offline replay
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -93,7 +103,7 @@ jobs:
           path: ${{ runner.temp }}/cfip-generator-materials.tgz
           compression-level: 0
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
 
       - name: Verify VM36 release package and transaction with BusyBox
         shell: bash
