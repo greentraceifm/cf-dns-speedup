@@ -4,7 +4,7 @@
 set -eu
 export LC_ALL=C
 app=/root/cf-dns-speedup
-expected=190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3
+expected=4aef6d4f625d795d8644dc8793a9f6c2bcd6dab24d1629e3dbee2214cea2364f
 
 stable_verdict() {
     awk -F '\t' '
