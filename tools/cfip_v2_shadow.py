@@ -122,7 +122,13 @@ def verify_connections(rows, trust):
         raise ValueError("missing fixed lanes")
     if any(len({lane[key] for lane in lanes.values()}) != 2 for key in ("port", "inbound", "outbound", "dialer")):
         raise ValueError("shared measurement lane")
+    ports = [replay.uint(lane["port"]) for lane in lanes.values()]
+    tags = [lane[k] for lane in lanes.values() for k in ("inbound", "outbound", "dialer")]
+    if (len(set(ports)) != 2 or not all(0 < p <= 65535 for p in ports)
+            or len(set(tags)) != 6 or not all(replay.evidence_id(tag) for tag in tags)):
+        raise ValueError("invalid lane identity")
     sessions = set()
+    generations = {}
     if len(rows) != len(windows):
         raise ValueError("incomplete observer windows")
     for row in rows:
@@ -132,6 +138,7 @@ def verify_connections(rows, trust):
             raise ValueError("missing connection attribution")
         generation = window["generation"]
         if (not replay.evidence_id(generation) or generation != window["generation_after"]
+                or generations.setdefault(row["task_id"], generation) != generation
                 or window["observed_epoch"] != replay.uint(row["observed_epoch"])
                 or window["task_id"] != row["task_id"] or window["role"] != row["role"]):
             raise ValueError("observer window mismatch")
@@ -140,6 +147,8 @@ def verify_connections(rows, trust):
                                 config["inbound"], config["outbound"], config["dialer"])
         caller = ("127.0.0.1", replay.uint(window["caller_port"]))
         sockets = {(tuple(local), tuple(remote)) for local, remote in window["established"]}
+        if not 0 < caller[1] <= 65535 or len(sockets) != len(window["established"]):
+            raise ValueError("invalid caller or duplicate socket evidence")
         try:
             proof = lab["fixed_peer_evidence"](
                 lane, (caller, lane.listener), ("greentrace-speedtest.pages.dev", 443),
@@ -300,6 +309,15 @@ def compare(result, slots, now, rows, cycles, profile, target="auto"):
     # Rank qualified hot spares before truncating the pool to 25.
     available = set(result["fresh_before_capacity"])
     pairs, _ = replay.paired_history(rows, now, replay.Policy.load(V2).pair_window)
+    latest = {}
+    for pair in pairs:
+        if pair.candidate:
+            latest[pair.candidate] = max(pair.epoch, latest.get(pair.candidate, 0))
+    # Never reuse an earlier comparison after the target changes address.
+    for pair in pairs:
+        if (pair.candidate and pair.epoch == latest[pair.candidate]
+                and (not pair.valid or pair.current != slots[target])):
+            available.discard(pair.candidate)
     recent_slow = {p.current for p in pairs if p.current in slots.values() and p.valid
                    and p.current_rate < 1 and now - p.epoch <= 1800}
     for key, gain in (("reference", "1.5"), ("v2", "1")):

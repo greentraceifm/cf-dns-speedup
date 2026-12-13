@@ -36,6 +36,11 @@ drill_limits() {
       account=1
       timing=" timing=contrast_v1"
       ;;
+    --measure-retest)
+      ports=(19170 19171 19171 19170)
+      account=1
+      timing=" timing=retest_v1"
+      ;;
     --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
     --measure-video|--measure-video-ranges)
       # A single public clip for diagnosis. Never allow a caller-supplied URL.
@@ -789,6 +794,15 @@ if [[ -n $measure ]]; then
       END{exit (bad || n!=2)}' || die "unexpected private listeners"
   }
   for port in "${ports[@]}"; do
+    if [[ $measure == --measure-retest ]]; then
+      awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
+      drill_baseline
+      if (( !completed_legs )); then
+        ( APP_DIR=/root/cf-dns-speedup; reserve_pair_budget "$(date +%s)" "$object_bytes" ) ||
+          die "shadow budget unavailable"
+        echo RETEST_RESERVED=83886080
+      fi
+    fi
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
     delta=0; linked=0; prior=""; observed=""; corroboration=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent

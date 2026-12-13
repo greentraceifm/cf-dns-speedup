@@ -1,0 +1,240 @@
+"""One fixed, budgeted VM36 shadow retest. No production qualification or writes."""
+import argparse
+import csv
+from datetime import datetime
+import io
+import json
+from pathlib import Path
+import re
+import runpy
+import time
+
+import collect_cfip_inventory as collector
+from collect_cfip_inventory import inv, shadow, source
+
+HOME = Path.home() / "CFIP-110"
+TOOLS = Path(__file__).resolve().parent
+GATE = "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4"
+ORDER = ("incumbent", "candidate", "candidate", "incumbent")
+
+
+def production_status():
+    script = (TOOLS / "audit-vm36-stable-live.sh").read_text(encoding="ascii")
+    lines = source._read_bytes(source.VM36 + " --stdin", payload=script.encode(), timeout=115).decode().splitlines()
+    if len(lines) == 4 and lines[0] == "STABLE_LIVE_ATTEMPT=1 unknown reason=api_dns":
+        lines = lines[1:]
+        attempt = 2
+    else:
+        attempt = 1
+    if (len(lines) != 3 or lines[1] != "STABLE_LIVE=verified"
+            or not lines[0].startswith(f"STABLE_LIVE_ATTEMPT={attempt} verified occupancy_known=1 ")
+            or lines[2] != "PAIR_LAYOUT=absent inbounds=3 vmess=1 api=false probe_ports=0"):
+        raise ValueError("unknown audit or production layout changed")
+    fields = dict(token.split("=") for token in lines[0].split()[2:])
+    return dict(layout="absent", **{key: shadow.replay.uint(fields[key]) for key in (
+        "real_header_verified_format", "real_path_id_valid", "real_profile_format_valid",
+        "real_qualified", "real_stale_timestamp", "final")})
+
+
+def candidates(archive, slots, now, *, collect_missing=False):
+    trigger = collector.timer_epoch()
+    audit, journal = source.read_latest()
+    cycle = collector.natural_cycle(trigger, audit, journal)
+    day = datetime.fromtimestamp(now, shadow.LOCAL).date()
+    if (not 0 <= now - audit.exit < shadow.DAY
+            or datetime.fromtimestamp(trigger, shadow.LOCAL).date() != day):
+        raise ValueError("waiting for today's cycle")
+    history = collector.verified_history(archive, now)
+    # The last pre-inventory invocation can seed diagnostics only, never a receipt.
+    if not history and cycle == "20261212-193224":
+        reader = runpy.run_path(str(TOOLS / "replay-midrange-supply.py"))["read_journal"]
+        _, samples = reader(journal, audit.report_rows, day, {day: set()}, audit=audit)
+        rows = [dict(ip=str(source.project_ip(str(s.ip))), minimum=float(s.minimum),
+                     formal=s.formal == "1", epoch=audit.start)
+                for s in samples if s.transfer == "complete" and s.minimum >= 2
+                and str(s.ip) not in slots.values()]
+        return cycle, "journal_only", rows
+    if (collect_missing and now-audit.exit < shadow.replay.TTL
+            and (not history or history[-1][0]["receipt"]["cycle"] != cycle)):
+        collector.collect(archive)
+        history = collector.verified_history(archive, int(time.time()))
+    if not history:
+        raise ValueError("no delivery")
+    item, latest = history[-1]
+    if (item["receipt"]["cycle"], item["triggered"], item["invocation"], item["start"],
+            item["exit"], item["rows"], item["exported"]) != (
+            cycle, trigger, audit.invocation, audit.start, audit.exit, audit.report_rows, audit.export_rows):
+        raise ValueError("missing current receipt")
+    formal = {r["candidate_ip"] for r in csv.DictReader(io.StringIO(latest["formal"]), delimiter="\t")}
+    pool = shadow.pool([p["inventory"] for _, p in history], slots, now)
+    return cycle, "inventory", [dict(ip=r["ip"], minimum=r["minimum"], formal=r["ip"] in formal,
+                                     epoch=now-r["age_s"]) for r in pool["retained"]]
+
+
+def previous_runs(state, now):
+    attempts = []
+    for path in state.glob("attempt-*.json"):
+        entry = json.loads(inv.bounded(path))
+        key = entry["start"] // 1800
+        if path.name != f"attempt-{key}.json":
+            raise ValueError("rotation identity mismatch")
+        if now - entry["start"] > 5*shadow.DAY:
+            continue
+        attempt = dict(start=entry["start"], ip=entry["ip"], status="unconfirmed")
+        record = state / f"result-{key}.json"
+        if record.exists():
+            report = json.loads(inv.bounded(record))
+            if (any(report[k] != entry[k] for k in ("start", "ip", "cycle", "source"))
+                    or report["mode"] != "isolated" or report["production_samples"] != 0):
+                raise ValueError("mismatched retest result")
+            attempt["status"] = report["status"]
+            if report["status"] == "isolated_complete":
+                samples = report["samples"]
+                if (tuple(s["role"] for s in samples) != ORDER
+                        or any(s["peer"] != (entry["ip"] if s["role"] == "candidate" else entry["slots"]["auto"])
+                               or s["received"] != 20971520 or s["http"] != 200 or s["sha256"] != shadow.BODY
+                               for s in samples)):
+                    raise ValueError("inconsistent isolated evidence")
+                attempt["floor"] = min(s["MiBps"] for s in samples if s["role"] == "candidate")
+        attempts.append(attempt)
+    return attempts
+
+
+def queue(rows, attempts, now):
+    last = {}
+    for attempt in attempts:
+        stamp = attempt["start"]
+        if type(stamp) is not int or stamp > now:
+            raise ValueError("invalid rotation clock")
+        ip = str(source.project_ip(attempt["ip"]))
+        if ip not in last or last[ip]["start"] < stamp:
+            last[ip] = attempt
+    if any(now - a["start"] < 1800 for a in attempts):
+        return []
+    def due(row):
+        prior = last.get(row["ip"], {})
+        delay = 1800 if prior.get("status") in ("busy", "budget") else 6*3600
+        return 0 <= now-row["epoch"] <= 2*shadow.DAY-300 and now-prior.get("start", 0) >= delay
+
+    def priority(row):
+        prior = last.get(row["ip"], {})
+        previous = prior.get("start", 0)
+        today = (now+28800)//shadow.DAY
+        carry = prior.get("floor", 0) >= 3.5 and (previous+28800)//shadow.DAY == today-1
+        # Reserve alternate time slots for discovery, even with a full carry-over queue.
+        revisit = datetime.fromtimestamp(now, shadow.LOCAL).hour % 2 == 0
+        return (not (revisit and carry), bool(previous), -prior.get("floor", 0),
+                row["minimum"] < 3.5, row["formal"], -row["minimum"], previous, row["ip"])
+    return sorted(filter(due, rows), key=priority)
+
+
+def wire(ip):
+    ip = str(source.project_ip(ip))
+    # Reuse the release script's exact locked reservation, without sourcing its CLI.
+    probe = (TOOLS / "vm36-paired-probe.sh").read_text(encoding="utf8")
+    budget, = re.findall(r"^reserve_pair_budget\(\) \(\n.*?^\)$", probe, re.M | re.S)
+    drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
+    return (f"""set -eu
+[ "$(sha256sum </root/cf-dns-speedup/router-candidate-gate.sh | cut -d' ' -f1)" = {GATE} ] || exit 1
+rc=0
+bash -s -- {ip} --measure-retest <<'CFIP_RETEST' 2>&1 || rc=$?
+{budget}
+{drill}
+CFIP_RETEST
+echo DRILL_RC=$rc
+""").encode()
+
+
+def parse(lines, incumbent, candidate, start, end):
+    receipt = (f"VM36_PROFILE_DRILL=PASS auto_A_record={incumbent} candidate={candidate} parsed=3 "
+               "malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 "
+               "live_pid_unchanged=1 production_candidate_samples=0 timing=retest_v1")
+    if (lines[-2:] != [receipt, "DRILL_RC=0"] or lines.count("RETEST_RESERVED=83886080") != 1
+            or incumbent == candidate or not 0 <= end-start <= 350):
+        raise ValueError("invalid receipt")
+    samples = []
+    last_end = start-5
+    for role, line in zip(ORDER, (s for s in lines if s.startswith("sample=")), strict=True):
+        expected = candidate if role == "candidate" else incumbent
+        match = re.fullmatch(
+            rf"sample=(\d{{10}}) mode=isolated_fixed_{role} peer={re.escape(expected)}:443 local=redacted "
+            rf"http=200 bytes=20971520 elapsed=(\d{{1,2}}\.\d{{6}}) MiBps=(\d+\.\d{{3}}) "
+            rf"body_sha256={shadow.BODY} byte_check=consistent byte_frames=(\d+) edge_reply_bytes=(\d+)", line)
+        if not match:
+            raise ValueError("missing independent byte or peer evidence")
+        epoch, elapsed, speed = int(match[1]), float(match[2]), float(match[3])
+        if (epoch < last_end or not 0 < elapsed <= 35 or epoch + elapsed > end + 5
+                or abs(20/elapsed-speed) > .000501 or int(match[4]) < 2
+                or not 20971520 <= int(match[5]) <= 26214400):
+            raise ValueError("invalid measurement")
+        last_end = epoch + int(elapsed)
+        samples.append(dict(epoch=epoch, role=role, peer=expected, seconds=elapsed, MiBps=speed,
+                            http=200, received=20971520, sha256=shadow.BODY, frames=int(match[4]),
+                            reply_bytes=int(match[5])))
+    if any(samples[i+1]["epoch"]+samples[i+1]["seconds"]-samples[i]["epoch"] > 120 for i in (0, 2)):
+        raise ValueError("outside pair window")
+    return samples
+
+
+def run(execute):
+    archive, state = HOME / "inventory", HOME / "rotation"
+    if not archive.is_dir() or archive.is_symlink() or state.is_symlink():
+        raise ValueError("private archive unavailable")
+    production = production_status()
+    _, stamp, occupied = source.read_live_slots()
+    slots = {k: str(v) for k, v in occupied.items()}
+    cycle, origin, rows = candidates(archive, slots, stamp, collect_missing=execute)
+    now = int(time.time())
+    if not -5 <= now-stamp <= 90:
+        raise ValueError("stale VM36 clock")
+    attempts = previous_runs(state, now)
+    pending = queue(rows, attempts, now)
+    days = {}
+    for a in attempts:
+        if a.get("floor", 0) >= 3.5:
+            days.setdefault(a["ip"], set()).add((a["start"]+28800)//shadow.DAY)
+    result = dict(cycle=cycle, source=origin, retained=len(rows), pending=len(pending), production=production,
+                  isolated_multi_day=sum(len(dates) >= 2 for dates in days.values()),
+                  production_samples=0, mode="isolated", status="plan" if pending else "skip")
+    if not pending or production["final"] >= 3:
+        result["status"] = "skip"
+        return result
+    ip = pending[0]["ip"]
+    result.update(ip=ip, incumbent=slots["auto"])
+    if not execute:
+        return result
+    payload = wire(ip)
+    state.mkdir(mode=0o700, exist_ok=True)
+    # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
+    key = now // 1800
+    intent = dict(start=now, ip=ip, cycle=cycle, source=origin, script=inv.digest(payload), slots=slots)
+    inv.save(state / f"attempt-{key}.json", intent)
+    result.update(start=now, status="transport_unknown")
+    try:
+        raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=350)
+        lines = raw.decode().splitlines()
+        result.update(response_sha256=inv.digest(raw), end=int(time.time()), status="rejected",
+                      complete_legs=sum(line.startswith("sample=") for line in lines))
+        for message, reason in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
+                                ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
+            if any(message in line for line in lines):
+                result["status"] = reason
+                break
+        else:
+            result["samples"] = parse(lines, slots["auto"], ip, now, result["end"])
+            result["status"] = "isolated_complete"
+    finally:
+        inv.save(state / f"result-{key}.json", result)
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="execute at most one isolated ABBA group")
+    try:
+        report = run(parser.parse_args().once)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
+        raise SystemExit(f"CFIP_ROTATION=BLOCKED ({type(exc).__name__})") from None
+    print(json.dumps(report, sort_keys=True))
+    if report["status"] not in {"plan", "skip", "busy", "budget", "isolated_complete"}:
+        raise SystemExit(1)

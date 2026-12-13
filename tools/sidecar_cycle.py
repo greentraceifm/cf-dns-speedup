@@ -35,7 +35,7 @@ class CycleAudit:
     export_rows: int
 
 
-def _read_bytes(command):
+def _read_bytes(command, *, timeout=90, payload=None):
     ssh = Path.home() / ".ssh"
     args = ["ssh.exe", "-F", "NUL", "-T", "-i", str(ssh / "openclaw_ubuntu_20261003"),
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
@@ -44,7 +44,8 @@ def _read_bytes(command):
             "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
             "-o", "ConnectTimeout=10", HOP, command]
     try:
-        data = subprocess.check_output(args, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        stream = {"stdin": subprocess.DEVNULL} if payload is None else {"input": payload}
+        data = subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=timeout, **stream)
     except (OSError, subprocess.SubprocessError):
         raise ValueError("fixed maintenance read failed or timed out") from None
     if len(data) > 1024 * 1024:

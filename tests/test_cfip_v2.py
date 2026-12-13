@@ -10,6 +10,7 @@ from test_replay_emergency_decision import NOW, PROFILE, cycle, pair, streak
 import cfip_v2_shadow as v2
 import cfip_retest as retest
 import collect_cfip_inventory as collector
+import cfip_rotation as rotation
 import audit_vm36_reserve as reserve_audit
 from cfip_v2_shadow import inventory as inv
 
@@ -264,6 +265,24 @@ class TestV2(unittest.TestCase):
             self.natural_fixture(stamp+3600)
         self.assertFalse(list(self.path.glob("*.json")))
 
+    def test_rotation_only_uses_matching_current_receipt(self):
+        stamp = 1797103944
+        for day in range(5):
+            now = stamp + day * 86400
+            result = self.natural_fixture(now)
+        self.assertEqual(len(collector.verified_history(self.path, now+30)), 5)
+        self.assertEqual(len(collector.consecutive(self.path, now+30)), 3)
+        audit = collector.source.CycleAudit(result["invocation"], now-2, now+1, 1, 1)
+        with (patch.object(collector, "timer_epoch", return_value=now-2),
+              patch.object(collector.source, "read_latest", return_value=(audit, [])),
+              patch.object(collector, "natural_cycle", return_value=result["receipt"]["cycle"])):
+            _, origin, rows = rotation.candidates(self.path, SLOTS, now+30)
+            self.assertEqual((origin, len(rows)), ("inventory", 1))
+            self.assertFalse(rotation.candidates(self.path, dict(SLOTS, auto=rows[0]["ip"]), now+30)[2])
+            (self.path / f"receipt-{result['receipt']['cycle']}.json").unlink()
+            with self.assertRaisesRegex(ValueError, "missing current receipt"):
+                rotation.candidates(self.path, SLOTS, now+30)
+
     def test_package_atomic_receive(self):
         m = self.delivery_fixture()
         source = self.path / "package"
@@ -350,6 +369,13 @@ class TestV2(unittest.TestCase):
             decision = v2.compare(pool, SLOTS, NOW, pairs, history, PROFILE)["v2"]
             self.assertEqual(set(v2.pool([m], SLOTS, NOW, decision["high"])["hot"]), set(ips))
 
+    def test_old_incumbent_cannot_promote_hot(self):
+        pool = v2.pool([self.manifest([7])], SLOTS, NOW)
+        rows = pair("old", NOW, IP, "7", current="192.0.2.99")
+        history = [cycle(day, IP, "7") for day in (NOW-86400, NOW)]
+        decision = v2.compare(pool, SLOTS, NOW, rows, history, PROFILE)["v2"]
+        self.assertFalse(decision["high"])
+
     def test_shared_upstream_and_other_slot(self):
         pool = v2.pool([self.manifest([4])], SLOTS, NOW)
         rows = streak(ip=IP, current=SLOTS["auto3"])
@@ -412,7 +438,8 @@ class TestV2(unittest.TestCase):
         for i, row in enumerate(rows):
             row.update(outbound_local=f"192.0.2.33:{12000+i}")
         v2.verify_connections(rows, observer(rows))
-        for change in (dict(generation_after="pid-2"), dict(established=[]), dict(info=[]),
+        for change in (dict(generation_after="pid-2"), dict(generation="pid-2", generation_after="pid-2"),
+                       dict(established=[]), dict(info=[]),
                        dict(caller_port=31003), dict(task_id="other")):
             binding = observer(rows)
             binding["connections"][rows[1]["connection_id"]].update(change)

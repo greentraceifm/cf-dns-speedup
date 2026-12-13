@@ -83,14 +83,14 @@ def collect(archive):
     return evidence
 
 
-def consecutive(archive, now):
+def verified_history(archive, now, days_back=5):
     days = {}
     invocations = set()
     for path in archive.glob("receipt-????????-??????.json"):
         item = json.loads(inv.bounded(path))
         r = item["receipt"]
         day = datetime.fromtimestamp(item["triggered"], shadow.LOCAL).date()
-        if not 0 <= (datetime.fromtimestamp(now, shadow.LOCAL).date() - day).days < 3:
+        if not 0 <= (datetime.fromtimestamp(now, shadow.LOCAL).date() - day).days < days_back:
             continue
         if (not re.fullmatch(r"[0-9]{8}-[0-9]{6}", r["cycle"]) or path.name != f"receipt-{r['cycle']}.json"
                 or day in days or not re.fullmatch("[0-9a-f]{32}", item["invocation"])
@@ -106,9 +106,13 @@ def consecutive(archive, now):
                 or len(package["formal"].splitlines()) != item["exported"] + 1):
             raise ValueError("inconsistent archive")
         shadow.check_exports([m], r["received"], r["cycle"], package["formal"].encode(), package["reserve"].encode())
-        days[day] = r
+        days[day] = (item, package)
         invocations.add(item["invocation"])
-    receipts = [days[d] for d in sorted(days)]
+    return [days[d] for d in sorted(days)]
+
+
+def consecutive(archive, now):
+    receipts = [item["receipt"] for item, _ in verified_history(archive, now, 3)]
     if len(receipts) == 3:
         shadow.audit_daily_deliveries(archive, receipts, now)
     return receipts
