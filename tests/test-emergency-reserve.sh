@@ -58,7 +58,24 @@ cf_api() {
 occupied_result="$(emergency_reserve_occupied_ips | sort)"
 [ "$occupied_result" = $'104.17.1.20\n104.17.1.21' ] || { echo "active Cloudflare slot lookup returned unexpected addresses" >&2; exit 1; }
 [ "$(wc -l < "$CF_API_TEST_LOG")" -eq 2 ] || { echo "reserve exclusion did not query every managed slot" >&2; exit 1; }
+LOG_FILE="$TMP_DIR/dns.log"
+cf_api() {
+  test "$1" = GET || return 99
+  printf 'get\n' >>"$TMP_DIR/attempts"
+  if [ "$(wc -l <"$TMP_DIR/attempts")" = 2 ]; then
+    printf '{"success":true,"result":[{"content":"104.17.1.21"}]}\n'
+    return 0
+  fi
+  printf '{"success":true,"result":[{"content":"104.17.1.99"}]}\n'
+  return 56
+}
+if (emergency_reserve_occupied_ips) >"$TMP_DIR/partial" 2>/dev/null; then exit 1; fi
+test "$(wc -l <"$TMP_DIR/attempts")" = 3
+test "$(cat "$TMP_DIR/partial")" = 104.17.1.21
 cf_api() { printf '{"success":false,"result":[]}\n'; }
+if (emergency_reserve_command) >/dev/null 2>&1; then exit 1; fi
+test ! -e "$EMERGENCY_RESERVE_HISTORY_FILE"
+test -z "$(find "$APP_DIR" -name 'emergency-reserve-occupied.tmp.*')"
 if (emergency_reserve_occupied_ips) >/dev/null 2>&1; then
   echo "reserve exclusion did not fail closed when Cloudflare GET failed" >&2
   exit 1

@@ -212,8 +212,13 @@ printf '%s  cfip_inventory.py\n' "$hash" >>"$approved"
 if MOCK_FAIL_INVENTORY_MOVE=1 deploy >"$tmp/error" 2>&1; then exit 1; fi
 grep -q '^CFIP_ROOT_CHANNEL_ROLLBACK=' "$tmp/error"
 test ! -e "$tmp/app/cfip_inventory.py"
+status_output=$(SSH_ORIGINAL_COMMAND='cfip-root-maintenance-v1 status' bash "$tmp/wrapper")
+grep -Fxq 'CFIP_ROOT_CHANNEL_DEPLOY_INVENTORY=supported' <<<"$status_output"
+grep -Fxq 'CFIP_INVENTORY_MODULE=absent' <<<"$status_output"
 deploy | grep -Fx 'CFIP_ROOT_CHANNEL_DEPLOY=PASS'
 cmp "$remote/cfip_inventory.py" "$tmp/app/cfip_inventory.py"
+status_output=$(SSH_ORIGINAL_COMMAND='cfip-root-maintenance-v1 status' bash "$tmp/wrapper")
+grep -Fxq "$hash  $tmp/app/cfip_inventory.py" <<<"$status_output"
 deploy | grep -Fx 'CFIP_ROOT_CHANNEL_DEPLOY=already_current'
 printf 'pass\n' >"$tmp/app/cfip_inventory.py"
 if MOCK_FAIL_INVENTORY_MOVE=1 deploy >"$tmp/error" 2>&1; then exit 1; fi

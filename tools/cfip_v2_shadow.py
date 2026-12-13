@@ -89,6 +89,29 @@ def receive(path, expected, archive, now):
     return manifest
 
 
+def audit_daily_deliveries(archive, receipts, now):
+    """Compare the last three independent timer receipts with archived packages."""
+    if not isinstance(receipts, list) or len(receipts) != 3:
+        raise ValueError("three timer receipts required")
+    today = datetime.fromtimestamp(now, LOCAL).date()
+    cycles = []
+    for offset, receipt in zip((2, 1, 0), receipts):
+        if (not isinstance(receipt, dict) or set(receipt) != {"cycle", "received", "sha256", "trigger"}
+                or receipt["trigger"] != "cfip-sidecar.timer" or type(receipt["received"]) is not int
+                or not re.fullmatch(r"[0-9]{8}-[0-9]{6}", receipt["cycle"])):
+            raise ValueError("invalid timer receipt")
+        cycle = receipt["cycle"]
+        raw, package = read_package(archive / f"delivery-{cycle}.json")
+        m = package["inventory"]
+        received = receipt["received"]
+        if (received > now or inventory.digest(raw) != receipt["sha256"] or not m["count"]
+                or datetime.fromtimestamp(m["started"], LOCAL).date() != today - timedelta(days=offset)):
+            raise ValueError("missing or conflicting daily delivery")
+        check_exports([m], received, cycle, package["formal"].encode(), package["reserve"].encode())
+        cycles.append(cycle)
+    return cycles
+
+
 def verify_connections(rows, trust):
     # Replay the exact verifier exercised by the native and full-system
     # fixtures. Only sanitized, bounded observation windows belong here.
@@ -314,6 +337,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", nargs="*", type=Path)
     parser.add_argument("--receive", nargs=3, metavar=("PACKAGE", "EXPECTED_CYCLE", "ARCHIVE"))
+    parser.add_argument("--daily-receipts", type=Path, help="Independent timer receipts for --receive")
     parser.add_argument("--slots", required=True, type=Path, help="JSON mapping auto through auto4")
     parser.add_argument("--as-of", type=replay.uint, required=True)
     parser.add_argument("--target", choices=replay.slot_names("auto"), default="auto")
@@ -324,6 +348,9 @@ def main():
     slots = json.loads(inventory.bounded(args.slots))
     manifests = [history_manifest(path) for path in args.inventory]
     delivered = None
+    daily = []
+    if args.daily_receipts and not args.receive:
+        parser.error("--daily-receipts requires --receive")
     if args.receive:
         if args.delivery:
             parser.error("choose one delivery source")
@@ -332,6 +359,10 @@ def main():
             parser.error("only older history may accompany a package")
         manifests.append(receive(Path(package), expected, Path(archive), now))
         delivered = expected
+        if args.daily_receipts:
+            daily = audit_daily_deliveries(Path(archive), json.loads(inventory.bounded(args.daily_receipts)), now)
+            if daily[-1] != expected:
+                parser.error("receipts do not cover latest delivery")
     if not manifests:
         parser.error("missing inventory")
     result = pool(manifests, slots, now)
@@ -348,7 +379,7 @@ def main():
         result = pool(manifests, slots, now, decisions["v2"]["high"])
     strategies = strategy_report(result, rows, now, decisions.get("v2", {}).get("high", []), args.target)
     print(json.dumps(dict(mode="offline_only", apply=False, inventory=result, decisions=decisions,
-                          delivered_cycle=delivered, strategies=strategies,
+                          delivered_cycle=delivered, audited_daily_cycles=daily, strategies=strategies,
                           budget=day_budget(len(result["hot"]))), sort_keys=True))
 
 

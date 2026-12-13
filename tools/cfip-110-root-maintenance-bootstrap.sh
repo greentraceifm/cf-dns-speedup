@@ -289,6 +289,14 @@ case ${SSH_ORIGINAL_COMMAND:-} in
   'cfip-root-maintenance-v1 status')
     check_files; printf 'CFIP_ROOT_CHANNEL=active\nCFIP_ROOT_CHANNEL_UID=%s\n' "$(id -u)"
     printf 'CFIP_ROOT_CHANNEL_DEPLOY_READER=supported\n'
+    printf 'CFIP_ROOT_CHANNEL_DEPLOY_INVENTORY=supported\n'
+    if [[ -e $APP/cfip_inventory.py || -L $APP/cfip_inventory.py ]]; then
+      [[ -f $APP/cfip_inventory.py && -x $APP/cfip_inventory.py ]] || die unexpected_inventory
+      protected "$APP/cfip_inventory.py"
+      sha256sum "$APP/cfip_inventory.py"
+    else
+      printf 'CFIP_INVENTORY_MODULE=absent\n'
+    fi
     sha256sum "$0" "$APP/${files[0]}" "$APP/${files[1]}"
     systemctl show -p ActiveState -p Result -p ExecMainStatus cfip-sidecar.service
     systemctl show -p ActiveState -p UnitFileState cfip-sidecar.timer ;;

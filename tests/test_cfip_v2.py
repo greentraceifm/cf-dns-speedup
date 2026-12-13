@@ -153,13 +153,32 @@ class TestV2(unittest.TestCase):
         with self.assertRaises(ValueError):
             v2.pool([old], dict(SLOTS, auto=SLOTS["auto1"]), NOW)
 
-    def delivery_fixture(self):
+    def delivery_fixture(self, now=NOW):
         spec = v2.runpy.run_path(str(Path(inv.__file__).with_name("export-candidates.py")))
         row = dict.fromkeys(spec["EXPORT_FIELDS"], "1")
-        row.update(schema_version=spec["SCHEMA_VERSION"], exported_epoch=NOW, candidate_ip=IP)
+        row.update(schema_version=spec["SCHEMA_VERSION"], exported_epoch=now, candidate_ip=IP)
         write_table(self.formal, spec["EXPORT_FIELDS"], [row])
         write_table(self.reserve, inv.reserve["EXPORT_FIELDS"], [])
-        return self.manifest([4])
+        return self.manifest([4], now)
+
+    def test_daily_delivery_receipts(self):
+        receipts = []
+        for offset in (2, 1, 0):
+            stamp = NOW - offset * v2.DAY
+            m = self.delivery_fixture(stamp)
+            path = self.path / f"delivery-{m['cycle']}.json"
+            inv.save(path, inv.bundle(m, self.formal, self.reserve, stamp))
+            receipts.append(dict(trigger="cfip-sidecar.timer", cycle=m["cycle"],
+                                 received=stamp, sha256=inv.digest(path.read_bytes())))
+        audit = v2.audit_daily_deliveries
+        self.assertEqual(audit(self.path, receipts, NOW), [r["cycle"] for r in receipts])
+        for bad in (receipts[:2], [receipts[0]] * 3, receipts[::-1]):
+            with self.assertRaises(ValueError):
+                audit(self.path, bad, NOW)
+        for change in (dict(trigger="manual"), dict(sha256="0"*64),
+                       dict(received=receipts[0]["received"]+21601)):
+            with self.assertRaises(ValueError):
+                audit(self.path, [dict(receipts[0], **change), *receipts[1:]], NOW)
 
     def test_latest_delivery_never_falls_back(self):
         m = self.delivery_fixture()

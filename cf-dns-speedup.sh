@@ -1470,19 +1470,34 @@ emergency_reserve_occupied_ips() {
   require_cloudflare_config
   command -v jq >/dev/null 2>&1 || die "emergency reserve requires jq for Cloudflare DNS exclusion"
   [ "$IP_VERSION" != "ipv6" ] || die "emergency reserve currently supports only Cloudflare IPv4 candidates"
-  local names name api response records ip
+  local names name api response records ip rc retry_used=0
   names="$CF_RECORD_NAMES"
   [ -n "$names" ] || names="$CF_RECORD_NAME"
   [ -n "$names" ] || die "emergency reserve requires CF_RECORD_NAME or CF_RECORD_NAMES"
   for name in $names; do
     api="https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$name"
-    response="$(cf_api GET "$api" 2>/dev/null || true)"
-    echo "$response" | jq -e '.success == true' >/dev/null 2>&1 \
-      || die "emergency reserve cannot verify active DNS slots from Cloudflare"
-    records="$(echo "$response" | jq -r '.result[]?.content // empty')"
-    [ -n "$records" ] || die "emergency reserve found no active DNS address for a managed slot"
+    # Share one retry across all slots. Never parse a partial response on curl error.
+    if response="$(cf_api GET "$api" 2>/dev/null)"; then
+      :
+    else
+      rc=$?
+      case "$retry_used:$rc" in
+        0:6|0:7|0:18|0:28|0:52|0:55|0:56)
+          retry_used=1
+          log "emergency reserve DNS transport retry rc=$rc" >&2
+          sleep 1
+          response="$(cf_api GET "$api" 2>/dev/null)" \
+            || die "emergency reserve DNS transport failed rc=$?" >&2
+          ;;
+        *) die "emergency reserve DNS transport failed rc=$rc" >&2 ;;
+      esac
+    fi
+    printf '%s\n' "$response" | jq -e -s 'length == 1 and .[0].success == true and (.[0].result | type == "array")' >/dev/null 2>&1 \
+      || die "emergency reserve cannot verify active DNS slots from Cloudflare" >&2
+    records="$(printf '%s\n' "$response" | jq -r '.result[]?.content // empty')"
+    [ -n "$records" ] || die "emergency reserve found no active DNS address for a managed slot" >&2
     while IFS= read -r ip; do
-      is_valid_ipv4 "$ip" || die "emergency reserve received an invalid active DNS address"
+      is_valid_ipv4 "$ip" || die "emergency reserve received an invalid active DNS address" >&2
       printf '%s\n' "$ip"
     done <<EOF
 $records
@@ -1568,7 +1583,10 @@ emergency_reserve_command() {
   mkdir -p "$APP_DIR"
   now="$(date +%s)"
   occupied_tmp="$APP_DIR/emergency-reserve-occupied.tmp.$$"
-  emergency_reserve_occupied_ips | sort -u > "$occupied_tmp"
+  if ! (set -o pipefail; emergency_reserve_occupied_ips | sort -u > "$occupied_tmp"); then
+    rm -f "$occupied_tmp"
+    die "emergency reserve DNS exclusion incomplete"
+  fi
   if [ ! -e "$EMERGENCY_RESERVE_HISTORY_FILE" ]; then
     printf 'observed_at\tcandidate_ip\tsource_export_epoch\tmin_MBps\tavg_MBps\thttp1\thttp2\tstatus\treason\n' > "$EMERGENCY_RESERVE_HISTORY_FILE"
     chmod 600 "$EMERGENCY_RESERVE_HISTORY_FILE"

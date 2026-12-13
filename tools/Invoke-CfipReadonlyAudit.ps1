@@ -72,6 +72,22 @@ set -eu
 umask 077
 APP=/root/cf-dns-speedup
 printf 'VM36_TIME='; date '+%F %T %z'
+if [ -f "$APP/run.log" ] && [ ! -L "$APP/run.log" ]; then
+    awk -v day="$(date +%F)" '$1==day && $2 ~ /^04:[345][0-9]:[0-5][0-9]$/ {
+        reason="unknown"
+        if (/DNS transport retry rc=[0-9]+$/) reason="dns_retry"
+        else if (/DNS transport failed rc=[0-9]+$/) reason="dns_transport_failed"
+        else if (/cannot verify active DNS slots from Cloudflare/) reason="dns_read_failed"
+        else if (/found no active DNS address/) reason="dns_empty"
+        else if (/received an invalid active DNS address/) reason="dns_invalid"
+        else if (/reserve source/) reason="source"
+        else if (/emergency reserve.*DNS/) reason="dns"
+        else if (/emergency reserve/) reason="configuration"
+        else if (/Cloudflare/) reason="api"
+        else if (/flock|锁/) reason="lock"
+        if (reason!="unknown") print "IMPORT_WINDOW_EVENT=" $2, reason
+    }' "$APP/run.log" | tail -15
+fi
 # BEGIN VM36 SUMMARY
 export LC_ALL=C
 printf 'DEPLOYED_SCRIPT_HASHES_BEGIN\n'
