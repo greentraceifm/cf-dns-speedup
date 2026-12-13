@@ -9,6 +9,7 @@ from unittest.mock import patch
 from test_replay_emergency_decision import NOW, PROFILE, cycle, pair, streak
 import cfip_v2_shadow as v2
 import cfip_retest as retest
+import collect_cfip_inventory as collector
 from cfip_v2_shadow import inventory as inv
 
 
@@ -194,6 +195,53 @@ class TestV2(unittest.TestCase):
         (self.path / "sidecar-observation-20990101-000000.tsv").touch()
         with self.assertRaises(ValueError):
             inv.latest_delivery(self.path, NOW)
+
+    def natural_fixture(self, stamp, **overrides):
+        from datetime import timezone
+        m = self.delivery_fixture(stamp)
+        utc = datetime.fromtimestamp(stamp, timezone.utc)
+        cycle = utc.strftime("%Y%m%d-%H%M%S")
+        row = m["rows"][0]
+        row["observed_at"] = utc.strftime("%Y-%m-%d %H:%M:%S")
+        m.update(offset_seconds=0, cycle=cycle)
+        del m["sha256"]
+        m["sha256"] = inv.digest(inv.encode(m))
+        body = inv.encode(inv.bundle(m, self.formal, self.reserve, stamp)) + b"\n"
+        audit = collector.source.CycleAudit(f"{stamp:032x}", stamp-2, stamp+1, 1, 1)
+        journal = [f"observation complete: report=/var/lib/cfip-sidecar/observations/"
+                   f"sidecar-observation-{cycle}.tsv; no DNS or champion-pool update was attempted"]
+        status = dict(InvocationID=audit.invocation, ExecMainStartTimestamp=f"@{stamp-2}",
+                      ExecMainExitTimestamp=f"@{stamp+1}")
+        with (patch.object(collector, "timer_epoch", side_effect=[stamp-2, overrides.get("after", stamp-2)]),
+              patch.object(collector.source, "read_latest", return_value=(audit, journal)),
+              patch.object(collector.source, "_status", return_value=status),
+              patch.object(collector.source, "_read_bytes", return_value=overrides.get("raw", body)),
+              patch.object(collector.time, "time", return_value=overrides.get("now", stamp+10))):
+            return collector.collect(self.path)
+
+    def test_natural_receipts(self):
+        stamp = 1797103944
+        for day in range(3):
+            now = stamp+86400*day
+            evidence = self.natural_fixture(now)
+            self.assertEqual(evidence, self.natural_fixture(now, now=now+20))
+            self.assertEqual(len(collector.consecutive(self.path, now+30)), day+1)
+        receipt = self.path / f"receipt-{evidence['receipt']['cycle']}.json"
+        evidence["triggered"] -= 120
+        receipt.write_bytes(inv.encode(evidence))
+        with self.assertRaises(ValueError):
+            collector.consecutive(self.path, now+30)
+        with self.assertRaises(ValueError):
+            self.natural_fixture(now)
+
+    def test_natural_rejects_before_archive(self):
+        stamp = 1797103944
+        for change in (dict(raw=b"partial"), dict(after=stamp+100), dict(now=stamp+21601)):
+            with self.assertRaises(ValueError):
+                self.natural_fixture(stamp, **change)
+        with self.assertRaises(ValueError):
+            self.natural_fixture(stamp+3600)
+        self.assertFalse(list(self.path.glob("*.json")))
 
     def test_package_atomic_receive(self):
         m = self.delivery_fixture()

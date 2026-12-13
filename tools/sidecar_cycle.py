@@ -35,7 +35,7 @@ class CycleAudit:
     export_rows: int
 
 
-def _read(command):
+def _read_bytes(command):
     ssh = Path.home() / ".ssh"
     args = ["ssh.exe", "-F", "NUL", "-T", "-i", str(ssh / "openclaw_ubuntu_20261003"),
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
@@ -49,7 +49,11 @@ def _read(command):
         raise ValueError("fixed maintenance read failed or timed out") from None
     if len(data) > 1024 * 1024:
         raise ValueError("oversized maintenance response")
-    return data.decode("utf-8", errors="replace").splitlines()
+    return data
+
+
+def _read(command):
+    return _read_bytes(command).decode("utf-8", errors="replace").splitlines()
 
 
 def read_live_slots():
