@@ -194,5 +194,10 @@ class RetentionBaselineSelection(BaselineSelection):
         self.enterContext(patch.object(deploy, "RETENTION_SHA256", deploy.SYNC_SHA256))
 
 
+class ReserveBaselineSelection(RetentionBaselineSelection):
+    baseline = deploy.RESERVE_BASE
+    pin_field = "RESERVE_OLD"
+
+
 if __name__ == "__main__":
     unittest.main()
