@@ -32,13 +32,21 @@ case "${1:-}" in
     [ "$#" -eq 1 ] || exit 64
     command='cfip-root-maintenance-v1 deploy-reader'
     ;;
+  --upgrade-signed)
+    [ "$#" -eq 1 ] || exit 64
+    command='cfip-root-maintenance-v1 upgrade-signed'
+    ;;
+  --read-inventory|--enable-inventory|--disable-inventory)
+    [ "$#" -eq 1 ] || exit 64
+    command="cfip-root-maintenance-v1 ${1#--}"
+    ;;
   *)
-    printf 'Usage: %s --status | --self-test | --deploy-sidecar | --deploy-reader\n' "$0" >&2
+    printf 'Usage: %s --status | --self-test | --deploy-sidecar | --deploy-reader | --upgrade-signed | --read-inventory | --enable-inventory | --disable-inventory\n' "$0" >&2
     exit 64
     ;;
 esac
 
-exec /usr/bin/ssh -F /dev/null -T \
+exec /usr/bin/ssh -F /dev/null -T -n \
   -i "$KEY" \
   -o IdentitiesOnly=yes \
   -o IdentityAgent=none \

@@ -3,7 +3,11 @@ param(
     [Parameter(ParameterSetName='Status')][switch]$Status,
     [Parameter(Mandatory, ParameterSetName='SelfTest')][switch]$SelfTest,
     [Parameter(Mandatory, ParameterSetName='Deploy')][switch]$DeploySidecar,
-    [Parameter(Mandatory, ParameterSetName='Reader')][switch]$DeployReader
+    [Parameter(Mandatory, ParameterSetName='Reader')][switch]$DeployReader,
+    [Parameter(Mandatory, ParameterSetName='ReadInventory')][switch]$ReadInventory,
+    [Parameter(Mandatory, ParameterSetName='EnableInventory')][switch]$EnableInventory,
+    [Parameter(Mandatory, ParameterSetName='DisableInventory')][switch]$DisableInventory,
+    [Parameter(Mandatory, ParameterSetName='Upgrade')][switch]$UpgradeSigned
 )
 
 $operation = switch ($PSCmdlet.ParameterSetName) {
@@ -11,6 +15,13 @@ $operation = switch ($PSCmdlet.ParameterSetName) {
     'SelfTest' { '--self-test' }
     'Deploy'   { '--deploy-sidecar' }
     'Reader'   { '--deploy-reader' }
+    'ReadInventory' { if (!$ReadInventory) { throw 'ReadInventory required' }; '--read-inventory' }
+    'EnableInventory' { if (!$EnableInventory) { throw 'EnableInventory required' }; '--enable-inventory' }
+    'DisableInventory' { if (!$DisableInventory) { throw 'DisableInventory required' }; '--disable-inventory' }
+    'Upgrade'  {
+        if (-not $UpgradeSigned) { throw 'UpgradeSigned must be enabled' }
+        '--upgrade-signed'
+    }
 }
 $identity = Join-Path $env:USERPROFILE '.ssh\openclaw_ubuntu_20261003'
 $knownHosts = Join-Path $env:USERPROFILE '.ssh\known_hosts'
