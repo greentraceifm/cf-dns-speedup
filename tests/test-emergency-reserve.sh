@@ -36,7 +36,13 @@ export CFST_EMERGENCY_RESERVE_LIMIT
 
 . "$TMP_DIR/lib.sh"
 acquire_lock() { :; }
-if ! command -v jq >/dev/null; then
+if type -P jq >/dev/null; then
+  jq() {
+    # Match the router's jq build without Oniguruma.
+    if [[ ${!#} =~ (test|match|capture|sub|gsub|scan)[[:space:]]*\( ]]; then return 5; fi
+    command jq "$@"
+  }
+else
   jq() {
     case "$1" in
       -e) grep -q '"success":true' ;;
@@ -67,6 +73,11 @@ if type -P jq >/dev/null; then
     '{"success":true,"result":[{"name":"other","type":"A","content":"104.17.1.21"}]}' \
     '{"success":true,"result":[{"name":"auto","type":"AAAA","content":"104.17.1.21"}]}' \
     '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"},{}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21\n"}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21\n104.17.1.22"}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.\u000021"}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.256"}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.01"}]}' \
     '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"}],"result_info":{"total_count":2}}' \
     '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"}]}{}'; do
     if (CF_RECORD_NAMES=auto; emergency_reserve_occupied_ips) >/dev/null 2>&1; then exit 1; fi
