@@ -3,7 +3,7 @@ set -Eeuo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 base=$(mktemp -d)
 trap 'rm -rf "$base"' EXIT
-for mode in refused stopped pending unguarded lost_guard lost_restore disk_intent disk_confirm disk_archive pre_changed pre_other collision timeout bad_reply third_party other_slot newer stop_after restore_fail verify_fail restored_newer restore term killed report_fail success; do
+for mode in ttl proxy duplicate_id pre_version other_version refused stopped pending unguarded lost_guard lost_restore disk_intent disk_confirm disk_archive pre_changed pre_other collision timeout bad_reply third_party other_slot newer stop_after restore_fail verify_fail restored_newer restore term killed report_fail success; do
   export APP_DIR="$base/$mode"
   mkdir "$APP_DIR"
   rc=0
@@ -43,7 +43,19 @@ cf_request() {
   if [[ $1 == GET ]]; then
     slot=${2##*name=}
     ip=$(record_content "$APP_DIR/slots" "$slot")
-    jq -n --arg ip "$ip" --arg v "$version" --arg name "$slot" '{result:[{id:"rec3",name:$name,type:"A",content:$ip,modified_on:$v}]}' >"$3"
+    local v=before id="rec${slot#auto}" ttl=60 proxy=false
+    if [[ $slot == auto3 ]]; then v=$version; fi
+    if [[ $slot == auto1 ]]; then
+      case $mode in
+        ttl) ttl=300;;
+        proxy) proxy=true;;
+        duplicate_id) id=rec3;;
+        pre_version) if [[ $WRITE_PHASE == sending ]]; then v=new; fi;;
+        other_version) if [[ $WRITE_PHASE == confirmed ]]; then v=new; fi;;
+      esac
+    fi
+    jq -n --arg ip "$ip" --arg v "$v" --arg name "$slot" --arg id "$id" --argjson ttl "$ttl" --argjson proxy "$proxy" \
+      '{result:[{id:$id,name:$name,type:"A",content:$ip,modified_on:$v,ttl:$ttl,proxied:$proxy}]}' >"$3"
   else
     ip=$(jq -er .content "$4")
     echo "$ip" >>"$APP_DIR/requests"
@@ -55,7 +67,7 @@ cf_request() {
     if [[ $mode == restored_newer && $ip == "$ROLLBACK_CONTENT" ]]; then version=newer; fi
     [[ $mode != timeout ]] || return 1
     [[ $mode != bad_reply ]] || ip=192.0.2.99
-    jq -n --arg ip "$ip" '{result:{id:"rec3",name:"auto3",type:"A",content:$ip,modified_on:"after"}}' >"$3"
+    jq -n --arg ip "$ip" '{result:{id:"rec3",name:"auto3",type:"A",content:$ip,modified_on:"after",ttl:60,proxied:false}}' >"$3"
   fi
 }
 cf_get_record auto3 "$TMP_DIR/target-current.json"
@@ -91,6 +103,9 @@ SH
     fi
   }
   case $mode in
+    ttl|proxy|duplicate_id) check 1 0 rollback=not_required;;
+    pre_version) check 1 0 rollback=manual_review;;
+    other_version) check 1 1 rollback=ownership_unknown;;
     refused|stopped|pending|pre_changed|pre_other|unguarded|disk_intent) check 1 0 rollback=not_required;;
     lost_guard) check 1 0 rollback=manual_review;;
     disk_confirm) check 1 1 rollback=manual_review;;
@@ -105,7 +120,8 @@ SH
       grep -q 'unresolved DNS transaction' "$APP_DIR/restart"
       [[ $(wc -l <"$APP_DIR/requests") == 1 ]];;
     report_fail) check 1 1 rollback=manual_review;;
-    timeout|bad_reply) check 1 1 rollback=manual_review;;
+    timeout|bad_reply) check 1 1 rollback=manual_review
+      grep -q $'\tmanual_review\t' "$APP_DIR/sidecar-auto-sync-history.tsv";;
     third_party|other_slot|newer|stop_after) check 1 1 rollback=ownership_unknown;;
     restore_fail|verify_fail|restored_newer) check 1 2 rollback_failed;;
     restore|term)
@@ -119,7 +135,8 @@ SH
       [[ ! -e $APP_DIR/dns-write.pending ]];;
   esac
   case $mode in
-    refused|stopped|pre_changed|pre_other|collision|unguarded) ;;
+    ttl|proxy|duplicate_id|refused|stopped|pre_changed|pre_other|collision|unguarded)
+      [[ ! -e $APP_DIR/dns-write.pending ]];;
     restore|term|success)
       phases=$(cut -f2 "$APP_DIR/dns-write-history/test.tsv" | paste -sd, -)
       if [[ $mode == success ]]; then

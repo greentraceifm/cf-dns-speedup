@@ -1,5 +1,7 @@
 """CFIP V2 offline inventory, budget and decision replay. No network or apply mode."""
 import argparse
+import csv
+import io
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -20,6 +22,33 @@ LIMIT = 1024 * replay.MIB
 BODY = "ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3"
 OBJECT = "https://greentrace-speedtest.pages.dev/20mb.bin"
 V2 = dict(degraded_below="1", min_gain="1", min_ratio="3", include_midrange=1)
+FLOORS = {"A": 6.5, "B": 4.0, "C": 3.5}
+
+
+def check_delivery(manifests, now, expected_cycle, formal, reserve):
+    """The expected cycle comes from the independent collector status."""
+    latest = max(manifests, key=lambda m: m["started"])
+    cycle = inventory.verify(latest, now)
+    if cycle["cycle"] != expected_cycle or now - cycle["completed"] > replay.TTL:
+        raise ValueError("stale or missing latest inventory")
+    formal_spec = runpy.run_path(str(Path(inventory.__file__).with_name("export-candidates.py")))
+    for source, field, spec in (
+            (formal, "formal_sha256", formal_spec),
+            (reserve, "reserve_sha256", inventory.reserve)):
+        data = inventory.bounded(source)
+        if inventory.digest(data) != cycle[field]:
+            raise ValueError("mixed export cycles")
+        reader = csv.DictReader(io.StringIO(data.decode()), delimiter="\t")
+        if reader.fieldnames != spec["EXPORT_FIELDS"]:
+            raise ValueError("invalid export header")
+        rows = list(reader)
+        epochs = {replay.uint(r["exported_epoch"]) for r in rows}
+        if (len(rows) > spec["MAX_EXPORT_ROWS"] or (source == formal and not rows) or len(epochs) > 1
+                or len({r["candidate_ip"] for r in rows}) != len(rows)
+                or any(not cycle["started"] <= t <= cycle["completed"] for t in epochs)
+                or any(r["schema_version"] != spec["SCHEMA_VERSION"] or None in r or None in r.values() for r in rows)):
+            raise ValueError("empty formal or inconsistent delivery")
+    return cycle["cycle"]
 
 
 def verify_connections(rows, trust):
@@ -147,12 +176,15 @@ def pool(cycles, slots, now, high=()):
             if ip in high and ip in latest and age <= replay.TTL and floor >= Decimal("6.5"):
                 kind = "hot"
             ranked.append(dict(ip=ip, tier=inventory.grade(floor), kind=kind,
+                               screens=[key for key, minimum in FLOORS.items() if floor >= Decimal(str(minimum))],
                                success=len(passed) / len(history), minimum=float(floor),
                                average=float(sum(rates) / len(rates)), age_s=age,
                                days=len({datetime.fromtimestamp(r["epoch"], LOCAL).date() for r in passed})))
     fresh = {r["ip"] for r in ranked if r["ip"] in latest and r["age_s"] <= replay.TTL}
     ranked.sort(key=lambda r: (r["kind"] != "hot", r["ip"] not in fresh, -r["success"], -r["minimum"],
-                               -r["average"], r["age_s"], r["ip"]))
+                               -r["average"], r["age_s"], -r["days"], r["ip"]))
+    screens = {key: [r["ip"] for r in ranked if r["ip"] in fresh and key in r["screens"]]
+               for key in FLOORS}
     for r in ranked[25:]:
         rejected[r["ip"]] = "capacity"
     ranked = ranked[:25]
@@ -167,7 +199,8 @@ def pool(cycles, slots, now, high=()):
     retests = [r for r in ranked if r["ip"] not in available]
     new = [r for r in ranked if r["ip"] in available and r["ip"] not in hot]
     gained = [ip for ip in available if len(histories[ip]) == 1]
-    return dict(slots=slots, retained=ranked, hot=hot, excluded=rejected,
+    return dict(slots=slots, retained=ranked, hot=hot, excluded=rejected, screens=screens,
+                hot_shortfall=max(0, 3 - len(hot)), inventory_shortfall=max(0, 15 - len(available)),
                 fresh_before_capacity=sorted(fresh),
                 available=available, new_observations=gained,
                 retest=[r["ip"] for r in retests[:2] + new[:1]], observations=dict(reasons),
@@ -219,6 +252,26 @@ def compare(result, slots, now, rows, cycles, profile, target="auto"):
     return decisions
 
 
+def strategy_report(result, rows, now, high, target):
+    """Change only the inventory screen. Never grant hot status from speed alone."""
+    pairs, _ = replay.paired_history(rows, now, replay.Policy.load(V2).pair_window)
+    groups = {}
+    for key, ips in result["screens"].items():
+        attempts = [p for p in pairs if p.candidate in ips and p.current == result["slots"][target]
+                    and now - p.epoch <= replay.TTL]
+        valid = [p for p in attempts if p.valid]
+        rates = [float(p.candidate_rate) for p in valid]
+        tasks = {p.task for p in attempts}
+        qualified = set(ips).intersection(high)
+        groups[key] = dict(screen_floor=FLOORS[key], screened=len(ips),
+                           qualified=sorted(qualified), attempts=len(attempts),
+                           failed=len(attempts) - len(valid),
+                           minimum=min(rates, default=None),
+                           mean=sum(rates) / len(rates) if rates else None,
+                           paired_bytes=sum(replay.uint(r["bytes"]) for r in rows if r["task_id"] in tasks))
+    return groups
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", nargs="+", type=Path)
@@ -226,17 +279,27 @@ def main():
     parser.add_argument("--as-of", type=replay.uint, required=True)
     parser.add_argument("--target", choices=replay.slot_names("auto"), default="auto")
     parser.add_argument("--evidence", nargs=3, type=Path, metavar=("PAIRS", "CYCLES", "TRUST"))
+    parser.add_argument("--delivery", nargs=3, metavar=("EXPECTED_CYCLE", "FORMAL", "RESERVE"))
     args = parser.parse_args()
     now = args.as_of
     slots = json.loads(inventory.bounded(args.slots))
     manifests = [json.loads(inventory.bounded(path)) for path in args.inventory]
     result = pool(manifests, slots, now)
     decisions = {}
+    delivered = None
+    rows = []
+    if args.delivery:
+        cycle, formal, reserve = args.delivery
+        delivered = check_delivery(manifests, now, cycle, Path(formal), Path(reserve))
     if args.evidence:
+        if not delivered:
+            parser.error("--evidence requires --delivery from the same verified collection")
         rows, cycles, profile = load_evidence(*args.evidence, now)
         decisions = compare(result, slots, now, rows, cycles, profile, args.target)
         result = pool(manifests, slots, now, decisions["v2"]["high"])
+    strategies = strategy_report(result, rows, now, decisions.get("v2", {}).get("high", []), args.target)
     print(json.dumps(dict(mode="offline_only", apply=False, inventory=result, decisions=decisions,
+                          delivered_cycle=delivered, strategies=strategies,
                           budget=day_budget(len(result["hot"]))), sort_keys=True))
 
 

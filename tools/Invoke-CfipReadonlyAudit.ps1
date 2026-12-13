@@ -1,3 +1,4 @@
+param([switch]$DnsMetadataOnly)
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
@@ -50,6 +51,14 @@ function Invoke-OpenClawCommand {
         throw "OpenClaw command failed with exit code $exitCode. Stopped without credential fallback."
     }
     $result | ForEach-Object { Write-Output "$_" }
+}
+
+if ($DnsMetadataOnly) {
+    $audit = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'audit-cfip-records.sh'), $utf8)
+    $payload = [Convert]::ToBase64String($utf8.GetBytes($audit.Replace("`r", "")))
+    Invoke-OpenClawCommand "$vm36Tool --check"
+    Invoke-OpenClawCommand "printf '%s' '$payload' | base64 -d | $vm36Tool --stdin"
+    return
 }
 
 Write-Output '=== .110 fixed read-only audit ==='
@@ -210,7 +219,7 @@ printf 'APPLY_FLAGS_END\n'
         if (now<due) due-=86400
         if (!history_header || started<=0 || finished<started || finished>now || finished-started>1800) return "unverified_sync"
         if (started<due) return "stale"
-        if (terminal ~ /^(failed|failed_rolled_back|rollback_failed)$/) return "sync_failed"
+        if (terminal ~ /^(failed|failed_rolled_back|rollback_failed|manual_review)$/) return "sync_failed"
         if (!sync_status(terminal) ||
             !latest_header || latest_rows!=2 || latest!=history || previous>=started || newer_error) return "unverified_sync"
         if (!attempted) return "missing_attempt"
@@ -231,7 +240,7 @@ printf 'APPLY_FLAGS_END\n'
         verdict=correlate()
         print "SYNC_LATEST=" (latest_header && latest_rows==2 && summary!="" ? summary : "unavailable")
         if (history_header && finished>0 && started>0 && started<=finished &&
-            (sync_status(terminal) || terminal ~ /^(failed|failed_rolled_back|rollback_failed)$/))
+            (sync_status(terminal) || terminal ~ /^(failed|failed_rolled_back|rollback_failed|manual_review)$/))
             print "SYNC_HISTORY_LAST=" strftime("%Y-%m-%d %H:%M:%S",finished) " status=" terminal
         else print "SYNC_HISTORY_LAST=unavailable"
         print "SYNC_LOG_LAST=" (tail!="" ? tail : "unknown")

@@ -135,6 +135,40 @@ class TestV2(unittest.TestCase):
         with self.assertRaises(ValueError):
             v2.pool([old], dict(SLOTS, auto=SLOTS["auto1"]), NOW)
 
+    def test_delivery_binds_latest_and_both_exports(self):
+        spec = v2.runpy.run_path(str(Path(inv.__file__).with_name("export-candidates.py")))
+        row = dict.fromkeys(spec["EXPORT_FIELDS"], "1")
+        row.update(schema_version=spec["SCHEMA_VERSION"], exported_epoch=NOW, candidate_ip=IP)
+        write_table(self.formal, spec["EXPORT_FIELDS"], [row])
+        write_table(self.reserve, inv.reserve["EXPORT_FIELDS"], [])
+        m = self.manifest([4])
+        def check(expected=m["cycle"], now=NOW):
+            return v2.check_delivery([m], now, expected, self.formal, self.reserve)
+        self.assertEqual(check(), m["cycle"])
+        with self.assertRaises(ValueError):
+            check("later")
+        with self.assertRaises(ValueError):
+            check(now=NOW+21601)
+        self.reserve.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check()
+        write_table(self.formal, spec["EXPORT_FIELDS"], [])
+        m = self.manifest([4])
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_strategy_screens_never_grant_qualification(self):
+        pool = v2.pool([self.manifest([4, 3.5, 6.5, 2])], SLOTS, NOW)
+        rows = pair("sample", NOW, IP, "4", current=SLOTS["auto"])
+        groups = v2.strategy_report(pool, rows, NOW, [], "auto")
+        self.assertEqual([x["screened"] for x in groups.values()], [1, 2, 3])
+        self.assertEqual(groups["B"]["paired_bytes"], 2 * v2.replay.REAL_BYTES)
+        self.assertEqual(groups["B"]["minimum"], 4)
+        self.assertTrue(all(not x["qualified"] for x in groups.values()))
+        self.assertEqual(pool["hot_shortfall"], 3)
+        self.assertEqual(pool["inventory_shortfall"], 11)
+        self.assertFalse(v2.pool([self.manifest([4]), self.manifest([], NOW+1)], SLOTS, NOW+1)["screens"]["B"])
+
     def test_hot_capacity(self):
         m = self.manifest([7] * 6)
         for n in (0, 1, 3, 5, 6):
@@ -170,6 +204,15 @@ class TestV2(unittest.TestCase):
         rows.extend(pair("second", NOW-60, "104.17.1.2"))
         result = v2.compare(pool, SLOTS, NOW, rows, [], PROFILE, "auto3")["v2"]
         self.assertEqual((result["action"], result["reason"]), ("hold", "check_shared_upstream"))
+
+    def test_low_speed_boundaries(self):
+        pool = v2.pool([self.manifest([4])], SLOTS, NOW)
+        for current, candidate, expected in (
+                ("0.28", "2", "plan_enter"), ("0.52", "2", "plan_enter"),
+                ("0.80", "2", "hold"), ("3.5", "3.6", "hold"), ("4", "6.5", "hold")):
+            with self.subTest(current=current, candidate=candidate):
+                rows = streak(ip=IP, old_speed=current, speed=candidate)
+                self.assertEqual(v2.compare(pool, SLOTS, NOW, rows, [], PROFILE)["v2"]["action"], expected)
 
     def test_shadow_download_budget(self):
         day = v2.day_budget(5)

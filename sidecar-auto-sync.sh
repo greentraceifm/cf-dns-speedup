@@ -197,6 +197,9 @@ begin_write() {
   (set -C; : >"$WRITE_PENDING") || die "unresolved DNS transaction"
   write_phase sending || die "cannot persist DNS write intent"
   writer_enabled && external_write_guard || die "DNS writes stopped"
+  collect_current_records_safe "$TMP_DIR/preflight.tsv" &&
+    rollback_snapshot_matches "$ROLLBACK_SNAPSHOT_FILE" "$TMP_DIR/preflight.tsv" &&
+    writer_enabled && external_write_guard || die "DNS metadata or exclusion changed before send"
   cf_patch_content "$ROLLBACK_RECORD_ID" "$APPLIED_CONTENT" "$TMP_DIR/update.json" \
     || die "Cloudflare update unconfirmed; reconcile before resuming"
   write_phase confirmed || die "cannot persist DNS confirmation"
@@ -252,6 +255,10 @@ cleanup() {
     elif [ "$rollback_status" = rollback_failed ]; then
       append_history_event rollback_failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=not_verified"
+    elif [ "$rollback_status" = ownership_unknown ] || [ "$rollback_status" = manual_review ]; then
+      append_history_event manual_review "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
+        "$failure_detail;rollback=$rollback_status"
+      persist_path "$HISTORY_FILE"
     else
       append_history_event failed "$APPLIED_CONTENT" "$ROLLBACK_RECORD_NAME" "$ROLLBACK_CONTENT" \
         "$failure_detail;rollback=$rollback_status"
@@ -1358,15 +1365,29 @@ collect_current_records() {
 }
 
 collect_current_records_safe() {
-  local output="$1" configured="${CF_RECORD_NAMES:-${CF_RECORD_NAME:-}}" record response content
+  local output="$1" configured="${CF_RECORD_NAMES:-${CF_RECORD_NAME:-}}" record response content identity baseline
+  local identities="$output.ids"
+  : >"$identities" || return 1
   : >"$output"
   for record in $(printf '%s\n' "$configured" | tr ', ' '\n\n' | sed '/^$/d'); do
     response="$TMP_DIR/rollback-record-$(printf '%s' "$record" | sha256sum | awk '{print $1}').json"
     cf_get_record "$record" "$response" || return 1
+    identity=$(jq -ce '.result[0] | select(.ttl == 60 and .proxied == false) |
+      [.id,.name,.type,.content,.modified_on,.ttl,.proxied]' "$response") || return 1
+    jq -er '.result[0].id' "$response" >>"$identities" || return 1
+    # The target gets a new version after PATCH; its receipt is checked separately.
+    baseline="$response.identity"
+    if [ "$output" = "$TMP_DIR/locked.tsv" ]; then
+      printf '%s\n' "$identity" >"$baseline" || return 1
+    elif [ "$record" != "$ROLLBACK_RECORD_NAME" ] || [ "$WRITE_PHASE" = sending ]; then
+      [ -f "$baseline" ] && [ "$(cat "$baseline")" = "$identity" ] || return 1
+    fi
     content="$(jq -r '.result[0].content // empty' "$response")"
     [ -n "$content" ] || return 1
     printf '%s\t%s\n' "$record" "$content" >>"$output"
   done
+  awk 'seen[$0]++ {exit 1} END {if (NR != 5) exit 1}' "$identities" &&
+    awk -F '\t' 'seen[$2]++ {exit 1} END {if (NR != 5) exit 1}' "$output"
 }
 
 rollback_snapshot_matches() {
