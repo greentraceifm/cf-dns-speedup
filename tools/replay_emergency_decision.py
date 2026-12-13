@@ -379,7 +379,7 @@ def known_slots(slots, names):
         return False
 
 
-def stable_gate(cycles, real, slots, target, now, *, trusted_profile=None):
+def stable_gate(cycles, real, slots, target, now, *, trusted_profile=None, screen_floor=6.5):
     bridge = Path(__file__).with_name("replay-stable-gate.sh").resolve()
     bash = shutil.which("bash")
     if os.name == "nt":
@@ -399,7 +399,7 @@ def stable_gate(cycles, real, slots, target, now, *, trusted_profile=None):
         env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "TEMP", "TMP") if k in os.environ}
         path_id, profile_sha256 = trusted_profile or ("", "")
         proc = subprocess.run([bash, bridge.as_posix(), "observations", "real", "slots", target, str(now),
-                               path_id, profile_sha256],
+                               path_id, profile_sha256, str(screen_floor)],
                               cwd=work, env=env, capture_output=True, encoding="utf-8", errors="replace")
         if proc.returncode:
             raise ValueError(f"stable replay failed: {proc.stderr.strip()}")

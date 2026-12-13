@@ -341,6 +341,25 @@ class TestV2(unittest.TestCase):
         self.assertEqual(pool["inventory_shortfall"], 11)
         self.assertFalse(v2.pool([self.manifest([4]), self.manifest([], NOW+1)], SLOTS, NOW+1)["screens"]["B"])
 
+    def test_independent_screens_keep_real_floor_and_strict_hot_pool(self):
+        manifest = self.manifest([6.5, 4, 3.5, 4])
+        pool = v2.pool([manifest], SLOTS, NOW)
+        ips = [r["candidate_ip"] for r in manifest["rows"]]
+        history = [cycle(day, ip, speed) for day in (NOW-v2.DAY, NOW)
+                   for ip, speed in zip(ips, ("6.5", "4", "3.5", "4"))]
+        rows = [leg for i, ip in enumerate(ips)
+                for leg in pair(f"screen-{i}", NOW-i*60, ip, "7" if i < 3 else "6.4")]
+        groups = v2.strategy_report(pool, rows, NOW, history, "auto", PROFILE)
+        for n, key in enumerate("ABC", 1):
+            self.assertEqual(groups[key]["qualified"], ips[:n])
+        high = v2.compare(pool, SLOTS, NOW, rows, history, PROFILE)["v2"]["high"]
+        self.assertEqual(v2.pool([manifest], SLOTS, NOW, high)["hot"], ips[:1])
+        rows[2]["candidate_ip"] = rows[2]["peer_ip"] = "192.0.2.99"
+        groups = v2.strategy_report(pool, rows, NOW, history, "auto", PROFILE)
+        self.assertEqual(groups["B"]["qualified"], ips[:1])
+        rows[0]["path_id"] = "changed"
+        self.assertFalse(v2.strategy_report(pool, rows, NOW, history, "auto", PROFILE)["C"]["qualified"])
+
     def test_hot_capacity(self):
         m = self.manifest([7] * 6)
         for n in (0, 1, 3, 5, 6):

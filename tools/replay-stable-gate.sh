@@ -3,7 +3,7 @@
 # caller-supplied champion/qualification rows. All derived files live in mktemp.
 set -Eeuo pipefail
 umask 077
-[[ $# == 7 ]] || exit 2
+[[ $# == 7 || $# == 8 ]] || exit 2
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 exec env -i PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" TZ=UTC0 LC_ALL=C bash -s -- "$root" "$@" <<'REPLAY'
 set -Eeuo pipefail
@@ -33,6 +33,22 @@ PASSWALL_NODE_HISTORY_FILE=$real
 CFST_PASSWALL_REAL_PATH_ID=$6
 CFST_PASSWALL_REAL_PROFILE_SHA256=$7
 CF_RECORD_NAMES=$(awk -F '\t' 'NR>1 {print $1}' "$slots" | paste -sd ' ' -)
+
+# Production shares one floor between its last screening step and real path
+# diagnostics. Freeze the actual 6.5 diagnostics before varying only screening.
+case "${8:-6.5}" in
+  6.5) ;;
+  4.0|3.5)
+    CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED=6.5 passwall_real_pass_diagnostics "$epoch" > "$APP_DIR/strict-real"
+    passwall_real_pass_diagnostics() {
+      [[ $1 == "$epoch" && -z ${2:-} ]] || return 1
+      cat "$APP_DIR/strict-real"
+    }
+    CFST_STABLE_SLOT_FALLBACK_MIN_SPEED=$8
+    CFST_PASSWALL_STABLE_REPAIR_MIN_SPEED=$8
+    ;;
+  *) exit 2 ;;
+esac
 
 # The champion builder also admits observation-only candidates. Its stability
 # input needs a header even when no independent stability scan was supplied.

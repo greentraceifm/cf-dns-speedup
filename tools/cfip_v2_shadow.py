@@ -303,12 +303,9 @@ def day_budget(hot, busy=(), used=0):
     return dict(planned=dict(planned), skipped=dict(skipped), bytes=spent, remaining=LIMIT - spent)
 
 
-def compare(result, slots, now, rows, cycles, profile, target="auto"):
-    frame = dict(epoch=now, slots=slots)
-    decisions = {}
+def current_candidates(result, pairs, incumbent):
     # Rank qualified hot spares before truncating the pool to 25.
     available = set(result["fresh_before_capacity"])
-    pairs, _ = replay.paired_history(rows, now, replay.Policy.load(V2).pair_window)
     latest = {}
     for pair in pairs:
         if pair.candidate:
@@ -316,8 +313,16 @@ def compare(result, slots, now, rows, cycles, profile, target="auto"):
     # Never reuse an earlier comparison after the target changes address.
     for pair in pairs:
         if (pair.candidate and pair.epoch == latest[pair.candidate]
-                and (not pair.valid or pair.current != slots[target])):
+                and (not pair.valid or pair.current != incumbent)):
             available.discard(pair.candidate)
+    return available
+
+
+def compare(result, slots, now, rows, cycles, profile, target="auto"):
+    frame = dict(epoch=now, slots=slots)
+    decisions = {}
+    pairs, _ = replay.paired_history(rows, now, replay.Policy.load(V2).pair_window)
+    available = current_candidates(result, pairs, slots[target])
     recent_slow = {p.current for p in pairs if p.current in slots.values() and p.valid
                    and p.current_rate < 1 and now - p.epoch <= 1800}
     for key, gain in (("reference", "1.5"), ("v2", "1")):
@@ -331,9 +336,13 @@ def compare(result, slots, now, rows, cycles, profile, target="auto"):
     return decisions
 
 
-def strategy_report(result, rows, now, high, target):
+def strategy_report(result, rows, now, cycles, target, profile=None):
     """Change only the inventory screen. Never grant hot status from speed alone."""
-    pairs, _ = replay.paired_history(rows, now, replay.Policy.load(V2).pair_window)
+    pairs, real = replay.paired_history(rows, now, replay.Policy.load(V2).pair_window)
+    slots = result["slots"]
+    available = current_candidates(result, pairs, slots[target])
+    history = replay.champion_history(cycles, now)
+    trusted = profile and all((r["path_id"], r["config_fingerprint"]) == profile for r in rows)
     groups = {}
     for key, ips in result["screens"].items():
         attempts = [p for p in pairs if p.candidate in ips and p.current == result["slots"][target]
@@ -341,7 +350,11 @@ def strategy_report(result, rows, now, high, target):
         valid = [p for p in attempts if p.valid]
         rates = [float(p.candidate_rate) for p in valid]
         tasks = {p.task for p in attempts}
-        qualified = set(ips).intersection(high)
+        qualified = set()
+        if trusted and history and real and available.intersection(ips):
+            high, _ = replay.stable_gate(history, real, slots, target, now,
+                                         trusted_profile=profile, screen_floor=FLOORS[key])
+            qualified = available.intersection(ips, high)
         groups[key] = dict(screen_floor=FLOORS[key], screened=len(ips),
                            qualified=sorted(qualified), attempts=len(attempts),
                            failed=len(attempts) - len(valid),
@@ -386,6 +399,8 @@ def main():
     result = pool(manifests, slots, now)
     decisions = {}
     rows = []
+    cycles = []
+    profile = None
     if args.delivery:
         cycle, formal, reserve = args.delivery
         delivered = check_delivery(manifests, now, cycle, Path(formal), Path(reserve))
@@ -395,7 +410,7 @@ def main():
         rows, cycles, profile = load_evidence(*args.evidence, now)
         decisions = compare(result, slots, now, rows, cycles, profile, args.target)
         result = pool(manifests, slots, now, decisions["v2"]["high"])
-    strategies = strategy_report(result, rows, now, decisions.get("v2", {}).get("high", []), args.target)
+    strategies = strategy_report(result, rows, now, cycles, args.target, profile)
     print(json.dumps(dict(mode="offline_only", apply=False, inventory=result, decisions=decisions,
                           delivered_cycle=delivered, audited_daily_cycles=daily, strategies=strategies,
                           budget=day_budget(len(result["hot"]))), sort_keys=True))
