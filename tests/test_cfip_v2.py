@@ -50,6 +50,23 @@ def write_table(file, fields, rows):
 
 
 class TestV2(unittest.TestCase):
+    def test_preflight_descriptor_race(self):
+        lab = v2.runpy.run_path(str(Path(__file__).with_name("test-xray-client-route.py")))
+        frame = lab["quiet_frame"]
+        with patch.dict(frame.__globals__, tcp_stamp=lambda pid: 1):
+            with patch.dict(frame.__globals__, held_sockets=unittest.mock.Mock(
+                    side_effect=[FileNotFoundError(), frozenset({"complete"})])):
+                self.assertEqual(frame(1, baseline=True).flows, {"complete"})
+            for baseline, attempts in ((False, 1), (True, 3)):
+                sockets = unittest.mock.Mock(side_effect=FileNotFoundError())
+                with patch.dict(frame.__globals__, held_sockets=sockets), self.assertRaises(lab["EvidenceError"]):
+                    frame(1, baseline=baseline)
+                self.assertEqual(sockets.call_count, attempts)
+        with patch.dict(frame.__globals__, tcp_stamp=unittest.mock.Mock(side_effect=[1, 2]),
+                        held_sockets=unittest.mock.Mock(side_effect=FileNotFoundError())), \
+                self.assertRaises(lab["EvidenceError"]):
+            frame(1, baseline=True)
+
     def test_daily_bridge(self):
         stamp = datetime.fromtimestamp(NOW, v2.LOCAL).strftime("%Y-%m-%d %H:%M:%S")
         q = dict(zip(retest.QUALIFIED, [IP, "6", "6", "4.22", "4.48", stamp,
