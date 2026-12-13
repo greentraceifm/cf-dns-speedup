@@ -1,8 +1,10 @@
 """Build unsigned review material from two immutable Git commits, never a worktree."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 
@@ -22,7 +24,17 @@ def wrapper(commit):
     if (len(versions) != 1 or not re.fullmatch(rb"[1-9][0-9]{0,8}", versions[0])
             or b"'cfip-root-maintenance-v1 upgrade-signed')" not in body):
         raise SystemExit("signed upgrade unsupported")
-    subprocess.run(["bash", "-n"], input=body, check=True)
+    # Windows may otherwise start the System32 WSL launcher ahead of Git Bash.
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git_exe = shutil.which("git")
+        if git_exe:
+            git_bash = Path(git_exe).resolve().parents[1] / "bin" / "bash.exe"
+            if git_bash.is_file():
+                bash = str(git_bash)
+    if not bash:
+        raise SystemExit("Bash required for wrapper syntax validation")
+    subprocess.run([bash, "-n"], input=body, check=True)
     return int(versions[0]), hashlib.sha256(body).hexdigest()
 
 
