@@ -15,6 +15,7 @@ drill_limits() {
   timing=""
   ports=()
   account=0
+  extra_dns_retry=0
   completed_legs=0
   object_host=greentrace-speedtest.pages.dev
   object_path=/20mb.bin
@@ -39,6 +40,7 @@ drill_limits() {
     --measure-retest)
       ports=(19170 19171 19171 19170)
       account=1
+      extra_dns_retry=1
       timing=" timing=retest_v1"
       ;;
     --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
@@ -181,7 +183,7 @@ slot_ip() {
 
 drill_lookup_slot() {
   local attempt rc reason
-  for attempt in 1 2; do
+  for attempt in 1 2 3; do
     drill_require_time 4
     if resolved_slot=$(slot_ip "$1" "$2"); then return 0; else rc=$?; fi
     case $rc in
@@ -191,7 +193,15 @@ drill_lookup_slot() {
       *) reason=invalid_or_failed ;;
     esac
     printf 'slot=%s resolver=%s attempt=%d reason=%s\n' "${1%%.*}" "$2" "$attempt" "$reason" >&2
-    [[ $rc == 75 && $attempt == 1 ]] || return 1
+    [[ $rc == 75 ]] || return 1
+    if (( attempt == 2 && extra_dns_retry )); then
+      # One delayed retry across the entire isolated group, including final DNS checks.
+      extra_dns_retry=0
+      drill_require_time 5
+      sleep 1
+    elif (( attempt != 1 )); then
+      return 1
+    fi
   done
 }
 

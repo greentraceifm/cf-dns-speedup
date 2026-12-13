@@ -16,6 +16,9 @@ HOME = Path.home() / "CFIP-110"
 TOOLS = Path(__file__).resolve().parent
 GATE = "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4"
 ORDER = ("incumbent", "candidate", "candidate", "incumbent")
+DNS_FAILURE = re.compile(
+    r"slot=(auto[1-4]?) resolver=(127\.0\.0\.1|192\.168\.1\.1|1\.1\.1\.1) "
+    r"attempt=([123]) reason=(timeout|NXDOMAIN|SERVFAIL|invalid_or_failed)")
 
 
 def production_status():
@@ -176,6 +179,41 @@ def parse(lines, incumbent, candidate, start, end):
     return samples
 
 
+def record_response(result, raw, end):
+    # Store only bounded, allowlisted diagnostics. Remote stderr can contain private data.
+    result.update(response_sha256=inv.digest(raw), end=end, status="rejected")
+    try:
+        lines = raw.decode().splitlines()
+    except UnicodeDecodeError:
+        result["reason"] = "invalid_encoding"
+        return
+    terminal = re.fullmatch(r"DRILL_RC=([0-9]{1,3})", lines[-1]) if lines else None
+    rc = int(terminal[1]) if terminal else None
+    result.update(drill_rc=rc, reservation_seen="RETEST_RESERVED=83886080" in lines,
+                  complete_legs=sum(line.startswith("sample=") for line in lines))
+    for message, status in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
+                            ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
+        if any(message in line for line in lines):
+            result["status"] = status
+            return
+    if rc == 1 and len(lines) >= 3 and lines[-2].endswith((" ERROR: slot resolver failed",
+                                                           " ERROR: local slot resolver failed")):
+        failure = DNS_FAILURE.fullmatch(lines[-3])
+        if failure:
+            slot, resolver, attempt, reason = failure.groups()
+            result.update(reason="dns_"+reason.lower(), slot=slot, resolver=resolver, attempt=int(attempt))
+            return
+    if rc != 0:
+        result["reason"] = "drill_failed" if rc is not None else "missing_terminal"
+        return
+    try:
+        result["samples"] = parse(lines, result["incumbent"], result["ip"], result["start"], end)
+    except ValueError:
+        result["reason"] = "invalid_receipt"
+        return
+    result["status"] = "isolated_complete"
+
+
 def run(execute):
     archive, state = HOME / "inventory", HOME / "rotation"
     if not archive.is_dir() or archive.is_symlink() or state.is_symlink():
@@ -212,17 +250,7 @@ def run(execute):
     result.update(start=now, status="transport_unknown")
     try:
         raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=350)
-        lines = raw.decode().splitlines()
-        result.update(response_sha256=inv.digest(raw), end=int(time.time()), status="rejected",
-                      complete_legs=sum(line.startswith("sample=") for line in lines))
-        for message, reason in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
-                                ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
-            if any(message in line for line in lines):
-                result["status"] = reason
-                break
-        else:
-            result["samples"] = parse(lines, slots["auto"], ip, now, result["end"])
-            result["status"] = "isolated_complete"
+        record_response(result, raw, int(time.time()))
     finally:
         inv.save(state / f"result-{key}.json", result)
     return result

@@ -229,6 +229,33 @@ done
     if drill_lookup_slot "$name" 127.0.0.1 2>/dev/null; then fail retried_error; fi
     [[ $attempts == 1 ]] || fail negative_retry
   done
+  drill_limits --measure-retest
+  waits=0 delays=0
+  drill_require_time() {
+    case "$1" in
+      4) attempts=$((attempts+1)) ;;
+      5) waits=$((waits+1)) ;;
+      *) fail unbudgeted_wait ;;
+    esac
+  }
+  sleep() { [[ $1 == 1 ]] || fail delay; delays=$((delays+1)); }
+  slot_ip() {
+    if (( attempts < 3 )); then return 75; fi
+    printf '192.0.2.2\n'
+    return "$third_rc"
+  }
+  attempts=0 third_rc=0
+  drill_lookup_slot "$name" 1.1.1.1 2>/dev/null || fail delayed_retry
+  [[ $attempts == 3 && $delays == 1 && $waits == 1 && $resolved_slot == 192.0.2.2 ]] || fail retry_limits
+  attempts=0
+  if drill_lookup_slot "$name" 1.1.1.1 2>/dev/null; then fail extra_retry_reused; fi
+  [[ $attempts == 2 && $delays == 1 ]] || fail group_retry_limit
+  for third_rc in 75 1 2 3; do
+    drill_limits --measure-retest
+    attempts=0
+    if drill_lookup_slot "$name" 1.1.1.1 2>/dev/null; then fail ignored_third_failure; fi
+    [[ $attempts == 3 ]] || fail unbounded_retest
+  done
 )
 
 (

@@ -81,6 +81,36 @@ class Rotation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse(lines)
 
+    def test_redacted_timeout(self):
+        raw = (b"2026-12-13 20:53:34 using PassWall runtime JSON fallback: global.json\n"
+               b"slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout\n"
+               b"slot=auto1 resolver=1.1.1.1 attempt=2 reason=timeout\n"
+               b"2026-12-13 20:53:45 ERROR: slot resolver failed\nDRILL_RC=1\n")
+        report = {}
+        rot.record_response(report, raw, NOW)
+        self.assertEqual(report, dict(status="rejected", end=NOW, drill_rc=1, reservation_seen=False,
+                         complete_legs=0, slot="auto1", resolver="1.1.1.1", reason="dns_timeout", attempt=2,
+                         response_sha256="e58a2916e9396a549678594d1ac2bdf898d7b11b6ae8c091621bc5c839360541"))
+        for data, reason in [(raw.replace(b"attempt=2", b"attempt=3"), "dns_timeout"),
+                             (raw.replace(b"timeout", b"private"), "drill_failed"),
+                             (b"private", "missing_terminal"), (b"\xff", "invalid_encoding"),
+                             (b"private\nDRILL_RC=0\n", "invalid_receipt")]:
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, data, NOW)
+            self.assertEqual(report["reason"], reason)
+            self.assertNotIn("private", json.dumps(report))
+            self.assertNotIn("samples", report)
+
+    def test_recovered_timeout_and_cleanup(self):
+        lines = ["slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout"] + receipt()
+        for suffix, status in [([], "isolated_complete"), (["drill cleanup incomplete", "DRILL_RC=90"],
+                                                          "cleanup_failed")]:
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, "\n".join(lines+suffix).encode(), NOW+45)
+            self.assertEqual(report["status"], status)
+            self.assertTrue(report["reservation_seen"])
+            self.assertEqual("samples" in report, not suffix)
+
     def test_record_once_even_on_failure(self):
         row = dict(ip=IP, epoch=NOW-3600, minimum=3.7, formal=False)
         with (tempfile.TemporaryDirectory() as temp, patch.object(rot, "HOME", Path(temp)),
