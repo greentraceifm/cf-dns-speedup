@@ -2,13 +2,25 @@
 
 维护路径为本机 → `192.168.1.140` OpenClaw → `192.168.1.110`。自然采集与 VM36 导入另走已有生产链路。
 
-## 2026-12-13 签名升级机制
+## 2026-12-13 生产 v2 签名升级已验收
+
+正式签名清单经 PR #3 合并至 `24492fe`，三文件清单经 PR #4 合并至 `1875673`。固定源版本为 `8ef95eeea7af3cfbd30c65b2d4a49c915eb7d82f`。发布器自检通过，`CFIP_CHANNEL_VERSION=2`，未决事务为零。文件名保留 `cfip-root-maintenance-v1`，核对版本时使用状态输出。
+
+| 对象 | SHA256 | 备份 |
+|---|---|---|
+| `.110` 发布器 | `f9d54e0a9bda4e5d08ff322d45520701fe6bfc4c4b82fa00fbbb297d2586664a` | `/var/backups/cfip-root-maintenance/channel-5tnbyvle` |
+| `.140` 调用端 | `54fdb1b5ed828e2f6dd390fd2db076e7390920395da7a99a490a2d648c9589b8` | `/home/ubuntu/.openclaw/tools/cfip-110-client-R5WMsgpb/previous` |
+| `.110` 库存模块 | `358f60e578b0c100be5e70733c38fc130c08c5034b4c1b636ee041c3bffcba99` | `/var/backups/cfip-root-maintenance/deploy-cmsEEuAk` |
+
+Windows PowerShell 中，给 `ssh-keygen -Y sign` 传入清单文件名时，签名写到同目录的 `approved-channel.txt.sig`。不要追加 `> "$sig"`，这会创建或截断另一个文件。若已经发生，请保留签名原件，按工具输出的路径核对清单原文和非空签名，经正式公钥和专用命名空间验签后按字节复制，复核提交文件与原件摘要。此次签名为 314 字节，大小仅用于排错。
+
+### 管理员首次引导记录（历史 v1）
 
 管理员已完成一次性登记和升级。线上 v1 对应 `10b3f1443348b242bc1eed918857bc3b41883f2f`，入口摘要 `d58633c53d14948043051f3faffda0a3e27c18b85574c2608890d534f1a45af3`，备份 `/var/backups/cfip-root-maintenance/upgrade-ai8NQOBq`。信任文件与本机登记公钥匹配，未决事务为零。下次直接执行后续发布流程，无需再登记。
 
 `.140` 调用端 v1 摘要 `02ce5a660233ad955b9740301f0c81c4238e36139d4bbba9f78b21c930b71569`。替换后的检查段曾报告 `unexpected end of file`，独立重连复核了文件、备份、权限、语法和两端状态、自检。原件在 `/home/ubuntu/.openclaw/tools/cfip-110-client-rtqnorpt/previous`。
 
-### 库存操作（v2 待正式签名）
+### 库存操作（v2 已启用影子库存，待自然交付）
 
 1. 验收 v1 到 v2 的生产签名升级及 `.140` 调用端后，确认 `CFIP_ROOT_CHANNEL_READ_INVENTORY=supported`。单独审核 `approved-release.txt` 的四行内容，在原三行后加入同一提交的 `cfip_inventory.py` 摘要及文件名。用 `-DeploySidecar` 发布并核对三份文件摘要和备份。
 2. 保持原应急导出启用，使用默认目录。`-EnableInventory` 仅创建 root 所有的空开关文件。显式 `SIDECAR_INVENTORY_SHADOW` 值优先，配置冲突时停止，避免误报已启用。`-DisableInventory` 只移除受管标记，即使模块缺失也可关闭。显式配置须单独核查。

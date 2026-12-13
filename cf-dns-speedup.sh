@@ -1492,9 +1492,15 @@ emergency_reserve_occupied_ips() {
         *) die "emergency reserve DNS transport failed rc=$rc" >&2 ;;
       esac
     fi
-    printf '%s\n' "$response" | jq -e -s 'length == 1 and .[0].success == true and (.[0].result | type == "array")' >/dev/null 2>&1 \
+    printf '%s\n' "$response" | jq -e -s --arg slot "$name" '
+      length == 1 and .[0].success == true and
+      (.[0].result_info.total_count // 1) == 1 and
+      (.[0].result | type == "array" and length == 1 and
+        (.[0] | .type == "A" and (.name | ascii_downcase) == ($slot | ascii_downcase) and
+         (.content | type == "string" and test("^[0-9.]+$"))))' >/dev/null 2>&1 \
       || die "emergency reserve cannot verify active DNS slots from Cloudflare" >&2
-    records="$(printf '%s\n' "$response" | jq -r '.result[]?.content // empty')"
+    records="$(printf '%s\n' "$response" | jq -r '.result[0].content')" \
+      || die "emergency reserve cannot extract active DNS address" >&2
     [ -n "$records" ] || die "emergency reserve found no active DNS address for a managed slot" >&2
     while IFS= read -r ip; do
       is_valid_ipv4 "$ip" || die "emergency reserve received an invalid active DNS address" >&2
