@@ -15,6 +15,11 @@ elif [[ ${1-} == --retention-baseline ]]; then
   accepted_old=("${current_old[@]}")
   sync_sha=$retention_sha
   shift
+elif [[ ${1-} == --reserve-baseline ]]; then
+  accepted_base=$reserve_base
+  accepted_old=("$reserve_main_sha" "${current_old[@]:1}")
+  sync_sha=$retention_sha
+  shift
 fi
 busybox awk 'BEGIN{exit mktime("2026 12 12 00 00 00")<=0}'
 fixture_blob() {
@@ -189,7 +194,7 @@ fi
 for case_name in success same_probe empty_history empty_pool missing_history malformed_history preexisting wrong_old wrong_sync symlink lock fake install term diag_error diag_bad cron http sync_drift foreign \
     upgrade upgrade_old_{0,1,2} upgrade_manifest_{0,1,2} upgrade_payload_{0,1,2} \
     upgrade_missing_probe upgrade_already_new upgrade_sync_before upgrade_sync_after unknown_base; do
-  if [[ $accepted_base == "$retention_base" && $case_name != upgrade* ]]; then continue; fi
+  if [[ $sync_sha == "$retention_sha" && $case_name != upgrade* ]]; then continue; fi
   selected_base=$legacy_base
   case $case_name in upgrade*) selected_base=$accepted_base;; unknown_base) selected_base=$commit;; esac
   prepare

@@ -119,6 +119,7 @@ jobs:
           bash tests/test-vm36-release.sh
           bash tests/test-vm36-release.sh --current-baseline
           bash tests/test-vm36-release.sh --retention-baseline
+          bash tests/test-vm36-release.sh --reserve-baseline
           git diff --exit-code HEAD -- cf-dns-speedup.sh router-candidate-gate.sh sidecar-auto-sync.sh tools/vm36-paired-probe.sh
           sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
             unshare --net -- bash tests/test-router-canary-mock.sh --production-sync
