@@ -1,5 +1,16 @@
 # CFIP V2.1 实施与验收记录
 
+## 2026-12-13 周期包与正文验证（研发，PARTIAL）
+
+开启库存影子开关后，在私有 observations 目录另产出 `delivery-周期.json`，包含清单和两份原始 TSV。仅完整包可交付。传输中断或内容冲突应重取该轮完整包，不得从旧包补齐。接收示例（归档目录须预建且私有）：
+
+```bash
+python3 -B tools/cfip_v2_shadow.py --slots slots.json --as-of "$EPOCH" \
+  --receive "$PACKAGE" "$INDEPENDENT_CYCLE" "$ARCHIVE"
+```
+
+历史参数可传更早的 `delivery-*.json`。接收仅在校验成功后按周期原子归档，不执行网络传输，不授予资格。现有生产发布器未含库存模块，受限读取器仍只交付 TSV；没有三个自然周期证据。下载函数新增全量请求、HTTP/1.1 200、长度及固定摘要验证，命令入口仍仅 8 MiB；未取得生产配对。五槽复核仍为 DNS only、TTL 60、互不重复，外部排他未证实。
+
 ## 2026 年 12 月 13 日 V2.1 增量（优先于下方历史指引）
 
 - `PARTIAL`，研发分支，不替代生产。09:19 北京时间 VM36 原自动同步开启、稳定修复写入关闭。随后经 `Invoke-CfipReadonlyAudit.ps1 -DnsMetadataOnly` 直接核实五条 A 记录、五个不同地址、DNS only、TTL 60。未核实所有外部写入者及 Zone 权限。保持外部排他拦截；新增锁内五槽身份、代理、TTL 和非目标版本复核。两次读取之间仍可发生外部改值。
@@ -63,6 +74,7 @@ python3 -B tests/test_cfip_v2.py -v
 ```bash
 python3 -B tools/cfip_v2_shadow.py inventory-*.json \
   --slots slots.json --as-of "$EPOCH" --target auto3 \
+  --delivery "$INDEPENDENT_CYCLE" "$FORMAL" "$RESERVE" \
   --evidence pairs.tsv cycles.tsv trust.json
 ```
 

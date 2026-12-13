@@ -26,16 +26,19 @@ FLOORS = {"A": 6.5, "B": 4.0, "C": 3.5}
 
 
 def check_delivery(manifests, now, expected_cycle, formal, reserve):
+    return check_exports(manifests, now, expected_cycle, inventory.bounded(formal), inventory.bounded(reserve))
+
+
+def check_exports(manifests, now, expected_cycle, formal, reserve):
     """The expected cycle comes from the independent collector status."""
     latest = max(manifests, key=lambda m: m["started"])
     cycle = inventory.verify(latest, now)
     if cycle["cycle"] != expected_cycle or now - cycle["completed"] > replay.TTL:
         raise ValueError("stale or missing latest inventory")
     formal_spec = runpy.run_path(str(Path(inventory.__file__).with_name("export-candidates.py")))
-    for source, field, spec in (
+    for data, field, spec in (
             (formal, "formal_sha256", formal_spec),
             (reserve, "reserve_sha256", inventory.reserve)):
-        data = inventory.bounded(source)
         if inventory.digest(data) != cycle[field]:
             raise ValueError("mixed export cycles")
         reader = csv.DictReader(io.StringIO(data.decode()), delimiter="\t")
@@ -43,12 +46,47 @@ def check_delivery(manifests, now, expected_cycle, formal, reserve):
             raise ValueError("invalid export header")
         rows = list(reader)
         epochs = {replay.uint(r["exported_epoch"]) for r in rows}
-        if (len(rows) > spec["MAX_EXPORT_ROWS"] or (source == formal and not rows) or len(epochs) > 1
+        if (len(rows) > spec["MAX_EXPORT_ROWS"] or (field == "formal_sha256" and not rows) or len(epochs) > 1
                 or len({r["candidate_ip"] for r in rows}) != len(rows)
                 or any(not cycle["started"] <= t <= cycle["completed"] for t in epochs)
                 or any(r["schema_version"] != spec["SCHEMA_VERSION"] or None in r or None in r.values() for r in rows)):
             raise ValueError("empty formal or inconsistent delivery")
     return cycle["cycle"]
+
+
+def read_package(path):
+    raw = inventory.bounded(path)
+    package = json.loads(raw)
+    if (set(package) != {"schema", "inventory", "formal", "reserve"}
+            or package["schema"] != "cfip-delivery-v1" or raw != inventory.encode(package) + b"\n"
+            or not all(isinstance(package[k], str) for k in ("formal", "reserve"))):
+        raise ValueError("invalid delivery envelope")
+    return raw, package
+
+
+def history_manifest(path):
+    if path.name.startswith("delivery-"):
+        _, package = read_package(path)
+        manifest = package["inventory"]
+        check_exports([manifest], manifest["completed"], manifest["cycle"],
+                      package["formal"].encode(), package["reserve"].encode())
+        return manifest
+    return json.loads(inventory.bounded(path))
+
+
+def receive(path, expected, archive, now):
+    raw, package = read_package(path)
+    manifest = package["inventory"]
+    cycle = check_exports([manifest], now, expected, package["formal"].encode(), package["reserve"].encode())
+    if not manifest["count"]:
+        raise ValueError("empty inventory")
+    destination = archive / f"delivery-{cycle}.json"
+    try:
+        inventory.save(destination, package)
+    except FileExistsError:
+        if inventory.bounded(destination) != raw:
+            raise ValueError("conflicting delivery") from None
+    return manifest
 
 
 def verify_connections(rows, trust):
@@ -274,7 +312,8 @@ def strategy_report(result, rows, now, high, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inventory", nargs="+", type=Path)
+    parser.add_argument("inventory", nargs="*", type=Path)
+    parser.add_argument("--receive", nargs=3, metavar=("PACKAGE", "EXPECTED_CYCLE", "ARCHIVE"))
     parser.add_argument("--slots", required=True, type=Path, help="JSON mapping auto through auto4")
     parser.add_argument("--as-of", type=replay.uint, required=True)
     parser.add_argument("--target", choices=replay.slot_names("auto"), default="auto")
@@ -283,17 +322,27 @@ def main():
     args = parser.parse_args()
     now = args.as_of
     slots = json.loads(inventory.bounded(args.slots))
-    manifests = [json.loads(inventory.bounded(path)) for path in args.inventory]
+    manifests = [history_manifest(path) for path in args.inventory]
+    delivered = None
+    if args.receive:
+        if args.delivery:
+            parser.error("choose one delivery source")
+        package, expected, archive = args.receive
+        if any(m["cycle"] >= expected for m in manifests):
+            parser.error("only older history may accompany a package")
+        manifests.append(receive(Path(package), expected, Path(archive), now))
+        delivered = expected
+    if not manifests:
+        parser.error("missing inventory")
     result = pool(manifests, slots, now)
     decisions = {}
-    delivered = None
     rows = []
     if args.delivery:
         cycle, formal, reserve = args.delivery
         delivered = check_delivery(manifests, now, cycle, Path(formal), Path(reserve))
     if args.evidence:
         if not delivered:
-            parser.error("--evidence requires --delivery from the same verified collection")
+            parser.error("--evidence requires --delivery or --receive from the same verified collection")
         rows, cycles, profile = load_evidence(*args.evidence, now)
         decisions = compare(result, slots, now, rows, cycles, profile, args.target)
         result = pool(manifests, slots, now, decisions["v2"]["high"])

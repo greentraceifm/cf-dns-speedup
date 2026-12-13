@@ -7,6 +7,7 @@ export LC_ALL=C
 
 OBJECT_URL=https://greentrace-speedtest.pages.dev/20mb.bin
 OBJECT_BYTES=8388608
+FULL_SHA256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
 PAIR_HEADER=$'task_id\tsequence\tpath_mode\tstart_epoch\texpires_epoch\trequested_candidate\tproxy_pid\tsocks_port\tcurl_local\toutbound_local\tactual_peer\tattribution\tprofile_sha256\turl\texpected_bytes\thttp\treceived_bytes\telapsed_s\tMiBps\tbody_sha256\tcurl_rc\ttransfer\tcorroborated_peer\tcorroboration'
 PAIR_DIR=""
 DOWNLOAD_PID=""
@@ -87,10 +88,12 @@ socket_frame() {
 
 download_range() {
   # Bash counts KiB for this limit. It also bounds writes with an unknown Content-Length.
-  ulimit -f 8192
+  local -a range=(--range "0-$((OBJECT_BYTES-1))")
+  if [[ "$OBJECT_BYTES" == 20971520 ]]; then range=(); fi
+  ulimit -f "$(((OBJECT_BYTES+1023)/1024))" || return 1
   exec nice -n 10 curl -q -sS --globoff --http1.1 --proto '=https' \
     --noproxy '' --socks5-hostname "127.0.0.1:$1" --connect-timeout 8 --max-time 40 \
-    --limit-rate 12M --max-filesize "$OBJECT_BYTES" --range "0-$((OBJECT_BYTES-1))" \
+    --limit-rate 12M --max-filesize "$OBJECT_BYTES" "${range[@]}" \
     -H 'Accept-Encoding: identity' -D "$PAIR_DIR/headers" -o "$PAIR_DIR/body" \
     -w '%{http_code}\t%{size_download}\t%{time_total}\t%{local_port}\n' "$OBJECT_URL"
 }
@@ -105,6 +108,17 @@ range_matches() {
           span[2] ~ /^[0-9]+$/ && span[2]+0>last)
     }
     END {exit !(ok && count==1)}' "$PAIR_DIR/headers"
+}
+
+response_matches() {
+  if [[ "$OBJECT_BYTES" == 20971520 ]]; then
+    [[ "$1" == 200 && "$2" == "$FULL_SHA256" ]] &&
+      awk '/^HTTP\// {ok=($1=="HTTP/1.1" && $2=="200")}
+           tolower($1)=="content-range:" {ok=0}
+           END {exit !ok}' "$PAIR_DIR/headers"
+  else
+    [[ "$1" == 206 ]] && range_matches
+  fi
 }
 
 measure_leg() {
@@ -165,12 +179,16 @@ measure_leg() {
   [[ "$http" =~ ^[0-9]{3}$ ]] || http=000
   [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
   decimal_value "$elapsed" || elapsed=0
-  if [[ -z "$STOP_REASON" && "$rc" == 0 && "$http" == 206 && "$bytes" == "$OBJECT_BYTES" ]] &&
-     [[ "$(wc -c <"$PAIR_DIR/body")" -eq "$OBJECT_BYTES" ]] && range_matches &&
+  if [[ -z "$STOP_REASON" && "$rc" == 0 && "$bytes" == "$OBJECT_BYTES" ]] &&
+     [[ "$(wc -c <"$PAIR_DIR/body")" -eq "$OBJECT_BYTES" ]] &&
      awk -v t="$elapsed" 'BEGIN{exit !(t>0)}'; then
     digest="$(sha256sum "$PAIR_DIR/body" | awk '{print $1}')"
-    rate="$(awk -v n="$bytes" -v t="$elapsed" 'BEGIN{printf "%.3f", n/1048576/t}')"
-    transfer=complete
+    if response_matches "$http" "$digest"; then
+      rate="$(awk -v n="$bytes" -v t="$elapsed" 'BEGIN{printf "%.3f", n/1048576/t}')"
+      transfer=complete
+    else
+      digest=unknown
+    fi
   fi
   if [[ "$path" == production_socks_1070 ]]; then
     # Netns-wide counts also catch short-lived flows *between* snapshots.

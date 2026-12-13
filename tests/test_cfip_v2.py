@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from test_replay_emergency_decision import NOW, PROFILE, cycle, pair, streak
 import cfip_v2_shadow as v2
@@ -135,13 +136,45 @@ class TestV2(unittest.TestCase):
         with self.assertRaises(ValueError):
             v2.pool([old], dict(SLOTS, auto=SLOTS["auto1"]), NOW)
 
-    def test_delivery_binds_latest_and_both_exports(self):
+    def delivery_fixture(self):
         spec = v2.runpy.run_path(str(Path(inv.__file__).with_name("export-candidates.py")))
         row = dict.fromkeys(spec["EXPORT_FIELDS"], "1")
         row.update(schema_version=spec["SCHEMA_VERSION"], exported_epoch=NOW, candidate_ip=IP)
         write_table(self.formal, spec["EXPORT_FIELDS"], [row])
         write_table(self.reserve, inv.reserve["EXPORT_FIELDS"], [])
-        m = self.manifest([4])
+        return self.manifest([4])
+
+    def test_package_atomic_receive(self):
+        m = self.delivery_fixture()
+        source = self.path / "package"
+        package = inv.bundle(m, self.formal, self.reserve, NOW)
+        inv.save(source, package)
+        def receive(expected=m["cycle"], now=NOW):
+            return v2.receive(source, expected, self.path, now)
+        before = set(self.path.iterdir())
+        with patch.object(inv.os, "link", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            receive()
+        self.assertEqual(before, set(self.path.iterdir()))
+        for args in [("other", NOW), (m["cycle"], NOW+21601)]:
+            with self.assertRaises(ValueError):
+                receive(*args)
+        for _ in range(2):
+            self.assertEqual(receive(), m)
+        archived = self.path / f"delivery-{m['cycle']}.json"
+        original = archived.read_bytes()
+        self.assertEqual(v2.history_manifest(archived), m)
+        for invalid in (dict(package, reserve="wrong"), dict(package, inventory=self.manifest([])),
+                        dict(package, inventory=self.manifest([5])), dict(package, extra=True)):
+            source.write_bytes(inv.encode(invalid) + b"\n")
+            with self.assertRaises(ValueError):
+                receive()
+            self.assertEqual(archived.read_bytes(), original)
+        self.formal.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            inv.bundle(m, self.formal, self.reserve, NOW)
+
+    def test_delivery_binds_latest_and_both_exports(self):
+        m = self.delivery_fixture()
         def check(expected=m["cycle"], now=NOW):
             return v2.check_delivery([m], now, expected, self.formal, self.reserve)
         self.assertEqual(check(), m["cycle"])
@@ -152,7 +185,7 @@ class TestV2(unittest.TestCase):
         self.reserve.write_bytes(b"changed")
         with self.assertRaises(ValueError):
             check()
-        write_table(self.formal, spec["EXPORT_FIELDS"], [])
+        self.formal.write_bytes(self.formal.read_bytes().splitlines(keepends=True)[0])
         m = self.manifest([4])
         with self.assertRaises(ValueError):
             check()

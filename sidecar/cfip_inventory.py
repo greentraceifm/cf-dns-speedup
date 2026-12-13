@@ -77,6 +77,10 @@ def make(source, cycle, formal, emergency, now):
 
 def verify(manifest, now, *, formal=None, emergency=None):
     data = dict(manifest)
+    if set(data) != {"schema", "cycle", "started", "completed", "count", "offset_seconds",
+                     "rows", "formal_sha256", "reserve_sha256", "sha256"} or any(
+            type(data[k]) is not int for k in ("started", "completed", "count", "offset_seconds")):
+        raise ValueError("invalid inventory metadata")
     if data.pop("sha256") != digest(encode(data)) or data["schema"] != SCHEMA:
         raise ValueError("inventory integrity failure")
     for key, file in (("formal_sha256", formal), ("reserve_sha256", emergency)):
@@ -101,16 +105,28 @@ def verify(manifest, now, *, formal=None, emergency=None):
 
 
 def save(destination, manifest):
+    body = encode(manifest) + b"\n"
+    if len(body) > LIMIT:
+        raise ValueError("oversized delivery")
     fd, tmp = tempfile.mkstemp(dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(encode(manifest) + b"\n")
+            handle.write(body)
             handle.flush()
             os.fsync(handle.fileno())
         # Publish once. Never replace an existing cycle, even on a rerun.
         os.link(tmp, destination)
     finally:
         os.unlink(tmp)
+
+
+def bundle(manifest, formal, emergency, now):
+    exports = {"formal": bounded(formal).decode(), "reserve": bounded(emergency).decode()}
+    verified = verify(manifest, now)
+    for name, text in exports.items():
+        if digest(text.encode()) != verified[name + "_sha256"]:
+            raise ValueError("export changed during collection")
+    return dict(schema="cfip-delivery-v1", inventory=manifest, **exports)
 
 
 if __name__ == "__main__":
@@ -121,4 +137,8 @@ if __name__ == "__main__":
     ap.add_argument("--formal", required=True, type=Path)
     ap.add_argument("--reserve", required=True, type=Path)
     args = ap.parse_args()
-    save(args.destination, make(args.source, args.cycle, args.formal, args.reserve, int(time.time())))
+    now = int(time.time())
+    manifest = make(args.source, args.cycle, args.formal, args.reserve, now)
+    delivery = bundle(manifest, args.formal, args.reserve, now)
+    save(args.destination, manifest)
+    save(args.destination.with_name(f"delivery-{args.cycle}.json"), delivery)

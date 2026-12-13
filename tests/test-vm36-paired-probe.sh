@@ -60,6 +60,25 @@ grep -Fxq 'socket_frame_invalid header=1 malformed=0 unattributed=1' "$tmp/reaso
 
 # Exercise the actual per-leg reader, reporting and validation with a synthetic body.
 (
+  PAIR_DIR="$tmp"
+  OBJECT_BYTES=20971520
+  # Capture the invocation without opening a network connection.
+  mkdir "$tmp/bin"
+  printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@"' >"$tmp/bin/nice"
+  chmod +x "$tmp/bin/nice"
+  export PATH="$tmp/bin:$PATH"
+  (download_range 1070) >"$tmp/args"
+  if grep -Fxq -- --range "$tmp/args"; then fail unexpected_range; fi
+  grep -Fxq 20971520 "$tmp/args" || fail full_limit
+  (OBJECT_BYTES=8388608; download_range 1070) >"$tmp/args"
+  grep -Fxq 0-8388607 "$tmp/args" || fail missing_range
+  printf 'HTTP/1.1 200 OK\r\n\r\n' >"$PAIR_DIR/headers"
+  response_matches 200 "$FULL_SHA256" || fail full_response
+  if response_matches 206 "$FULL_SHA256" || response_matches 200 bad; then fail full_validation; fi
+  printf 'HTTP/1.1 200 OK\r\nContent-Range: bytes 0-3/16\r\n\r\n' >"$PAIR_DIR/headers"
+  if response_matches 200 "$FULL_SHA256"; then fail full_range; fi
+)
+(
   PAIR_DIR="$tmp/legs"; mkdir "$PAIR_DIR"
   OBJECT_BYTES=4
   download_range() {
