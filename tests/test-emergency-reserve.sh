@@ -36,13 +36,15 @@ export CFST_EMERGENCY_RESERVE_LIMIT
 
 . "$TMP_DIR/lib.sh"
 acquire_lock() { :; }
-jq() {
-  case "$1" in
-    -e) grep -q '"success":true' ;;
-    -r) sed -n 's/.*"content":"\([^"]*\)".*/\1/p' ;;
-    *) return 2 ;;
-  esac
-}
+if ! command -v jq >/dev/null; then
+  jq() {
+    case "$1" in
+      -e) grep -q '"success":true' ;;
+      -r) sed -n 's/.*"content":"\([^"]*\)".*/\1/p' ;;
+      *) return 2 ;;
+    esac
+  }
+fi
 CF_API_TOKEN=test-token
 CF_ZONE_ID=test-zone
 CF_RECORD_NAMES='auto auto1'
@@ -51,14 +53,54 @@ CF_API_TEST_LOG="$TMP_DIR/cf-api.log"
 cf_api() {
   printf '%s\n' "$2" >> "$CF_API_TEST_LOG"
   case "$2" in
-    *name=auto1) printf '{"success":true,"result":[{"content":"104.17.1.21"}]}\n' ;;
-    *) printf '{"success":true,"result":[{"content":"104.17.1.20"}]}\n' ;;
+    *name=auto1) printf '{"success":true,"result":[{"name":"auto1","type":"A","content":"104.17.1.21"}]}\n' ;;
+    *) printf '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.20"}]}\n' ;;
   esac
 }
 occupied_result="$(emergency_reserve_occupied_ips | sort)"
 [ "$occupied_result" = $'104.17.1.20\n104.17.1.21' ] || { echo "active Cloudflare slot lookup returned unexpected addresses" >&2; exit 1; }
 [ "$(wc -l < "$CF_API_TEST_LOG")" -eq 2 ] || { echo "reserve exclusion did not query every managed slot" >&2; exit 1; }
+LOG_FILE="$TMP_DIR/dns.log"
+if type -P jq >/dev/null; then
+  cf_api() { printf '%s\n' "$bad"; }
+  for bad in \
+    '{"success":true,"result":[{"name":"other","type":"A","content":"104.17.1.21"}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"AAAA","content":"104.17.1.21"}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"},{}]}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"}],"result_info":{"total_count":2}}' \
+    '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"}]}{}'; do
+    if (CF_RECORD_NAMES=auto; emergency_reserve_occupied_ips) >/dev/null 2>&1; then exit 1; fi
+  done
+fi
+cf_api() {
+  test "$1" = GET || return 99
+  printf 'get\n' >>"$TMP_DIR/attempts"
+  if [ "$(wc -l <"$TMP_DIR/attempts")" = 2 ]; then
+    printf '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.21"}]}\n'
+    return 0
+  fi
+  printf '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.99"}]}\n'
+  return 56
+}
+if (emergency_reserve_occupied_ips) >"$TMP_DIR/partial" 2>/dev/null; then exit 1; fi
+test "$(wc -l <"$TMP_DIR/attempts")" = 3
+test "$(cat "$TMP_DIR/partial")" = 104.17.1.21
+cf_api() {
+  test "$1" = GET || return 99
+  printf 'get\n' >>"$TMP_DIR/recovered"
+  case "$(wc -l <"$TMP_DIR/recovered")" in
+    1) printf '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.99"}]}\n'; return 28 ;;
+    2) printf '{"success":true,"result":[{"name":"auto","type":"A","content":"104.17.1.20"}]}\n' ;;
+    3) printf '{"success":true,"result":[{"name":"auto1","type":"A","content":"104.17.1.21"}]}\n' ;;
+    *) return 99 ;;
+  esac
+}
+test "$(emergency_reserve_occupied_ips)" = $'104.17.1.20\n104.17.1.21'
+test "$(wc -l <"$TMP_DIR/recovered")" = 3
 cf_api() { printf '{"success":false,"result":[]}\n'; }
+if (emergency_reserve_command) >/dev/null 2>&1; then exit 1; fi
+test ! -e "$EMERGENCY_RESERVE_HISTORY_FILE"
+test -z "$(find "$APP_DIR" -name 'emergency-reserve-occupied.tmp.*')"
 if (emergency_reserve_occupied_ips) >/dev/null 2>&1; then
   echo "reserve exclusion did not fail closed when Cloudflare GET failed" >&2
   exit 1
