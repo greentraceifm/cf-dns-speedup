@@ -1,5 +1,13 @@
 # CFIP V2.1 实施与验收记录
 
+## 2026-12-13 VM36 备用查询实机通过，定时导入待验收
+
+- 北京时间 04:35:11 旧版 `import_failed`。当时没有保存 curl 退出码，无法确定更细原因。PR #5 `b0bd0e6` 加入传输错误处理和一次共享重试，发布备份 `/root/openwrt-backup/vm36-release-b0bd0e6747d4.XXHeBIcH`。
+- PR #5 新增的 `jq test()` 在 VM36 精简版上对正常样例也报缺少 Oniguruma。常规审计经另一查询函数成功，未能发现该回归。PR #6 `7df7a96` 改用字符码检查和原有 IPv4 校验。生产备份 `/root/openwrt-backup/vm36-release-7df7a96888d5.XXcdKHcO`。`main` 合并 `8ce0827`，文件与发布提交相同。
+- 断网 Linux 严格锁全量回归、26 项发布包测试、14 项当前基线事务场景及 GitHub Linux CI `49075757897`、`49075801583` 通过。`VM36_RELEASE=PASS`，正式同步器摘要未变，四把锁释放后复验通过。未变更 DNS、PassWall 或调度。
+- 研发分支 `372cae5` 包含独立只读核验工具。21 项 V2 本地测试通过。生产回读 `RESERVE_LOOKUP=PASS records=5 distinct=5 resolvers=3`。四次 HTTP 204 仅证明连通。旧冠军池 10 条均因时效被拒，14 个历史路径地址均过期，独立配对入口未就绪。真实热备 0，未启用自动接管。
+- 当前 `PARTIAL`。12 月 14 日 05:15 起按北京时间检查 04:35 实际导入日志与当轮库存交付。不得把本次查询结果计入自然周期。
+
 ## 2026-12-13 正式签名升级与库存发布通过（整体 PARTIAL）
 
 - `.110` 受限发布器 v1 到 v2 返回 `CFIP_CHANNEL_UPDATE=PASS`，`.140` 调用端更新及自检通过。PR #3 合并 `24492fe`，Linux CI `49071568883` 通过。清单旁的正式签名与仓库签名均为 314 字节，SHA256 `48af4d8de91d4eaacf1da012f05300ec743d27b0a19ad7088fa024d75987c288`。无需重复登记或签名。
