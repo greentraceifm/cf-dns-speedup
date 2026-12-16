@@ -966,8 +966,16 @@ if [[ -n $measure ]]; then
       if [[ $measure == --calibrate-active ]]; then
         [[ $corroboration == *" byte_check=consistent "* ]] || die "calibration byte attribution rejected"
         if [[ $port == 1070 ]]; then
-          [[ $corroboration == *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]] ||
+          if [[ $corroboration != *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]]; then
+            if [[ $corroboration == *" opens=unavailable"* ]]; then issue=counters_unavailable
+            elif (( !delta )); then issue=frame_ambiguous
+            elif (( linked < 2 )); then issue=few_frames
+            elif [[ $observed != "127.0.0.1:$local_port "* ]]; then issue=caller_mismatch
+            else issue=tcp_counts
+            fi
+            printf 'CAL_PEER_REJECT=%s\n' "$issue" >&2
             die "calibration production peer rejected"
+          fi
         else
           [[ $port == 19170 && $peer == "$incumbent:443" ]] || die "calibration isolated peer rejected"
         fi

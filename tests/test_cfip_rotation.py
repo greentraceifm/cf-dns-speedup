@@ -64,6 +64,16 @@ class Rotation(unittest.TestCase):
             with self.assertRaises(rot.ReceiptError):
                 rot.parse(bad, OLD, IP, NOW, NOW+40, calibration=True)
 
+    def test_calibration_peer_rejection(self):
+        for code in ("tcp_counts", "few_frames", "frame_ambiguous", "caller_mismatch",
+                     "counters_unavailable", "private"):
+            report = dict(mode="calibration")
+            raw = f"CAL_PEER_REJECT={code}\nERROR: calibration production peer rejected\nDRILL_RC=1"
+            rot.record_response(report, raw.encode(), NOW)
+            self.assertEqual(report.get("peer_issue"), code if code != "private" else None)
+            self.assertNotIn("samples", report)
+            self.assertNotIn("private", json.dumps(report))
+
     def test_calibration_timeout(self):
         report = dict(mode="calibration")
         raw = (b"CALIBRATION_RESERVED=83886080\nleg=1 mode=production_socks_1070 transfer=rejected "

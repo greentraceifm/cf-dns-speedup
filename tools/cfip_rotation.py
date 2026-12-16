@@ -296,6 +296,11 @@ def record_response(result, raw, end):
         for issue in ("production peer", "isolated peer", "byte attribution", "environment"):
             if any(line.endswith(f"calibration {issue} rejected") for line in lines):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")
+        if calibration and result["reason"] == "calibration_production_peer":
+            codes = [s for s in lines if s.startswith("CAL_PEER_REJECT=")]
+            if len(codes) == 1 and codes[0].split("=", 1)[1] in {
+                    "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts"}:
+                result["peer_issue"] = codes[0].split("=", 1)[1]
         return
     try:
         samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
