@@ -141,7 +141,7 @@ sync_files '2026-12-12 05:05:01' updated "$id"
 check sync_timeout unverified_sync unverified_sync 1 '2026-12-12 04:38:13 reserve_observation'
 
 # A failed sync appends history without replacing the last successful latest.
-for status in failed failed_rolled_back rollback_failed; do
+for status in failed failed_rolled_back rollback_failed manual_review; do
     baseline
     sync_event '2026-12-12 05:00:01' "$status" 20261212T050000-517 >> "$history"
     check "$status" sync_failed

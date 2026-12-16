@@ -1,0 +1,177 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import cfip_rotation as rot
+
+NOW = 1797146359
+IP = "104.17.153.207"
+OLD = "162.159.237.251"
+SLOTS = dict(zip(rot.shadow.replay.slot_names("auto"), [OLD] + [f"104.17.2.{i}" for i in range(4)]))
+
+
+def receipt():
+    out = ["RETEST_RESERVED=83886080"]
+    for i, role in enumerate(rot.ORDER):
+        ip = IP if role == "candidate" else OLD
+        out.append(f"sample={NOW+10*i} mode=isolated_fixed_{role} peer={ip}:443 local=redacted "
+                   "http=200 bytes=20971520 elapsed=5.000000 MiBps=4.000 "
+                   f"body_sha256={rot.shadow.BODY} byte_check=consistent byte_frames=3 edge_reply_bytes=21500000")
+    return out + [f"VM36_PROFILE_DRILL=PASS auto_A_record={OLD} candidate={IP} parsed=3 malformed_rejected=1 "
+                  "staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 "
+                  "production_candidate_samples=0 timing=retest_v1", "DRILL_RC=0"]
+
+
+class Rotation(unittest.TestCase):
+    def test_live_audit(self):
+        snapshot = ("STABLE_LIVE_ATTEMPT=1 verified occupancy_known=1 real_header_verified_format=0 "
+                    "real_path_id_valid=0 real_profile_format_valid=0 real_qualified=0 final=0 "
+                    "real_stale_timestamp=14\nSTABLE_LIVE=verified\n"
+                    "PAIR_LAYOUT=absent inbounds=3 vmess=1 api=false probe_ports=0\n")
+        with patch.object(rot.source, "_read_bytes", return_value=snapshot.encode()) as read:
+            self.assertEqual(rot.production_status()["real_stale_timestamp"], 14)
+            for field in ("absent", "STABLE_LIVE=verified", "final=0"):
+                read.return_value = snapshot.replace(field, "unknown").encode()
+                with self.assertRaises((KeyError, ValueError)):
+                    rot.production_status()
+
+    def test_transport(self):
+        with patch.object(subprocess, "check_output", return_value=b"ok") as call:
+            rot.source._read_bytes("date")
+            self.assertNotIn("input", call.call_args.kwargs)
+            rot.source._read_bytes("date", payload=b"fixed")
+            self.assertNotIn("stdin", call.call_args.kwargs)
+        self.assertIn(b"reserve_pair_budget() (", rot.wire(IP))
+        with self.assertRaises(ValueError):
+            rot.wire("127.0.0.1")
+
+    def test_cross_day_rotation(self):
+        row = dict(ip=IP, epoch=NOW-86400, minimum=3.7, formal=False)
+        rows = [dict(row, epoch=NOW, ip=OLD, minimum=4, formal=True), row]
+        attempt = dict(ip=IP, start=NOW-3600)
+        self.assertEqual(rot.queue(rows, [], NOW)[0], row)
+        self.assertEqual(rot.queue(rows, [attempt], NOW), rows[:1])
+        day_old = dict(attempt, start=NOW-86400, floor=3.8)
+        self.assertEqual(rot.queue(rows, [day_old], NOW+3600)[0], row)
+        self.assertEqual(rot.queue(rows, [day_old], NOW)[0], rows[0])
+        self.assertEqual(rot.queue([row], [dict(attempt, status="busy")], NOW), [row])
+        self.assertFalse(rot.queue(rows, [dict(attempt, start=NOW-10)], NOW))
+        self.assertFalse(rot.queue(rows, [], NOW+172801))
+        with self.assertRaises(ValueError):
+            rot.queue(rows, [dict(attempt, start=NOW+1)], NOW)
+
+    def test_receipt(self):
+        def parse(lines):
+            return rot.parse(lines, OLD, IP, NOW, NOW+260)
+        self.assertEqual(len(parse(receipt())), 4)
+        for before, after in ((IP, OLD), ("200 ", "206 "), ("20971520", "1"), ("consistent", "unknown"),
+                              ("4.000 ", "4.500 "), (rot.shadow.BODY, "0"*64), ("frames=3", "frames=1"),
+                              ("isolated_fixed", "production"), (str(NOW+30), str(NOW+150))):
+            lines = receipt()
+            index = 4 if before == str(NOW+30) else 2
+            lines[index] = lines[index].replace(before, after)
+            with self.assertRaises(ValueError, msg=before):
+                parse(lines)
+        for lines in (receipt()[1:], receipt()[:-1], receipt()[:2]+receipt()[3:], receipt()[:3]+receipt()[2:]):
+            with self.assertRaises(ValueError):
+                parse(lines)
+
+    def test_receipt_diagnostics(self):
+        for old, new, code in [
+                ("MiBps=4.000", "MiBps=4.008", "rate"),
+                ("http=200", "http=206", "sample_identity_or_body"),
+                ("byte_frames=3", "byte_frames=1", "byte_range"),
+                ("elapsed=5.000000", "elapsed=0.000000", "leg_window"),
+                ("consistent byte_frames=3 edge_reply_bytes=21500000", "unknown byte_frames=2 byte_issue=private", "byte_evidence"),
+                ("consistent byte_frames=3 edge_reply_bytes=21500000", "unknown byte_frames=1 byte_issue=few_frames", "byte_few_frames")]:
+            lines = receipt()
+            lines[3] = lines[3].replace(old, new)
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, "\n".join(lines).encode(), NOW+60)
+            self.assertEqual((report["reason"], report["receipt_error"], report["failed_leg"], report["role"]),
+                             ("invalid_receipt", code, 3, "candidate"))
+            self.assertNotIn("samples", report)
+            self.assertNotIn("private", json.dumps(report))
+        for lines, code in [(receipt()[1:], "reservation"), (receipt()[:-3]+receipt()[-2:], "sample_count"),
+                            (receipt()[1:2]+receipt()[:1]+receipt()[2:], "reservation"),
+                            (["DRILL_RC=1"]+receipt(), "terminal"),
+                            (["VM36_PROFILE_DRILL=FAIL"]+receipt(), "terminal"),
+                            (receipt()[:-2]+["DRILL_RC=0"], "terminal")]:
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, "\n".join(lines).encode(), NOW+60)
+            self.assertEqual(report["receipt_error"], code)
+            self.assertNotIn("failed_leg", report)
+
+    def test_redacted_timeout(self):
+        raw = (b"2026-12-13 20:53:34 using PassWall runtime JSON fallback: global.json\n"
+               b"slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout\n"
+               b"slot=auto1 resolver=1.1.1.1 attempt=2 reason=timeout\n"
+               b"2026-12-13 20:53:45 ERROR: slot resolver failed\nDRILL_RC=1\n")
+        report = {}
+        rot.record_response(report, raw, NOW)
+        self.assertEqual(report, dict(status="rejected", end=NOW, drill_rc=1, reservation_seen=False,
+                         complete_legs=0, slot="auto1", resolver="1.1.1.1", reason="dns_timeout", attempt=2,
+                         response_sha256="e58a2916e9396a549678594d1ac2bdf898d7b11b6ae8c091621bc5c839360541"))
+        for data, reason in [(raw.replace(b"attempt=2", b"attempt=3"), "dns_timeout"),
+                             (raw.replace(b"timeout", b"private"), "drill_failed"),
+                             (b"private", "missing_terminal"), (b"\xff", "invalid_encoding"),
+                             (b"private\nDRILL_RC=0\n", "invalid_receipt")]:
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, data, NOW)
+            self.assertEqual(report["reason"], reason)
+            self.assertNotIn("private", json.dumps(report))
+            self.assertNotIn("samples", report)
+
+    def test_transfer_diagnostics_never_earn_credit(self):
+        line = ("leg=1 mode=isolated_fixed_incumbent transfer=rejected rc=28 http=200 "
+                "bytes=9367700 file_bytes=9367700 elapsed=35.000000 phases=unknown")
+        full = line.replace("9367700", "20971520").replace("rc=28", "rc=0")
+        for diagnostic, reason in [(line, "curl_timeout"), (line.replace("rc=28", "rc=56"), "curl_failed"),
+                                   (line.replace("rc=28", "rc=0"), "byte_count"), (full, "body_digest"),
+                                   (full.replace("http=200", "http=503"), "http_status")]:
+            report = {}
+            raw = f"RETEST_RESERVED=83886080\n{diagnostic} private\nDRILL_RC=1\n".encode()
+            rot.record_response(report, raw, NOW)
+            self.assertEqual((report["status"], report["reason"]), ("transfer_failed", reason))
+            self.assertNotIn("samples", report)
+            self.assertNotIn("private", json.dumps(report))
+            if reason == "curl_timeout":
+                self.assertEqual((report["received"], report["seconds"]), (9367700, 35))
+        for lines in ([line, line], [line.replace("incumbent", "candidate")], [line.replace("leg=1", "leg=3")]):
+            self.assertEqual(rot.failed_transfer(lines, 0), {})
+
+    def test_recovered_timeout_and_cleanup(self):
+        lines = ["slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout"] + receipt()
+        for suffix, status in [([], "isolated_complete"), (["drill cleanup incomplete", "DRILL_RC=90"],
+                                                          "cleanup_failed")]:
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, "\n".join(lines+suffix).encode(), NOW+45)
+            self.assertEqual(report["status"], status)
+            self.assertTrue(report["reservation_seen"])
+            self.assertEqual("samples" in report, not suffix)
+
+    def test_record_once_even_on_failure(self):
+        row = dict(ip=IP, epoch=NOW-3600, minimum=3.7, formal=False)
+        with (tempfile.TemporaryDirectory() as temp, patch.object(rot, "HOME", Path(temp)),
+              patch.object(rot, "production_status", return_value=dict(final=0)),
+              patch.object(rot.source, "read_live_slots", return_value=(NOW, NOW, SLOTS)),
+              patch.object(rot, "candidates", return_value=("cycle", "inventory", [row])),
+              patch.object(rot.source, "_read_bytes", side_effect=ValueError("timeout")) as read,
+              patch.object(rot.time, "time", return_value=NOW)):
+            (rot.HOME / "inventory").mkdir()
+            self.assertEqual(rot.run(False)["status"], "plan")
+            with self.assertRaises(ValueError):
+                rot.run(True)
+            self.assertEqual(rot.run(True)["status"], "skip")
+            read.assert_called_once()
+            record, = (rot.HOME / "rotation").glob("result-*.json")
+            self.assertEqual(json.loads(record.read_bytes())["status"], "transport_unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()

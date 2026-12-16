@@ -15,6 +15,9 @@ drill_limits --measure-current-low-speed
    $timing == ' timing=current_low_speed_v1' ]] || fail slow_current_only
 drill_limits --measure-contrast
 [[ ${ports[*]} == '1070 19171 19171 1070' && $account == 1 && $timing == ' timing=contrast_v1' ]] || fail contrast_order
+drill_limits --measure-retest
+[[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
+   $object_bytes == 20971520 ]] || fail retest_order
 drill_limits ""
 [[ ${#ports[@]} == 0 && $account == 0 ]] || fail parse_only_download
 drill_limits --measure-low-speed
@@ -226,6 +229,33 @@ done
     if drill_lookup_slot "$name" 127.0.0.1 2>/dev/null; then fail retried_error; fi
     [[ $attempts == 1 ]] || fail negative_retry
   done
+  drill_limits --measure-retest
+  waits=0 delays=0
+  drill_require_time() {
+    case "$1" in
+      4) attempts=$((attempts+1)) ;;
+      5) waits=$((waits+1)) ;;
+      *) fail unbudgeted_wait ;;
+    esac
+  }
+  sleep() { [[ $1 == 1 ]] || fail delay; delays=$((delays+1)); }
+  slot_ip() {
+    if (( attempts < 3 )); then return 75; fi
+    printf '192.0.2.2\n'
+    return "$third_rc"
+  }
+  attempts=0 third_rc=0
+  drill_lookup_slot "$name" 1.1.1.1 2>/dev/null || fail delayed_retry
+  [[ $attempts == 3 && $delays == 1 && $waits == 1 && $resolved_slot == 192.0.2.2 ]] || fail retry_limits
+  attempts=0
+  if drill_lookup_slot "$name" 1.1.1.1 2>/dev/null; then fail extra_retry_reused; fi
+  [[ $attempts == 2 && $delays == 1 ]] || fail group_retry_limit
+  for third_rc in 75 1 2 3; do
+    drill_limits --measure-retest
+    attempts=0
+    if drill_lookup_slot "$name" 1.1.1.1 2>/dev/null; then fail ignored_third_failure; fi
+    [[ $attempts == 3 ]] || fail unbounded_retest
+  done
 )
 
 (
@@ -335,6 +365,25 @@ ${new/1002/1003}"
   [[ $byte_frames == 2 ]] || fail byte_progress
   table=${fixture_reply/22000000/120}
   if drill_note_bytes; then fail reply_decreased; fi
+  measure=--measure-retest
+  ( byte_valid=0; [[ $(drill_byte_result) == *" byte_issue=progress" ]] ) || fail invalid_progress
+  ( byte_frames=1; [[ $(drill_byte_result) == *" byte_issue=few_frames" ]] ) || fail invalid_frames
+  ( local_port=4001; [[ $(drill_byte_result) == *" byte_issue=port" ]] ) || fail invalid_port
+  ( table=""; [[ $(drill_byte_result) == *" byte_issue=counter_read" ]] ) || fail counter_missing
+  [[ $(drill_byte_result) == *" byte_issue=counter_range" ]] || fail counter_range
+  drill_poll_init
+  [[ ! -e $tmp/poll ]] || fail timer_residue
+  sleep() { [[ $1 == 1 ]] && normal=1; }
+  fast_polls=0 normal=0 byte_frames=1
+  drill_poll_wait
+  [[ $fast_polls == 1 && $normal == 0 ]] || fail timer
+  byte_frames=2
+  drill_poll_wait
+  [[ $normal == 1 ]] || fail stop_fast_polling
+  fast_polls=8 normal=0 byte_frames=0
+  drill_poll_wait
+  [[ $normal == 1 ]] || fail cap_fast_polling
+  exec {poll_fd}>&-
   drill_reset_body
   [[ ! -s $tmp/body ]] || fail stale_body
   byte_frames=0 last_size=0 last_reply=0

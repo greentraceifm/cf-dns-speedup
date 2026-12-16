@@ -226,9 +226,18 @@ def tcp_stamp(pid):
     return TcpStamp((pid, int(stat[19])), *counts)
 
 
-def quiet_frame(pid):
+def quiet_frame(pid, *, baseline=False):
     before = tcp_stamp(pid)
-    flows = held_sockets(pid)
+    # A previous fixture may close an fd between iterdir and readlink.
+    # Discard the entire partial frame; never reset the original TCP stamp.
+    for attempt in range(3):
+        try:
+            flows = held_sockets(pid)
+            break
+        except FileNotFoundError:
+            if not baseline or attempt == 2 or tcp_stamp(pid) != before:
+                raise EvidenceError("unstable descriptor snapshot") from None
+            time.sleep(0.02)
     if tcp_stamp(pid) != before:
         raise EvidenceError("unstable TCP snapshot")
     return QuietFrame(before, flows)
@@ -294,7 +303,7 @@ def held_transfer(pid, upstream_pid, origin, passwords, lane, edge, *, existing,
                 old = pool.submit(download, ORDINARY_PORT, origin.server_port, None, None, lambda _: old_ready.set())
                 if not old_ready.wait(8):
                     raise AssertionError("existing transfer did not start")
-            baseline = quiet_frame(pid)
+            baseline = quiet_frame(pid, baseline=True)
             if len(baseline.flows) != (2 if existing else 0):
                 raise EvidenceError("unexpected ordinary baseline")
             # Two ordinary callers share the same listener, never the same request key.

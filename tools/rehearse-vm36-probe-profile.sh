@@ -15,6 +15,7 @@ drill_limits() {
   timing=""
   ports=()
   account=0
+  extra_dns_retry=0
   completed_legs=0
   object_host=greentrace-speedtest.pages.dev
   object_path=/20mb.bin
@@ -35,6 +36,12 @@ drill_limits() {
       ports=(1070 19171 19171 1070)
       account=1
       timing=" timing=contrast_v1"
+      ;;
+    --measure-retest)
+      ports=(19170 19171 19171 19170)
+      account=1
+      extra_dns_retry=1
+      timing=" timing=retest_v1"
       ;;
     --measure-isolated) ports=(1070 19170 19171 19171 19170 1070) ;;
     --measure-video|--measure-video-ranges)
@@ -176,7 +183,7 @@ slot_ip() {
 
 drill_lookup_slot() {
   local attempt rc reason
-  for attempt in 1 2; do
+  for attempt in 1 2 3; do
     drill_require_time 4
     if resolved_slot=$(slot_ip "$1" "$2"); then return 0; else rc=$?; fi
     case $rc in
@@ -186,7 +193,15 @@ drill_lookup_slot() {
       *) reason=invalid_or_failed ;;
     esac
     printf 'slot=%s resolver=%s attempt=%d reason=%s\n' "${1%%.*}" "$2" "$attempt" "$reason" >&2
-    [[ $rc == 75 && $attempt == 1 ]] || return 1
+    [[ $rc == 75 ]] || return 1
+    if (( attempt == 2 && extra_dns_retry )); then
+      # One delayed retry across the entire isolated group, including final DNS checks.
+      extra_dns_retry=0
+      drill_require_time 5
+      sleep 1
+    elif (( attempt != 1 )); then
+      return 1
+    fi
   done
 }
 
@@ -233,7 +248,7 @@ drill_stop_child() {
 # Anchor the watchdog in the original directory. Never follow a replacement
 # path or terminate a process based on a PID file alone.
 drill_remove_files() {
-  rm -f -- "$1"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,part0,part1,part2,metrics,guard,private.pid}
+  rm -f -- "$1"/{baseline,profile.json,modified,probe-password,private.json,curl.conf,body,part0,part1,part2,metrics,guard,private.pid,poll}
 }
 
 drill_owner_alive() {
@@ -506,22 +521,46 @@ drill_note_bytes() {
   local pair=${1:-} size reply
   [[ -s $tmp/body ]] || return 0
   drill_require_time 7
-  size=$(wc -c <"$tmp/body") || return 1
-  if [[ -z $pair ]]; then pair=$(drill_flow_pair) || return 1; fi
-  reply=$(drill_reply_bytes "$pair") || return 1
-  [[ -z $byte_pair || $pair == "$byte_pair" ]] || return 1
-  (( size >= last_size && reply >= last_reply && reply >= size && reply <= 26214400 )) || return 1
+  size=$(wc -c <"$tmp/body") || { byte_issue=size; return 1; }
+  if [[ -z $pair ]]; then pair=$(drill_flow_pair) || { byte_issue=pair; return 1; }; fi
+  reply=$(drill_reply_bytes "$pair") || { byte_issue=counter_read; return 1; }
+  [[ -z $byte_pair || $pair == "$byte_pair" ]] || { byte_issue=pair; return 1; }
+  (( size >= last_size && reply >= last_reply && reply >= size && reply <= 26214400 )) ||
+    { byte_issue=progress; return 1; }
   if (( size > last_size && reply > last_reply )); then byte_frames=$((byte_frames+1)); fi
   byte_pair=$pair last_size=$size last_reply=$reply
 }
 
 drill_byte_result() {
-  local reply
-  if (( byte_valid && byte_frames >= 2 )) && [[ $byte_pair == "127.0.0.1:$local_port "* ]] &&
-     reply=$(drill_reply_bytes "$byte_pair") && (( reply >= last_reply && reply >= 20971520 && reply <= 26214400 )); then
-    printf ' byte_check=consistent byte_frames=%d edge_reply_bytes=%d' "$byte_frames" "$reply"
+  local reply issue
+  if (( !byte_valid )); then issue=${byte_issue:-frame_lost}
+  elif (( byte_frames < 2 )); then issue=few_frames
+  elif [[ $byte_pair != "127.0.0.1:$local_port "* ]]; then issue=port
+  elif ! reply=$(drill_reply_bytes "$byte_pair"); then issue=counter_read
+  elif (( reply < last_reply || reply < 20971520 || reply > 26214400 )); then issue=counter_range
   else
-    printf ' byte_check=unknown byte_frames=%d' "$byte_frames"
+    printf ' byte_check=consistent byte_frames=%d edge_reply_bytes=%d' "$byte_frames" "$reply"
+    return 0
+  fi
+  printf ' byte_check=unknown byte_frames=%d' "$byte_frames"
+  if [[ ${measure:-} == --measure-retest ]]; then printf ' byte_issue=%s' "$issue"; fi
+}
+
+# VM36 sleep accepts whole seconds only. A private empty pipe gives Bash
+# a bounded timer without consuming script stdin or running a helper process.
+drill_poll_init() {
+  mkfifo "$tmp/poll" || return 1
+  exec {poll_fd}<>"$tmp/poll" || return 1
+  rm -f -- "$tmp/poll"
+}
+
+drill_poll_wait() {
+  local unused
+  if [[ $measure == --measure-retest ]] && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
+    fast_polls=$((fast_polls+1))
+    if read -r -t 0.25 -u "$poll_fd" unused; then return 1; else [[ $? == 142 ]]; fi
+  else
+    sleep 1
   fi
 }
 
@@ -788,10 +827,21 @@ if [[ -n $measure ]]; then
       $4~/:(19170|19171)$/ {if(index($7,owner)!=1 || $4!~/^127[.]0[.]0[.]1:/) bad=1; n++}
       END{exit (bad || n!=2)}' || die "unexpected private listeners"
   }
+  if [[ $measure == --measure-retest ]]; then drill_poll_init || die "poll timer unavailable"; fi
   for port in "${ports[@]}"; do
+    if [[ $measure == --measure-retest ]]; then
+      awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
+      drill_baseline
+      if (( !completed_legs )); then
+        ( APP_DIR=/root/cf-dns-speedup; reserve_pair_budget "$(date +%s)" "$object_bytes" ) ||
+          die "shadow budget unavailable"
+        echo RETEST_RESERVED=83886080
+      fi
+    fi
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
     delta=0; linked=0; prior=""; observed=""; corroboration=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
+    byte_issue="" fast_polls=0
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent
@@ -824,7 +874,7 @@ if [[ -n $measure ]]; then
     cl=""
     # A dial in SYN_SENT is not a usable frame. Let the initial handshake
     # finish first. TCP counters still span the full interval from baseline.
-    if (( account )); then sleep 1; fi
+    if (( account )); then drill_poll_wait || die "poll timer failed"; fi
     while kill -0 "$curl_pid" 2>/dev/null; do
       drill_require_time
       (( tick <= leg_end )) || die "download deadline exceeded"
@@ -852,6 +902,7 @@ if [[ -n $measure ]]; then
           read -r cl tuple <<<"$frame"
           if (( account && byte_valid )); then drill_note_bytes "$frame" || byte_valid=0; fi
         elif (( account )) && [[ -n $cl || -s $tmp/body ]]; then
+          if (( byte_valid )); then byte_issue=frame_lost; fi
           byte_valid=0
         fi
       elif (( delta )); then
@@ -862,7 +913,7 @@ if [[ -n $measure ]]; then
           drill_note_frame "$frame"
         fi
       fi
-      sleep 1
+      drill_poll_wait || die "poll timer failed"
     done
     rc=0; wait "$curl_pid" || rc=$?; curl_pid=""
     drill_require_time

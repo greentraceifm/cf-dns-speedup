@@ -7,11 +7,38 @@ export LC_ALL=C
 
 OBJECT_URL=https://greentrace-speedtest.pages.dev/20mb.bin
 OBJECT_BYTES=8388608
+FULL_SHA256=ae07013a948fc3b2bbe699e25522e6d6e20e0bc298fceb051a755f3a860b32f3
 PAIR_HEADER=$'task_id\tsequence\tpath_mode\tstart_epoch\texpires_epoch\trequested_candidate\tproxy_pid\tsocks_port\tcurl_local\toutbound_local\tactual_peer\tattribution\tprofile_sha256\turl\texpected_bytes\thttp\treceived_bytes\telapsed_s\tMiBps\tbody_sha256\tcurl_rc\ttransfer\tcorroborated_peer\tcorroboration'
 PAIR_DIR=""
 DOWNLOAD_PID=""
 STOP_REASON=""
 LEGS_STARTED=0
+
+# Reserve the entire four-leg run under the project lock. No refunds on
+# partial downloads, termination or retries. Beijing has a fixed UTC+8 offset.
+reserve_pair_budget() (
+  local now="$1" size="$2" file="$APP_DIR/shadow-download.budget" previous=0 spent=0 day temp
+  umask 077
+  [[ "$now" =~ ^[1-9][0-9]{9}$ && ( "$size" == 8388608 || "$size" == 20971520 ) ]] || return 1
+  day=$(((now+28800)/86400))
+  (( (now+28800)%86400 < 86100 )) || return 1
+  [[ ! -L "$file" && ! -L "$file.lock" ]] || return 1
+  exec 7>>"$file.lock" || return 1
+  flock -n 7 || return 1
+  if [[ -e "$file" ]]; then
+    [[ -f "$file" && "$(wc -c <"$file")" -le 24 ]] || return 1
+    IFS=' ' read -r previous spent <"$file" || return 1
+    [[ "$previous" =~ ^[1-9][0-9]{9}$ && "$spent" =~ ^(0|[1-9][0-9]{0,9})$ ]] || return 1
+    cmp -s "$file" <(printf '%s %s\n' "$previous" "$spent") || return 1
+    (( previous <= now && spent <= 1073741824 )) || return 1
+    if (( (previous+28800)/86400 < day )); then spent=0; fi
+  fi
+  spent=$((spent+4*size))
+  (( spent <= 1073741824 )) || return 1
+  temp="$(mktemp "$file.XXXXXX")" || return 1
+  trap 'rm -f "$temp"' EXIT
+  printf '%s %s\n' "$now" "$spent" >"$temp" && mv -f "$temp" "$file"
+)
 
 stop_download() {
   local stat_line
@@ -87,10 +114,12 @@ socket_frame() {
 
 download_range() {
   # Bash counts KiB for this limit. It also bounds writes with an unknown Content-Length.
-  ulimit -f 8192
+  local -a range=(--range "0-$((OBJECT_BYTES-1))")
+  if [[ "$OBJECT_BYTES" == 20971520 ]]; then range=(); fi
+  ulimit -f "$(((OBJECT_BYTES+1023)/1024))" || return 1
   exec nice -n 10 curl -q -sS --globoff --http1.1 --proto '=https' \
     --noproxy '' --socks5-hostname "127.0.0.1:$1" --connect-timeout 8 --max-time 40 \
-    --limit-rate 12M --max-filesize "$OBJECT_BYTES" --range "0-$((OBJECT_BYTES-1))" \
+    --limit-rate 12M --max-filesize "$OBJECT_BYTES" "${range[@]}" \
     -H 'Accept-Encoding: identity' -D "$PAIR_DIR/headers" -o "$PAIR_DIR/body" \
     -w '%{http_code}\t%{size_download}\t%{time_total}\t%{local_port}\n' "$OBJECT_URL"
 }
@@ -105,6 +134,17 @@ range_matches() {
           span[2] ~ /^[0-9]+$/ && span[2]+0>last)
     }
     END {exit !(ok && count==1)}' "$PAIR_DIR/headers"
+}
+
+response_matches() {
+  if [[ "$OBJECT_BYTES" == 20971520 ]]; then
+    [[ "$1" == 200 && "$2" == "$FULL_SHA256" ]] &&
+      awk '/^HTTP\// {ok=($1=="HTTP/1.1" && $2=="200")}
+           tolower($1)=="content-range:" {ok=0}
+           END {exit !ok}' "$PAIR_DIR/headers"
+  else
+    [[ "$1" == 206 ]] && range_matches
+  fi
 }
 
 measure_leg() {
@@ -165,12 +205,16 @@ measure_leg() {
   [[ "$http" =~ ^[0-9]{3}$ ]] || http=000
   [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
   decimal_value "$elapsed" || elapsed=0
-  if [[ -z "$STOP_REASON" && "$rc" == 0 && "$http" == 206 && "$bytes" == "$OBJECT_BYTES" ]] &&
-     [[ "$(wc -c <"$PAIR_DIR/body")" -eq "$OBJECT_BYTES" ]] && range_matches &&
+  if [[ -z "$STOP_REASON" && "$rc" == 0 && "$bytes" == "$OBJECT_BYTES" ]] &&
+     [[ "$(wc -c <"$PAIR_DIR/body")" -eq "$OBJECT_BYTES" ]] &&
      awk -v t="$elapsed" 'BEGIN{exit !(t>0)}'; then
     digest="$(sha256sum "$PAIR_DIR/body" | awk '{print $1}')"
-    rate="$(awk -v n="$bytes" -v t="$elapsed" 'BEGIN{printf "%.3f", n/1048576/t}')"
-    transfer=complete
+    if response_matches "$http" "$digest"; then
+      rate="$(awk -v n="$bytes" -v t="$elapsed" 'BEGIN{printf "%.3f", n/1048576/t}')"
+      transfer=complete
+    else
+      digest=unknown
+    fi
   fi
   if [[ "$path" == production_socks_1070 ]]; then
     # Netns-wide counts also catch short-lived flows *between* snapshots.
@@ -305,6 +349,7 @@ run_pair() {
   initial_frame="$(socket_frame "$prod" 0 1070 "$upstream")" || initial_frame=invalid
   if [[ "$initial_frame" == wait ]]; then
     assert_canary_port_free
+    reserve_pair_budget "$(date +%s)" "$OBJECT_BYTES" || die "shadow budget unavailable or exhausted"
     render_canary_config "$candidate" "$tag" single
     start_canary
     [[ "$(listener_pid 19080)" == "$CANARY_PID" ]] || die "private listener ownership changed"
@@ -342,7 +387,9 @@ run_pair() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  [[ $# == 2 && "$1" == run ]] || { echo "Usage: bash $0 run IDLE_CLOUDFLARE_IPV4" >&2; exit 2; }
+  [[ $# == 2 && ( "$1" == run || "$1" == full-shadow ) ]] ||
+    { echo "Usage: bash $0 run|full-shadow IDLE_CLOUDFLARE_IPV4" >&2; exit 2; }
+  if [[ "$1" == full-shadow ]]; then OBJECT_BYTES=20971520; fi
   trap pair_cleanup EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
