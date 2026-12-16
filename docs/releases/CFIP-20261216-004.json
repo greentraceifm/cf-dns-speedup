@@ -1,0 +1,9 @@
+{
+  "id": "CFIP-20261216-004",
+  "reason": "Run a fixed VM36 configuration copy drill and require explicit successful exit and cleanup",
+  "scope": ["operations", "shadow"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_v3.py", "tools/cfip_rehearsal.py"],
+  "deploy": [],
+  "rollback": "060a6fd10bf8255262763619ad39346e1613cb5d"
+}

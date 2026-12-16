@@ -8,6 +8,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import cfip_calibration as cal
 import cfip_reconcile as audit
 import cfip_doctor as doctor
+import cfip_rehearsal as drill
 
 
 class V3(unittest.TestCase):
@@ -86,6 +87,20 @@ class V3(unittest.TestCase):
     def test_router_dependencies(self):
         script = (ROOT / "tools/vm36-doctor.sh").read_text("utf8")
         self.assertIn("for tool in " + " ".join(doctor.SPEC["profiles"]["vm36"]) + "; do", script)
+
+    def test_restore_only(self):
+        with self.assertRaises(ValueError):
+            drill.payload("127.0.0.1")
+        candidate = "104.21.34.75"
+        command = drill.payload(candidate).splitlines()[2]
+        self.assertEqual(command, b"bash -s -- 104.21.34.75 <<'CFIP_RESTORE_ONLY'")
+        data = (b"VM36_PROFILE_DRILL=PASS auto_A_record=172.67.74.75 candidate=104.21.34.75 "
+                b"parsed=3 malformed_rejected=1 staged_copy_restored=byte_exact "
+                b"test_listeners_after=0 live_pid_unchanged=1 production_candidate_samples=0\n"
+                b"RESTORE_RC=0\n")
+        self.assertTrue(drill.verify(data, "172.67.74.75", candidate))
+        for bad in (data[:-2], data.replace(b"after=0", b"after=1"), data + data):
+            self.assertFalse(drill.verify(bad, "172.67.74.75", candidate))
 
     @patch.object(audit, "git", return_value="tree")
     @patch.object(audit, "remote")
