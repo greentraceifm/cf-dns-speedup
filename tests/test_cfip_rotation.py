@@ -41,6 +41,19 @@ class Rotation(unittest.TestCase):
                 "byte_check=", f"corroborated_peer={OLD}:443 socket_delta=1 active_delta=2 "
                 "passive_delta=1 matching_frames=3 continuous=1 byte_check=")
         samples = rot.parse(lines, OLD, IP, NOW, NOW+40, calibration=True)
+        report = dict(mode="calibration", ip=IP, incumbent=OLD, start=NOW, executor="e"*64)
+        missing = report.copy()
+        rot.record_response(missing, "\n".join(lines).encode(), NOW+40)
+        self.assertEqual(missing["receipt_error"], "environment")
+        env = "CAL_ENV=" + " ".join(c*64 for c in "abcdf")
+        success = report.copy()
+        rot.record_response(success, "\n".join([env]+lines).encode(), NOW+40)
+        self.assertEqual(success["status"], "calibration_complete")
+        self.assertEqual(success["environment"]["profile"], "f"*64)
+        self.assertEqual(success["observed_bytes"], 83886080)
+        rejected = report.copy()
+        rot.record_response(rejected, "\n".join(lines).replace("continuous=1", "continuous=0").encode(), NOW+40)
+        self.assertEqual(rejected["role"], "production")
         self.assertEqual([s["peer"] for s in samples], [OLD]*4)
         with self.assertRaises(rot.ReceiptError):
             rot.parse(lines, OLD, IP, NOW, NOW+40)
@@ -50,6 +63,21 @@ class Rotation(unittest.TestCase):
             bad[1] = bad[1].replace(before, after)
             with self.assertRaises(rot.ReceiptError):
                 rot.parse(bad, OLD, IP, NOW, NOW+40, calibration=True)
+
+    def test_calibration_timeout(self):
+        report = dict(mode="calibration")
+        raw = (b"CALIBRATION_RESERVED=83886080\nleg=1 mode=production_socks_1070 transfer=rejected "
+               b"rc=28 http=200 bytes=401 file_bytes=401 elapsed=35.000000 phases=unknown\nDRILL_RC=1")
+        rot.record_response(report, raw, NOW)
+        self.assertEqual((report["role"], report["observed_bytes"], report["reserved_bytes"]),
+                         ("production", 401, 83886080))
+        self.assertNotIn("samples", report)
+
+    def test_calibration_shared_intent(self):
+        row = dict(ip=IP, epoch=NOW, minimum=4, formal=False)
+        attempt = dict(ip=IP, start=NOW, mode="calibration")
+        self.assertFalse(rot.queue([row], [attempt], NOW+1799))
+        self.assertEqual(rot.queue([row], [attempt], NOW+1800), [row])
 
     def test_live_audit(self):
         snapshot = ("STABLE_LIVE_ATTEMPT=1 verified occupancy_known=1 real_header_verified_format=0 "

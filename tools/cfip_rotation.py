@@ -16,11 +16,12 @@ HOME = Path.home() / "CFIP-110"
 TOOLS = Path(__file__).resolve().parent
 GATE = "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4"
 ORDER = ("incumbent", "candidate", "candidate", "incumbent")
+CAL_ORDER = ("production", "incumbent", "incumbent", "production")
 DNS_FAILURE = re.compile(
     r"slot=(auto[1-4]?) resolver=(127\.0\.0\.1|192\.168\.1\.1|1\.1\.1\.1) "
     r"attempt=([123]) reason=(timeout|NXDOMAIN|SERVFAIL|invalid_or_failed)")
 TRANSFER_FAILURE = re.compile(
-    r"leg=([1-4]) mode=isolated_fixed_(incumbent|candidate) transfer=rejected "
+    r"leg=([1-4]) mode=(isolated_fixed_incumbent|isolated_fixed_candidate|production_socks_1070) transfer=rejected "
     r"rc=([0-9]{1,3}) http=([0-9]{3}) bytes=([0-9]{1,8}) file_bytes=([0-9]{1,8}) "
     r"elapsed=([0-9]{1,3}\.[0-9]{6}) ")
 
@@ -87,17 +88,22 @@ def previous_runs(state, now):
             raise ValueError("rotation identity mismatch")
         if now - entry["start"] > 5*shadow.DAY:
             continue
-        attempt = dict(start=entry["start"], ip=entry["ip"], status="unconfirmed")
+        mode = entry.get("mode", "isolated")
+        if mode not in ("isolated", "calibration"):
+            raise ValueError("unknown rotation mode")
+        attempt = dict(start=entry["start"], ip=entry["ip"], status="unconfirmed", mode=mode)
         record = state / f"result-{key}.json"
         if record.exists():
             report = json.loads(inv.bounded(record))
             if (any(report[k] != entry[k] for k in ("start", "ip", "cycle", "source"))
-                    or report["mode"] != "isolated" or report["production_samples"] != 0):
+                    or report["mode"] != mode or report["production_samples"] != 0):
                 raise ValueError("mismatched retest result")
+            if report["status"] == "cleanup_failed":
+                raise ValueError("unresolved cleanup")
             attempt["status"] = report["status"]
             if report["status"] == "isolated_complete":
                 samples = report["samples"]
-                if (tuple(s["role"] for s in samples) != ORDER
+                if (mode != "isolated" or tuple(s["role"] for s in samples) != ORDER
                         or any(s["peer"] != (entry["ip"] if s["role"] == "candidate" else entry["slots"]["auto"])
                                or s["received"] != 20971520 or s["http"] != 200 or s["sha256"] != shadow.BODY
                                for s in samples)):
@@ -114,6 +120,8 @@ def queue(rows, attempts, now):
         if type(stamp) is not int or stamp > now:
             raise ValueError("invalid rotation clock")
         ip = str(source.project_ip(attempt["ip"]))
+        if attempt.get("mode") == "calibration":
+            continue
         if ip not in last or last[ip]["start"] < stamp:
             last[ip] = attempt
     if any(now - a["start"] < 1800 for a in attempts):
@@ -153,11 +161,11 @@ echo DRILL_RC=$rc
 
 class ReceiptError(ValueError):
     """Only fixed codes and bounded counters may cross the redaction boundary."""
-    def __init__(self, code, leg=None):
+    def __init__(self, code, leg=None, role=None):
         super().__init__(code)
         self.details = {"receipt_error": code}
         if leg is not None:
-            self.details.update(failed_leg=leg, role=ORDER[leg-1])
+            self.details.update(failed_leg=leg, role=role)
 
 
 def parse(lines, incumbent, candidate, start, end, *, calibration=False):
@@ -182,7 +190,7 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False):
         raise ReceiptError("reservation")
     samples = []
     last_end = start-5
-    order = ("production", "incumbent", "incumbent", "production") if calibration else ORDER
+    order = CAL_ORDER if calibration else ORDER
     for leg, (role, line) in enumerate(zip(order, rows, strict=True), 1):
         expected = candidate if role == "candidate" else incumbent
         path = rf"isolated_fixed_{role} peer={re.escape(expected)}:443 local=redacted"
@@ -196,19 +204,19 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False):
             rf"http=200 bytes=20971520 elapsed=(\d{{1,2}}\.\d{{6}}) MiBps=(\d{{1,8}}\.\d{{3}}) "
             rf"body_sha256={shadow.BODY} {extra}(.+)", line, re.ASCII)
         if not match:
-            raise ReceiptError("sample_identity_or_body", leg)
+            raise ReceiptError("sample_identity_or_body", leg, role)
         proof = re.fullmatch(r"byte_check=consistent byte_frames=([0-9]{1,5}) edge_reply_bytes=([0-9]{1,12})", match[4])
         if not proof:
             issue = re.fullmatch(r"byte_check=unknown byte_frames=[0-9]{1,5} byte_issue="
                                  r"(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size)", match[4])
-            raise ReceiptError("byte_" + issue[1] if issue else "byte_evidence", leg)
+            raise ReceiptError("byte_" + issue[1] if issue else "byte_evidence", leg, role)
         epoch, elapsed, speed = int(match[1]), float(match[2]), float(match[3])
         if epoch < last_end or not 0 < elapsed <= 35 or epoch + elapsed > end + 5:
-            raise ReceiptError("leg_window", leg)
+            raise ReceiptError("leg_window", leg, role)
         if abs(20/elapsed-speed) > .000501:
-            raise ReceiptError("rate", leg)
+            raise ReceiptError("rate", leg, role)
         if int(proof[1]) < 2 or not 20971520 <= int(proof[2]) <= 26214400:
-            raise ReceiptError("byte_range", leg)
+            raise ReceiptError("byte_range", leg, role)
         last_end = epoch + int(elapsed)
         samples.append(dict(epoch=epoch, role=role, peer=expected, seconds=elapsed, MiBps=speed,
                             http=200, received=20971520, sha256=shadow.BODY, frames=int(proof[1]),
@@ -218,12 +226,14 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False):
     return samples
 
 
-def failed_transfer(lines, completed):
+def failed_transfer(lines, completed, order=ORDER):
     failures = [line for line in lines if "transfer=rejected" in line]
     if len(failures) != 1 or completed >= len(ORDER):
         return {}
     match = TRANSFER_FAILURE.match(failures[0])
-    if not match or int(match[1]) != completed+1 or match[2] != ORDER[completed]:
+    role = order[completed]
+    mode = "production_socks_1070" if role == "production" else "isolated_fixed_"+role
+    if not match or int(match[1]) != completed+1 or match[2] != mode:
         return {}
     curl_rc, http, received, size = map(int, match.group(3, 4, 5, 6))
     if curl_rc == 28:
@@ -236,7 +246,7 @@ def failed_transfer(lines, completed):
         reason = "byte_count"
     else:
         reason = "body_digest"
-    return dict(reason=reason, failed_leg=completed+1, role=match[2], curl_rc=curl_rc, http=http,
+    return dict(reason=reason, failed_leg=completed+1, role=role, curl_rc=curl_rc, http=http,
                 received=received, file_bytes=size, seconds=float(match[7]))
 
 
@@ -250,14 +260,29 @@ def record_response(result, raw, end):
         return
     terminal = re.fullmatch(r"DRILL_RC=([0-9]{1,3})", lines[-1]) if lines else None
     rc = int(terminal[1]) if terminal else None
-    result.update(drill_rc=rc, reservation_seen="RETEST_RESERVED=83886080" in lines,
+    calibration = result.get("mode") == "calibration"
+    order = CAL_ORDER if calibration else ORDER
+    label = "CALIBRATION_RESERVED" if calibration else "RETEST_RESERVED"
+    result.update(drill_rc=rc, reservation_seen=f"{label}=83886080" in lines,
                   complete_legs=sum(line.startswith("sample=") for line in lines))
+    if result["reservation_seen"]:
+        transfers = [line for line in lines if line.startswith("leg=")]
+        sizes = []
+        for index, line in enumerate(transfers[:4]):
+            role = order[index]
+            mode = "production_socks_1070" if role == "production" else "isolated_fixed_"+role
+            counter = re.match(rf"leg={index+1} mode={mode} transfer=(?:complete|rejected) "
+                               r"rc=[0-9]{1,3} http=[0-9]{3} bytes=([0-9]{1,8}) ", line)
+            if not counter or int(counter[1]) > 20971520:
+                break
+            sizes.append(int(counter[1]))
+        result.update(reserved_bytes=83886080, observed_bytes=sum(sizes), observed_legs=len(sizes))
     for message, status in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
                             ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
         if any(message in line for line in lines):
             result["status"] = status
             if status == "transfer_failed":
-                result.update(failed_transfer(lines, result["complete_legs"]))
+                result.update(failed_transfer(lines, result["complete_legs"], order))
             return
     if rc == 1 and len(lines) >= 3 and lines[-2].endswith((" ERROR: slot resolver failed",
                                                            " ERROR: local slot resolver failed")):
@@ -268,24 +293,35 @@ def record_response(result, raw, end):
             return
     if rc != 0:
         result["reason"] = "drill_failed" if rc is not None else "missing_terminal"
+        for issue in ("production peer", "isolated peer", "byte attribution", "environment"):
+            if any(line.endswith(f"calibration {issue} rejected") for line in lines):
+                result["reason"] = "calibration_" + issue.replace(" ", "_")
         return
     try:
-        result["samples"] = parse(lines, result["incumbent"], result["ip"], result["start"], end)
+        samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
+                        calibration=calibration)
+        if calibration:
+            evidence = [line for line in lines if line.startswith("CAL_ENV=")]
+            if len(evidence) != 1 or not re.fullmatch(r"CAL_ENV=[a-f0-9]{64}( [a-f0-9]{64}){4}", evidence[0]):
+                raise ReceiptError("environment")
+            result["environment"] = dict(zip(("passwall", "xray", "dependencies", "binary", "profile"),
+                                             evidence[0][8:].split(), strict=True), executor=result["executor"])
+        result.update(samples=samples, observed_bytes=sum(s["received"] for s in samples), observed_legs=4)
     except ReceiptError as exc:
         result["reason"] = "invalid_receipt"
         result.update(exc.details)
         return
-    result["status"] = "isolated_complete"
+    result["status"] = "calibration_complete" if calibration else "isolated_complete"
 
 
-def run(execute):
+def run(execute: bool, *, calibration: bool = False) -> dict:
     archive, state = HOME / "inventory", HOME / "rotation"
     if not archive.is_dir() or archive.is_symlink() or state.is_symlink():
         raise ValueError("private archive unavailable")
     production = production_status()
     _, stamp, occupied = source.read_live_slots()
     slots = {k: str(v) for k, v in occupied.items()}
-    cycle, origin, rows = candidates(archive, slots, stamp, collect_missing=execute)
+    cycle, origin, rows = candidates(archive, slots, stamp, collect_missing=execute and not calibration)
     now = int(time.time())
     if not -5 <= now-stamp <= 90:
         raise ValueError("stale VM36 clock")
@@ -298,6 +334,11 @@ def run(execute):
     result = dict(cycle=cycle, source=origin, retained=len(rows), pending=len(pending), production=production,
                   isolated_multi_day=sum(len(dates) >= 2 for dates in days.values()),
                   production_samples=0, mode="isolated", status="plan" if pending else "skip")
+    if calibration:
+        result.update(mode="calibration", equivalence_reviewed=False,
+                      executor=inv.digest(inv.encode([inv.digest(p.read_bytes()) for p in (
+                          TOOLS / "rehearse-vm36-probe-profile.sh", TOOLS.parent / "lib/shadow-budget-v1.sh",
+                          Path(__file__))])))
     if not pending or production["final"] >= 3:
         result["status"] = "skip"
         return result
@@ -305,11 +346,12 @@ def run(execute):
     result.update(ip=ip, incumbent=slots["auto"])
     if not execute:
         return result
-    payload = wire(ip)
+    payload = wire(ip, calibration=calibration)
     state.mkdir(mode=0o700, exist_ok=True)
     # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
     key = now // 1800
-    intent = dict(start=now, ip=ip, cycle=cycle, source=origin, script=inv.digest(payload), slots=slots)
+    intent = dict(start=now, ip=ip, cycle=cycle, source=origin, script=inv.digest(payload), slots=slots,
+                  mode=result["mode"])
     inv.save(state / f"attempt-{key}.json", intent)
     result.update(start=now, status="transport_unknown")
     try:
@@ -323,10 +365,12 @@ def run(execute):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="execute at most one isolated ABBA group")
+    parser.add_argument("--calibrate-active", action="store_true", help="compare auto to its isolated copy")
     try:
-        report = run(parser.parse_args().once)
+        args = parser.parse_args()
+        report = run(args.once, calibration=args.calibrate_active)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
         raise SystemExit(f"CFIP_ROTATION=BLOCKED ({type(exc).__name__})") from None
     print(json.dumps(report, sort_keys=True))
-    if report["status"] not in {"plan", "skip", "busy", "budget", "isolated_complete"}:
+    if report["status"] not in {"plan", "skip", "busy", "budget", "isolated_complete", "calibration_complete"}:
         raise SystemExit(1)

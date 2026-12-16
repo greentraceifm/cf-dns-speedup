@@ -4,6 +4,10 @@
 
 ## 预算及校准
 
+`python -B tools/cfip_rotation.py --calibrate-active` 只读预览。加 `--once` 执行最多一组同地址 ABBA，使用现役 auto，候选仅用于副本检查。与旧轮测共享半小时意图和 VM36 预算。`mode=calibration` 不计入候选复测次数或晋级。成功回执含六项环境摘要，`equivalence_reviewed=false`。升级后须重新审核版本与指纹，禁止混用不同环境的样本。
+
+`reserved_bytes` 为预扣，`observed_bytes` 为有传输记录的字节数，`observed_legs` 表示已记录段数。传输中断时缺失部分保持未知，不退额度。遇清理失败时停止测量并核对远端状态。
+
 每组必须提供采样时的六项 `environment` 指纹和现役快照中的 `active_ip`。两段独立观察均须匹配现役地址，采样时间不得重叠。旧记录缺少字段时不补填。离线比较不能替代对快照来源的独立核验。
 
 两段配对 40 MiB，现有 ABBA 四段预扣 80 MiB，1 GiB 内最多 12 组完整 ABBA。账本与实际流量分别核算。旧版三文件发布包保留内联预算函数，测试比较其 Bash 定义与 `lib/shadow-budget-v1.sh`。新轮测载入整个模块。升级必须一起核对两份定义。

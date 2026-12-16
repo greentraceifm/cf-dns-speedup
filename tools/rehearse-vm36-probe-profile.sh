@@ -749,6 +749,24 @@ drill_arm_guard || die "private cleanup guard unavailable"
 drill_registered
 cp -- "$RUNTIME_JSON" "$tmp/baseline"
 baseline_sha=$(sha256sum <"$tmp/baseline")
+calibration_environment() {
+  local pw xr deps binary
+  pw=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) || return 1
+  xr=$(drill_timeout 4 "$parser" version) || return 1
+  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == 'Xray 26.11.9 '* ]] || return 1
+  binary=$(sha256sum <"$parser") || return 1
+  deps=$(sha256sum "$(command -v curl)" "$(command -v bash)" "$(command -v jq)" \
+    "$(command -v flock)" "$(command -v awk)") || return 1
+  local value hash
+  for value in "$pw" "$xr" "$deps"; do
+    hash=$(printf '%s' "$value" | sha256sum) || return 1
+    printf '%s ' "${hash%% *}"
+  done
+  printf '%s %s' "${binary%% *}" "${baseline_sha%% *}"
+}
+if [[ $measure == --calibrate-active ]]; then
+  initial_environment=$(calibration_environment) || die "calibration environment rejected"
+fi
 cp -- "$tmp/baseline" "$tmp/profile.json"
 check_config() {
   local output
@@ -968,5 +986,10 @@ if [[ -n $measure ]]; then
       probe_pid=""
     fi
   done
+fi
+if [[ $measure == --calibrate-active ]]; then
+  final_environment=$(calibration_environment) || die "calibration environment rejected"
+  [[ $initial_environment == "$final_environment" ]] || die "calibration environment rejected"
+  printf 'CAL_ENV=%s\n' "$final_environment"
 fi
 drill_finish
