@@ -28,6 +28,67 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_shortlist(self):
+        addresses = [IP, OLD] + [f"104.17.1.{i}" for i in range(1, 7)]
+        rows = [dict(ip=ip, epoch=NOW-60) for ip in addresses]
+        attempts = [dict(ip=ip, floor=floor, start=NOW-100)
+                    for ip, floor in zip(addresses, (2, 9, 3.5, 6.5, 1.99, 5, 7, 7))]
+        attempts[-1]["start"] = NOW-21600
+        rows[-2]["epoch"] = NOW-172800
+        attempts.append(dict(ip=addresses[-3], start=NOW-1, status="transfer_failed"))
+        result = rot.shortlist(rows, SLOTS, attempts, NOW)
+        self.assertEqual(result["counts"], {"2": 3, "3.5": 2, "6.5": 1})
+        self.assertFalse(result["apply"])
+        self.assertEqual([r["minimum_MiBps"] for r in result["candidates"]], [6.5, 3.5, 2])
+
+    def test_incumbent_failure_keeps_independent_evidence(self):
+        for failed, received in ((1, 11307320), (1, 1241326), (4, 1241326)):
+            base = receipt()
+            lines = base[:1]
+            for leg in range(1, 4 if failed == 1 else 5):
+                prefix = f"leg={leg} mode=isolated_fixed_{rot.ORDER[leg-1]} transfer="
+                if leg == failed:
+                    lines.extend([prefix + f"rejected rc=28 http=200 bytes={received} file_bytes={received} "
+                                  "elapsed=35.000726 phases=unknown", f"INCUMBENT_FAILED={failed}"])
+                else:
+                    lines.extend([prefix + "complete rc=0 http=200 bytes=20971520 file_bytes=20971520 "
+                                  "elapsed=5.000000 phases=unknown",
+                                  base[leg].replace(str(NOW+10*(leg-1)), str(NOW+40+10*(leg-1)))])
+            lines.extend([base[-2].replace("retest_v1", "candidate_only_v1"), base[-1]])
+            def evaluate(data):
+                result = dict(incumbent=OLD, ip=IP, start=NOW, mode="isolated", production_samples=0)
+                rot.record_response(result, "\n".join(data).encode(), NOW+115)
+                return result
+            result = evaluate(lines)
+            self.assertEqual(result["status"], "candidate_only")
+            self.assertEqual([s["peer"] for s in result["samples"]], [IP, IP])
+            self.assertEqual(result["observed_bytes"], received + (2 if failed == 1 else 3)*20971520)
+            self.assertEqual(result["reserved_bytes"], 83886080)
+            self.assertFalse(result["apply"])
+            for old, new in [("byte_frames=3", "byte_frames=0"), (IP, OLD),
+                             ("rc=28", "rc=23"), ("candidate_only_v1", "retest_v1"),
+                             ("test_listeners_after=0", "test_listeners_after=1"),
+                             ("INCUMBENT_FAILED=", "UNKNOWN=")]:
+                self.assertNotIn("samples", evaluate([s.replace(old, new) for s in lines]))
+            self.assertEqual(evaluate(lines+["cleanup incomplete", "DRILL_RC=90"])["status"], "cleanup_failed")
+            if failed == 1:
+                both = lines[:3] + [lines[1].replace("leg=1", "leg=2").replace("incumbent", "candidate"),
+                                    "DRILL_RC=1"]
+                self.assertEqual(evaluate(both)["role"], "candidate")
+                self.assertNotIn("samples", evaluate(both))
+
+    def test_untested_preserves_global_interval(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            entry = dict(start=NOW, ip=IP, cycle="cycle", source="inventory", slots=SLOTS)
+            rot.inv.save(state / f"attempt-{NOW//1800}.json", entry)
+            rot.inv.save(state / f"result-{NOW//1800}.json", dict(entry, mode="isolated", production_samples=0,
+                         status="transfer_failed", failed_leg=1, complete_legs=0, observed_legs=1, role="incumbent"))
+            rows = [dict(ip=IP, epoch=NOW, minimum=4, formal=False)]
+            attempts = rot.previous_runs(state, NOW+1800)
+            self.assertFalse(rot.queue(rows, attempts, NOW+1799))
+            self.assertEqual(rot.queue(rows, attempts, NOW+1800), rows)
+
     def test_same_ip_calibration(self):
         lines = receipt()
         lines[0] = "CALIBRATION_RESERVED=83886080"

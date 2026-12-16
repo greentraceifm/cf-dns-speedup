@@ -21,6 +21,19 @@ drill_limits --calibrate-active
 drill_limits --measure-retest
 [[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
    $object_bytes == 20971520 ]] || fail retest_order
+(
+  measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1
+  http=200 bytes=11307320 rc=28
+  drill_allow_fallback "$bytes" || fail incumbent_timeout
+  attempted_legs=4 bytes=1241326
+  drill_allow_fallback "$bytes" || fail last_timeout
+  if port=19171 drill_allow_fallback "$bytes"; then fail candidate_timeout; fi
+  if measure=--calibrate-active drill_allow_fallback "$bytes"; then fail calibration_timeout; fi
+  if rc=0 drill_allow_fallback "$bytes"; then fail changed_object; fi
+  if drill_allow_fallback 22; then fail counter_mismatch; fi
+  if http=206 drill_allow_fallback "$bytes"; then fail partial_response; fi
+  if rc=23 drill_allow_fallback "$bytes"; then fail storage_error; fi
+)
 drill_limits ""
 [[ ${#ports[@]} == 0 && $account == 0 ]] || fail parse_only_download
 drill_limits --measure-low-speed

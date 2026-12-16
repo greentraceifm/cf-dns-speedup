@@ -17,6 +17,8 @@ drill_limits() {
   account=0
   extra_dns_retry=0
   completed_legs=0
+  attempted_legs=0
+  incumbent_failed=0
   object_host=greentrace-speedtest.pages.dev
   object_path=/20mb.bin
   object_bytes=20971520
@@ -604,6 +606,13 @@ drill_transfer_phases() {
     }'
 }
 
+drill_allow_fallback() {
+  [[ $measure == --measure-retest && $port == 19170 && $mode == isolated_fixed_incumbent &&
+     ( $attempted_legs == 1 || $attempted_legs == 4 ) &&
+     $rc =~ ^(6|7|28|35|52|55|56)$ && $http =~ ^(000|200)$ &&
+     $bytes =~ ^[0-9]{1,8}$ && $bytes == "$1" && $bytes -lt 20971520 ]]
+}
+
 drill_transfer_diagnostic() {
   local status=rejected
   if [[ $rc == 0 && $http == 200 && $bytes == "$object_bytes" && $1 == "$object_bytes" &&
@@ -611,7 +620,7 @@ drill_transfer_diagnostic() {
     status=complete
   fi
   printf 'leg=%d mode=%s transfer=%s rc=%s http=%s bytes=%s file_bytes=%s elapsed=%s %s\n' \
-    "$((completed_legs+1))" "$mode" "$status" "$rc" "$http" "$bytes" "$1" "$elapsed" \
+    "${attempted_legs:-1}" "$mode" "$status" "$rc" "$http" "$bytes" "$1" "$elapsed" \
     "$(drill_transfer_phases "$tls_ready" "$first_byte" "$elapsed" "$bytes")" >&2
   [[ $status == complete ]]
 }
@@ -854,10 +863,11 @@ if [[ -n $measure ]]; then
     drill_poll_init || die "poll timer unavailable"
   fi
   for port in "${ports[@]}"; do
+    if (( incumbent_failed )) && [[ $port == 19170 ]]; then break; fi
     if [[ $measure == --measure-retest || $measure == --calibrate-active ]]; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
       drill_baseline
-      if (( !completed_legs )); then
+      if (( !attempted_legs )); then
         ( APP_DIR=/root/cf-dns-speedup; reserve_pair_budget "$(date +%s)" "$object_bytes" ) ||
           die "shadow budget unavailable"
         if [[ $measure == --calibrate-active ]]; then
@@ -867,6 +877,7 @@ if [[ -n $measure ]]; then
         fi
       fi
     fi
+    attempted_legs=$((attempted_legs+1))
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
     delta=0; linked=0; prior=""; observed=""; corroboration=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
@@ -961,8 +972,17 @@ if [[ -n $measure ]]; then
       sha=unknown
       if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
       file_bytes=$(wc -c <"$tmp/body")
-      drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
-        die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
+      if ! drill_transfer_diagnostic "${file_bytes//[[:space:]]/}"; then
+        drill_allow_fallback "${file_bytes//[[:space:]]/}" ||
+          die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
+        drill_owned_child "$probe_pid" "$probe_birth" || die "private child changed"
+        drill_stop_child "$probe_pid" "$probe_birth" || die "private child failed to stop"
+        probe_pid=""
+        incumbent_failed=$attempted_legs
+        timing=" timing=candidate_only_v1"
+        printf 'INCUMBENT_FAILED=%d\n' "$incumbent_failed"
+        continue
+      fi
       if [[ $measure == --calibrate-active ]]; then
         [[ $corroboration == *" byte_check=consistent "* ]] || die "calibration byte attribution rejected"
         if [[ $port == 1070 ]]; then
