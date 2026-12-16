@@ -152,34 +152,61 @@ echo DRILL_RC=$rc
 """).encode()
 
 
+class ReceiptError(ValueError):
+    """Only fixed codes and bounded counters may cross the redaction boundary."""
+    def __init__(self, code, leg=None):
+        super().__init__(code)
+        self.details = {"receipt_error": code}
+        if leg is not None:
+            self.details.update(failed_leg=leg, role=ORDER[leg-1])
+
+
 def parse(lines, incumbent, candidate, start, end):
     receipt = (f"VM36_PROFILE_DRILL=PASS auto_A_record={incumbent} candidate={candidate} parsed=3 "
                "malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 "
                "live_pid_unchanged=1 production_candidate_samples=0 timing=retest_v1")
-    if (lines[-2:] != [receipt, "DRILL_RC=0"] or lines.count("RETEST_RESERVED=83886080") != 1
-            or incumbent == candidate or not 0 <= end-start <= 350):
-        raise ValueError("invalid receipt")
+    terminals = [s for s in lines if s.startswith(("VM36_PROFILE_DRILL=", "DRILL_RC="))]
+    if lines[-2:] != [receipt, "DRILL_RC=0"] or terminals != lines[-2:]:
+        raise ReceiptError("terminal")
+    if [s for s in lines if s.startswith("RETEST_RESERVED=")] != ["RETEST_RESERVED=83886080"]:
+        raise ReceiptError("reservation")
+    if incumbent == candidate:
+        raise ReceiptError("occupied")
+    if not 0 <= end-start <= 350:
+        raise ReceiptError("group_window")
+    rows = [s for s in lines if s.startswith("sample=")]
+    if len(rows) != len(ORDER):
+        raise ReceiptError("sample_count")
+    if lines.index("RETEST_RESERVED=83886080") > lines.index(rows[0]):
+        raise ReceiptError("reservation")
     samples = []
     last_end = start-5
-    for role, line in zip(ORDER, (s for s in lines if s.startswith("sample=")), strict=True):
+    for leg, (role, line) in enumerate(zip(ORDER, rows, strict=True), 1):
         expected = candidate if role == "candidate" else incumbent
         match = re.fullmatch(
             rf"sample=(\d{{10}}) mode=isolated_fixed_{role} peer={re.escape(expected)}:443 local=redacted "
-            rf"http=200 bytes=20971520 elapsed=(\d{{1,2}}\.\d{{6}}) MiBps=(\d+\.\d{{3}}) "
-            rf"body_sha256={shadow.BODY} byte_check=consistent byte_frames=(\d+) edge_reply_bytes=(\d+)", line)
+            rf"http=200 bytes=20971520 elapsed=(\d{{1,2}}\.\d{{6}}) MiBps=(\d{{1,8}}\.\d{{3}}) "
+            rf"body_sha256={shadow.BODY} (.+)", line, re.ASCII)
         if not match:
-            raise ValueError("missing independent byte or peer evidence")
+            raise ReceiptError("sample_identity_or_body", leg)
+        proof = re.fullmatch(r"byte_check=consistent byte_frames=([0-9]{1,5}) edge_reply_bytes=([0-9]{1,12})", match[4])
+        if not proof:
+            issue = re.fullmatch(r"byte_check=unknown byte_frames=[0-9]{1,5} byte_issue="
+                                 r"(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size)", match[4])
+            raise ReceiptError("byte_" + issue[1] if issue else "byte_evidence", leg)
         epoch, elapsed, speed = int(match[1]), float(match[2]), float(match[3])
-        if (epoch < last_end or not 0 < elapsed <= 35 or epoch + elapsed > end + 5
-                or abs(20/elapsed-speed) > .000501 or int(match[4]) < 2
-                or not 20971520 <= int(match[5]) <= 26214400):
-            raise ValueError("invalid measurement")
+        if epoch < last_end or not 0 < elapsed <= 35 or epoch + elapsed > end + 5:
+            raise ReceiptError("leg_window", leg)
+        if abs(20/elapsed-speed) > .000501:
+            raise ReceiptError("rate", leg)
+        if int(proof[1]) < 2 or not 20971520 <= int(proof[2]) <= 26214400:
+            raise ReceiptError("byte_range", leg)
         last_end = epoch + int(elapsed)
         samples.append(dict(epoch=epoch, role=role, peer=expected, seconds=elapsed, MiBps=speed,
-                            http=200, received=20971520, sha256=shadow.BODY, frames=int(match[4]),
-                            reply_bytes=int(match[5])))
+                            http=200, received=20971520, sha256=shadow.BODY, frames=int(proof[1]),
+                            reply_bytes=int(proof[2])))
     if any(samples[i+1]["epoch"]+samples[i+1]["seconds"]-samples[i]["epoch"] > 120 for i in (0, 2)):
-        raise ValueError("outside pair window")
+        raise ReceiptError("pair_window")
     return samples
 
 
@@ -236,8 +263,9 @@ def record_response(result, raw, end):
         return
     try:
         result["samples"] = parse(lines, result["incumbent"], result["ip"], result["start"], end)
-    except ValueError:
+    except ReceiptError as exc:
         result["reason"] = "invalid_receipt"
+        result.update(exc.details)
         return
     result["status"] = "isolated_complete"
 

@@ -81,6 +81,32 @@ class Rotation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse(lines)
 
+    def test_receipt_diagnostics(self):
+        for old, new, code in [
+                ("MiBps=4.000", "MiBps=4.008", "rate"),
+                ("http=200", "http=206", "sample_identity_or_body"),
+                ("byte_frames=3", "byte_frames=1", "byte_range"),
+                ("elapsed=5.000000", "elapsed=0.000000", "leg_window"),
+                ("consistent byte_frames=3 edge_reply_bytes=21500000", "unknown byte_frames=2 byte_issue=private", "byte_evidence"),
+                ("consistent byte_frames=3 edge_reply_bytes=21500000", "unknown byte_frames=1 byte_issue=few_frames", "byte_few_frames")]:
+            lines = receipt()
+            lines[3] = lines[3].replace(old, new)
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, "\n".join(lines).encode(), NOW+60)
+            self.assertEqual((report["reason"], report["receipt_error"], report["failed_leg"], report["role"]),
+                             ("invalid_receipt", code, 3, "candidate"))
+            self.assertNotIn("samples", report)
+            self.assertNotIn("private", json.dumps(report))
+        for lines, code in [(receipt()[1:], "reservation"), (receipt()[:-3]+receipt()[-2:], "sample_count"),
+                            (receipt()[1:2]+receipt()[:1]+receipt()[2:], "reservation"),
+                            (["DRILL_RC=1"]+receipt(), "terminal"),
+                            (["VM36_PROFILE_DRILL=FAIL"]+receipt(), "terminal"),
+                            (receipt()[:-2]+["DRILL_RC=0"], "terminal")]:
+            report = dict(ip=IP, incumbent=OLD, start=NOW)
+            rot.record_response(report, "\n".join(lines).encode(), NOW+60)
+            self.assertEqual(report["receipt_error"], code)
+            self.assertNotIn("failed_leg", report)
+
     def test_redacted_timeout(self):
         raw = (b"2026-12-13 20:53:34 using PassWall runtime JSON fallback: global.json\n"
                b"slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout\n"

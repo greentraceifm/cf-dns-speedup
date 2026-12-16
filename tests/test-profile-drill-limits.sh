@@ -365,6 +365,25 @@ ${new/1002/1003}"
   [[ $byte_frames == 2 ]] || fail byte_progress
   table=${fixture_reply/22000000/120}
   if drill_note_bytes; then fail reply_decreased; fi
+  measure=--measure-retest
+  ( byte_valid=0; [[ $(drill_byte_result) == *" byte_issue=progress" ]] ) || fail invalid_progress
+  ( byte_frames=1; [[ $(drill_byte_result) == *" byte_issue=few_frames" ]] ) || fail invalid_frames
+  ( local_port=4001; [[ $(drill_byte_result) == *" byte_issue=port" ]] ) || fail invalid_port
+  ( table=""; [[ $(drill_byte_result) == *" byte_issue=counter_read" ]] ) || fail counter_missing
+  [[ $(drill_byte_result) == *" byte_issue=counter_range" ]] || fail counter_range
+  drill_poll_init
+  [[ ! -e $tmp/poll ]] || fail timer_residue
+  sleep() { [[ $1 == 1 ]] && normal=1; }
+  fast_polls=0 normal=0 byte_frames=1
+  drill_poll_wait
+  [[ $fast_polls == 1 && $normal == 0 ]] || fail timer
+  byte_frames=2
+  drill_poll_wait
+  [[ $normal == 1 ]] || fail stop_fast_polling
+  fast_polls=8 normal=0 byte_frames=0
+  drill_poll_wait
+  [[ $normal == 1 ]] || fail cap_fast_polling
+  exec {poll_fd}>&-
   drill_reset_body
   [[ ! -s $tmp/body ]] || fail stale_body
   byte_frames=0 last_size=0 last_reply=0
