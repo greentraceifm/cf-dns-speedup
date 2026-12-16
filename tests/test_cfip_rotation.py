@@ -172,6 +172,18 @@ class Rotation(unittest.TestCase):
         with self.assertRaises(ValueError):
             rot.wire("127.0.0.1")
 
+    def test_same_day_refresh(self):
+        now = (NOW+28800)//86400*86400 - 28800 + 22*3600
+        row = dict(ip=IP, epoch=now-28800, minimum=3.7, formal=False)
+        fresh = dict(row, ip="104.21.40.230", minimum=7)
+        rows = [fresh, row]
+        prior = dict(ip=IP, start=now-21600, floor=3.5, status="candidate_only")
+        self.assertEqual(rot.queue(rows, [prior], now), [row, fresh])
+        self.assertEqual(rot.queue(rows, [prior], now+3600), rows)
+        self.assertEqual(rot.queue(rows, [dict(prior, start=now-21599)], now), [fresh])
+        self.assertEqual(rot.queue(rows, [dict(prior, floor=3.499)], now), rows)
+        self.assertFalse(rot.shortlist(rows, SLOTS, [prior], now)["candidates"])
+
     def test_cross_day_rotation(self):
         row = dict(ip=IP, epoch=NOW-86400, minimum=3.7, formal=False)
         rows = [dict(row, epoch=NOW, ip=OLD, minimum=4, formal=True), row]

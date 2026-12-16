@@ -156,7 +156,7 @@ def queue(rows, attempts, now):
         prior = last.get(row["ip"], {})
         previous = prior.get("start", 0)
         today = (now+28800)//shadow.DAY
-        carry = prior.get("floor", 0) >= 3.5 and (previous+28800)//shadow.DAY == today-1
+        carry = prior.get("floor", 0) >= 3.5 and (previous+28800)//shadow.DAY in (today-1, today)
         # Reserve alternate time slots for discovery, even with a full carry-over queue.
         revisit = datetime.fromtimestamp(now, shadow.LOCAL).hour % 2 == 0
         return (not (revisit and carry), bool(previous), -prior.get("floor", 0),
