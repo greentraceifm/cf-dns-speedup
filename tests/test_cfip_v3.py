@@ -1,5 +1,6 @@
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +73,22 @@ class V3(unittest.TestCase):
     def test_router_dependencies(self):
         script = (ROOT / "tools/vm36-doctor.sh").read_text("utf8")
         self.assertIn("for tool in " + " ".join(doctor.SPEC["profiles"]["vm36"]) + "; do", script)
+
+    @patch.object(audit, "git", return_value="tree")
+    @patch.object(audit, "remote")
+    def test_remote(self, remote, git):
+        sha = self.entry["sha"]
+        commit = dict(sha=sha, commit=dict(tree=dict(sha="tree")))
+        def run(index, **changes):
+            row = dict(head_sha=sha, event="push", repository=dict(full_name=audit.REPO),
+                       path=".github/workflows/"+audit.WORKFLOWS[index],
+                       id=index+1, status="completed", conclusion="success")
+            return dict(workflow_runs=[dict(row, **changes)])
+        for last, expected in [(run(1), "MATCH"), (run(1, head_sha="x"), "DRIFT"),
+                               (run(1, conclusion="failure"), "BLOCKED"),
+                               (dict(workflow_runs=[]), "PENDING"), (OSError(), "UNREACHABLE")]:
+            remote.side_effect = [commit, run(0), last]
+            self.assertEqual(audit.github_status(self.entry)["state"], expected)
 
 
 if __name__ == "__main__":

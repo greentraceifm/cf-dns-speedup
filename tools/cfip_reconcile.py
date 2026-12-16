@@ -12,6 +12,44 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "1c9842a396b3a8539ee17cdc2c5b6acbf22a5a38"
 TARGETS = ("sidecar", "vm36")
 MIRRORS = ("github", "local", "openclaw", "notion")
+REPO = "greentraceifm/cf-dns-speedup"
+WORKFLOWS = ("governance.yml", "lock-tests-linux.yml")
+
+
+def remote(path: str) -> dict:
+    return json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{REPO}/{path}"], timeout=25,
+        stderr=subprocess.DEVNULL, encoding="utf8"))
+
+
+def github_status(entry: dict) -> dict:
+    sha = entry["sha"]
+    runs = {}
+    try:
+        commit = remote(f"commits/{sha}")
+        if (commit["sha"] != sha or
+                commit["commit"]["tree"]["sha"] != git("rev-parse", sha + "^{tree}")):
+            return dict(state="DRIFT")
+        for workflow in WORKFLOWS:
+            path = f"actions/workflows/{workflow}/runs?head_sha={sha}&event=push&per_page=1"
+            rows = remote(path)["workflow_runs"]
+            if not rows:
+                continue
+            run = rows[0]
+            if (run["head_sha"] != sha or run["event"] != "push"
+                    or run["path"] != ".github/workflows/" + workflow
+                    or run["repository"]["full_name"] != REPO):
+                return dict(state="DRIFT")
+            runs[workflow] = dict(id=int(run["id"]), status=run["status"],
+                                  conclusion=run["conclusion"])
+    except (OSError, subprocess.SubprocessError):
+        return dict(state="UNREACHABLE", runs=runs)
+    state = "MATCH"
+    if len(runs) != len(WORKFLOWS) or any(r["status"] != "completed" for r in runs.values()):
+        state = "PENDING"
+    if any(r["status"] == "completed" and r["conclusion"] != "success" for r in runs.values()):
+        state = "BLOCKED"
+    return dict(state=state, runs=runs)
 
 
 def git(*args: str) -> str:
@@ -65,7 +103,9 @@ def compare(entry: dict, receipts: dict) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--registration-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--registration-only", action="store_true")
+    mode.add_argument("--github", action="store_true")
     parser.add_argument("--receipts", type=Path)
     args = parser.parse_args()
     git("merge-base", "--is-ancestor", BASE, "HEAD")
@@ -78,6 +118,9 @@ def main() -> int:
         entry = registration(sha)
         if not args.registration_only:
             result = compare(entry, receipts.get(sha, {}))
+            if args.github:
+                result["remote"] = github_status(entry)
+                result["states"]["github"] = result["remote"]["state"]
             failed |= bool(set(result["states"].values()) - {"MATCH", "NOT_APPLICABLE"})
             entry.update(result)
         print(json.dumps(entry, sort_keys=True))

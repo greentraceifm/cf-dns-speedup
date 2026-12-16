@@ -10,6 +10,8 @@
 
 ## 变更与回读
 
+`python -B tools/cfip_reconcile.py --github` 通过本机已授权的 gh 只读核对提交树、治理及 Linux 两条 push 工作流，按提交列出运行编号。缺少工作流时保持 PENDING。可同时传入其他端回执，任一应核对端未完成时整体返回非零。
+
 提交关联 `CFIP-YYYYMMDD-NNN`，预先在 `docs/releases/` 登记同名 JSON。`python -B tools/cfip_reconcile.py --registration-only` 核对基线以来非合并提交。完整对账使用 `--receipts PRIVATE_JSON`，按提交 SHA、目标名分组。回读提供 `id`、`sha` 和规范摘要 `digest`，GitHub 另需 `ci`、`run_id`，部署端另需 `installed`、`verified`。未读到回执返回非零。回执须由可信采集者独立获取，禁止复制期望摘要充当回执。
 
 发布前核对审批、备份、恢复演练、停写状态、制品及目标基线。只部署登记的目标。异常时先停止新增任务，核对归属及备份，使用对应受限发布器恢复原版本，复核服务、指纹、账本与未决事务。未知变更进入人工核对，禁止强制覆盖。不得改写旧账或补造自然周期。
