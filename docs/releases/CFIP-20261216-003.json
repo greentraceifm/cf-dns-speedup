@@ -1,0 +1,9 @@
+{
+  "id": "CFIP-20261216-003",
+  "reason": "Reject mismatched calibration environments, wrong shared peers and concurrent transfers",
+  "scope": ["offline calibration"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_v3.py"],
+  "deploy": [],
+  "rollback": "4b7978ea23fd17e22a5a5362c5169013e52e2727"
+}

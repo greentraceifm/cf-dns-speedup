@@ -1,5 +1,6 @@
 """Offline review of same-address calibration pairs. Never grants eligibility."""
 import argparse
+from ipaddress import IPv4Address
 import json
 import math
 from pathlib import Path
@@ -19,15 +20,22 @@ def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
     seen, periods, deviations = set(), set(), []
     last = 0
     for pair in pairs:
-        if pair["profile"] != current["profile"] or pair["equivalence_reviewed"] is not True:
+        if (pair.get("environment") != current or pair["profile"] != current["profile"]
+                or pair["equivalence_reviewed"] is not True):
             return dict(result, reason="path")
         live, shadow = pair["live"], pair["shadow"]
-        if (live["peer"] != shadow["peer"] or not live["peer"]
+        try:
+            address = IPv4Address(pair.get("active_ip"))
+        except ValueError:
+            return dict(result, reason="peer")
+        if (str(address) != pair["active_ip"] or address.is_unspecified or address.is_multicast
+                or live["peer"] != shadow["peer"] or live["peer"] != str(address)
                 or {live["role"], shadow["role"]} != {"production", "isolated"}
                 or live["role"] != "production"):
             return dict(result, reason="peer")
         for leg in (live, shadow):
-            if (not leg["observation"] or leg["observation"] in seen or leg["unique"] is not True
+            if (not isinstance(leg["observation"], str) or not leg["observation"].strip()
+                    or leg["observation"] in seen or leg["unique"] is not True
                     or leg["http"] != 200 or leg["bytes"] != 20971520 or leg["sha256"] != BODY
                     or type(leg["start"]) is not int or not 0 <= now-leg["start"] < 7*86400
                     or type(leg["seconds"]) not in (int, float) or not 0 < leg["seconds"] <= 120):
@@ -35,7 +43,9 @@ def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
             seen.add(leg["observation"])
         start = min(live["start"], shadow["start"])
         end = max(x["start"] + x["seconds"] for x in (live, shadow))
-        if start < last or end > now or end-start > 120:
+        if (start < last or end > now or end-start > 120
+                or min(x["start"] + x["seconds"] for x in (live, shadow))
+                > max(live["start"], shadow["start"])):
             return dict(result, reason="window")
         last = end
         hour = (start//3600 + 8) % 24

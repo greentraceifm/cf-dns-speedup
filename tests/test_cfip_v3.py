@@ -20,6 +20,7 @@ class V3(unittest.TestCase):
             leg = dict(http=200, bytes=20971520, sha256=cal.BODY, seconds=5,
                        peer="192.0.2.1", start=self.now-86400+i*3600, unique=True)
             self.pairs.append(dict(profile=self.profile["profile"], equivalence_reviewed=True,
+                                   environment=self.profile.copy(), active_ip=leg["peer"],
                                    live=dict(leg, role="production", observation=f"a{i}"),
                                    shadow=dict(leg, role="isolated", observation=f"b{i}", start=leg["start"]+6)))
 
@@ -43,6 +44,18 @@ class V3(unittest.TestCase):
 
     def test_profile(self):
         self.assertEqual(cal.evaluate([], self.profile, {}, self.now)["reason"], "compatibility")
+
+    def test_environment_drift(self):
+        self.pairs[3]["environment"]["binary"] = "c"*64
+        self.assertEqual(self.evaluate()["reason"], "path")
+
+    def test_shared_wrong_peer(self):
+        self.pairs[0]["active_ip"] = "192.0.2.2"
+        self.assertEqual(self.evaluate()["reason"], "peer")
+
+    def test_concurrent(self):
+        self.pairs[0]["shadow"]["start"] -= 3
+        self.assertEqual(self.evaluate()["reason"], "window")
 
     def test_bias(self):
         for pair in self.pairs:
