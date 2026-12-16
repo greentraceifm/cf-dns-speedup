@@ -35,6 +35,7 @@ bash "$ROOT/tests/test-sidecar-auto-sync-plan.sh"
 "$PYTHON_BIN" -B "$ROOT/tests/test_replay_emergency_decision.py"
 "$PYTHON_BIN" -B "$ROOT/tests/test_cfip_v2.py"
 "$PYTHON_BIN" -B "$ROOT/tests/test_cfip_rotation.py"
+"$PYTHON_BIN" -B "$ROOT/tests/test_cfip_v3.py"
 bash "$ROOT/sidecar/tests/run-tests.sh"
 
 echo "all project regression tests passed"

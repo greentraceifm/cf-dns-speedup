@@ -137,9 +137,7 @@ def queue(rows, attempts, now):
 
 def wire(ip):
     ip = str(source.project_ip(ip))
-    # Reuse the release script's exact locked reservation, without sourcing its CLI.
-    probe = (TOOLS / "vm36-paired-probe.sh").read_text(encoding="utf8")
-    budget, = re.findall(r"^reserve_pair_budget\(\) \(\n.*?^\)$", probe, re.M | re.S)
+    budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
     return (f"""set -eu
 [ "$(sha256sum </root/cf-dns-speedup/router-candidate-gate.sh | cut -d' ' -f1)" = {GATE} ] || exit 1

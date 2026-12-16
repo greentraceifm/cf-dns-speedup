@@ -1,0 +1,18 @@
+name: CFIP governance
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -B tools/cfip_doctor.py ci
+      - run: python3 -B tools/cfip_reconcile.py --registration-only
+      - run: shellcheck tools/vm36-doctor.sh lib/shadow-budget-v1.sh
+      - run: python3 -B tests/test_cfip_v3.py
+      - run: git diff --check HEAD^ HEAD

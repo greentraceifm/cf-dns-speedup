@@ -3,6 +3,9 @@ set -Eeuo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 TOOL="$ROOT/tools/vm36-paired-probe.sh"
 . "$TOOL"
+embedded="$(declare -f reserve_pair_budget)"
+. "$ROOT/lib/shadow-budget-v1.sh"
+[[ "$embedded" == "$(declare -f reserve_pair_budget)" ]] || exit 1
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "paired probe test failed: $*" >&2; exit 1; }

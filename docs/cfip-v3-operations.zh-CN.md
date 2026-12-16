@@ -1,0 +1,15 @@
+# V3 运行及对账
+
+开发机执行 `python -B tools/cfip_doctor.py dev`。Linux 使用 `ci` 或 `sidecar`，VM36 运行 `sh tools/vm36-doctor.sh`。检查只反映所列依赖的可用性，发布仍需独立核实安装摘要、生产状态及恢复能力。
+
+## 预算及校准
+
+两段配对 40 MiB，现有 ABBA 四段预扣 80 MiB，1 GiB 内最多 12 组完整 ABBA。账本与实际流量分别核算。旧版三文件发布包保留内联预算函数，测试比较其 Bash 定义与 `lib/shadow-budget-v1.sh`。新轮测载入整个模块。升级必须一起核对两份定义。
+
+`python -B tools/cfip_calibration.py REPORT` 离线读取 `expected/current/now/pairs`，样例见 `tests/test_cfip_v3.py`。对照同一现役地址，使用七天内至少 20 组配对，覆盖三个北京时间段及晚高峰。按生产吞吐为分母计算绝对相对误差，中位数至多 15%，最近秩 P90 至多 30%。暂将同方向偏差达到 90% 标为待排查。独立评审还须核实原始观察、时钟、出口、目标、协议和配置来源。工具不验证来源真实性，不连接生产服务，不修改资格。
+
+## 变更与回读
+
+提交关联 `CFIP-YYYYMMDD-NNN`，预先在 `docs/releases/` 登记同名 JSON。`python -B tools/cfip_reconcile.py --registration-only` 核对基线以来非合并提交。完整对账使用 `--receipts PRIVATE_JSON`，按提交 SHA、目标名分组。回读提供 `id`、`sha` 和规范摘要 `digest`，GitHub 另需 `ci`、`run_id`，部署端另需 `installed`、`verified`。未读到回执返回非零。回执须由可信采集者独立获取，禁止复制期望摘要充当回执。
+
+发布前核对审批、备份、恢复演练、停写状态、制品及目标基线。只部署登记的目标。异常时先停止新增任务，核对归属及备份，使用对应受限发布器恢复原版本，复核服务、指纹、账本与未决事务。未知变更进入人工核对，禁止强制覆盖。不得改写旧账或补造自然周期。

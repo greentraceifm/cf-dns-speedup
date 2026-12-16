@@ -1,0 +1,91 @@
+"""Check commit registration and compare independently collected private receipts."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "1c9842a396b3a8539ee17cdc2c5b6acbf22a5a38"
+TARGETS = ("sidecar", "vm36")
+MIRRORS = ("github", "local", "openclaw", "notion")
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=ROOT, timeout=30,
+                                   encoding="utf8", stderr=subprocess.DEVNULL).strip()
+
+
+def registration(sha: str) -> dict:
+    message = git("show", "-s", "--format=%B", sha)
+    ids = set(re.findall(r"\bCFIP-\d{8}-\d{3}\b", message))
+    if len(ids) != 1:
+        raise ValueError("missing or ambiguous ID")
+    change = ids.pop()
+    record = json.loads(git("show", f"{sha}:docs/releases/{change}.json"))
+    if (record["id"] != change or record["risk"] not in ("low", "medium", "high")
+            or not all(record[k] for k in ("reason", "tests", "scope", "rollback"))
+            or not isinstance(record["deploy"], list) or set(record["deploy"]) - set(TARGETS)):
+        raise ValueError("record")
+    utc = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", sha)), timezone.utc)
+    return dict(id=change, sha=sha, utc=utc.isoformat(),
+                beijing=utc.astimezone(timezone(timedelta(hours=8))).isoformat(), record=record)
+
+
+def compare(entry: dict, receipts: dict) -> dict:
+    """A missing readback is never evidence of success."""
+    digest = hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    states = {}
+    for name in (*MIRRORS, *TARGETS):
+        item = receipts.get(name)
+        if name in TARGETS and name not in entry["record"]["deploy"]:
+            states[name] = "DRIFT" if item else "NOT_APPLICABLE"
+        elif item is None:
+            states[name] = "NOT_DEPLOYED" if name in TARGETS else "PENDING"
+        elif item.get("unreachable") is True:
+            states[name] = "UNREACHABLE"
+        elif (item.get("sha") != entry["sha"] or item.get("id") != entry["id"]
+              or item.get("digest") != digest):
+            states[name] = "DRIFT"
+        elif name in TARGETS:
+            expected = entry["record"]["artifacts"][name]
+            if not re.fullmatch("[a-f0-9]{64}", expected) or item.get("installed") != expected:
+                states[name] = "DRIFT"
+            else:
+                states[name] = "MATCH" if item.get("verified") is True else "PENDING"
+        elif name == "github" and (item.get("ci") != "success" or not item.get("run_id")):
+            states[name] = "BLOCKED"
+        else:
+            states[name] = "MATCH"
+    return dict(digest=digest, states=states)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--registration-only", action="store_true")
+    parser.add_argument("--receipts", type=Path)
+    args = parser.parse_args()
+    git("merge-base", "--is-ancestor", BASE, "HEAD")
+    commits = git("rev-list", "--reverse", "--no-merges", BASE + "..HEAD").splitlines()
+    if not commits:
+        raise ValueError("empty range")
+    receipts = json.loads(args.receipts.read_text("utf8")) if args.receipts else {}
+    failed = False
+    for sha in commits:
+        entry = registration(sha)
+        if not args.registration_only:
+            result = compare(entry, receipts.get(sha, {}))
+            failed |= bool(set(result["states"].values()) - {"MATCH", "NOT_APPLICABLE"})
+            entry.update(result)
+        print(json.dumps(entry, sort_keys=True))
+    return int(failed)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        sys.exit("CFIP_RECONCILE=BLOCKED invalid history, registration or receipt")
