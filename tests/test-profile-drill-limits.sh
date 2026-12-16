@@ -15,6 +15,9 @@ drill_limits --measure-current-low-speed
    $timing == ' timing=current_low_speed_v1' ]] || fail slow_current_only
 drill_limits --measure-contrast
 [[ ${ports[*]} == '1070 19171 19171 1070' && $account == 1 && $timing == ' timing=contrast_v1' ]] || fail contrast_order
+drill_limits --calibrate-active
+[[ ${ports[*]} == '1070 19170 19170 1070' && $account == 1 && $timing == ' timing=active_calibration_v1' &&
+   $object_bytes == 20971520 ]] || fail calibration_order
 drill_limits --measure-retest
 [[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
    $object_bytes == 20971520 ]] || fail retest_order

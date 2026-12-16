@@ -37,6 +37,11 @@ drill_limits() {
       account=1
       timing=" timing=contrast_v1"
       ;;
+    --calibrate-active)
+      ports=(1070 19170 19170 1070)
+      account=1
+      timing=" timing=active_calibration_v1"
+      ;;
     --measure-retest)
       ports=(19170 19171 19171 19170)
       account=1
@@ -556,7 +561,7 @@ drill_poll_init() {
 
 drill_poll_wait() {
   local unused
-  if [[ $measure == --measure-retest ]] && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
+  if [[ $measure == --measure-retest || $measure == --calibrate-active ]] && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
     fast_polls=$((fast_polls+1))
     if read -r -t 0.25 -u "$poll_fd" unused; then return 1; else [[ $? == 142 ]]; fi
   else
@@ -827,15 +832,21 @@ if [[ -n $measure ]]; then
       $4~/:(19170|19171)$/ {if(index($7,owner)!=1 || $4!~/^127[.]0[.]0[.]1:/) bad=1; n++}
       END{exit (bad || n!=2)}' || die "unexpected private listeners"
   }
-  if [[ $measure == --measure-retest ]]; then drill_poll_init || die "poll timer unavailable"; fi
+  if [[ $measure == --measure-retest || $measure == --calibrate-active ]]; then
+    drill_poll_init || die "poll timer unavailable"
+  fi
   for port in "${ports[@]}"; do
-    if [[ $measure == --measure-retest ]]; then
+    if [[ $measure == --measure-retest || $measure == --calibrate-active ]]; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
       drill_baseline
       if (( !completed_legs )); then
         ( APP_DIR=/root/cf-dns-speedup; reserve_pair_budget "$(date +%s)" "$object_bytes" ) ||
           die "shadow budget unavailable"
-        echo RETEST_RESERVED=83886080
+        if [[ $measure == --calibrate-active ]]; then
+          echo CALIBRATION_RESERVED=83886080
+        else
+          echo RETEST_RESERVED=83886080
+        fi
       fi
     fi
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
@@ -934,6 +945,15 @@ if [[ -n $measure ]]; then
       file_bytes=$(wc -c <"$tmp/body")
       drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
         die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
+      if [[ $measure == --calibrate-active ]]; then
+        [[ $corroboration == *" byte_check=consistent "* ]] || die "calibration byte attribution rejected"
+        if [[ $port == 1070 ]]; then
+          [[ $corroboration == *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]] ||
+            die "calibration production peer rejected"
+        else
+          [[ $port == 19170 && $peer == "$incumbent:443" ]] || die "calibration isolated peer rejected"
+        fi
+      fi
       rate=$(awk -v t="$elapsed" -v limit="$budget" -v size="$object_bytes" \
         'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",size/1048576/t}')
       [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"

@@ -28,6 +28,29 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_same_ip_calibration(self):
+        lines = receipt()
+        lines[0] = "CALIBRATION_RESERVED=83886080"
+        lines[-2] = lines[-2].replace("retest_v1", "active_calibration_v1")
+        for i in (2, 3):
+            lines[i] = lines[i].replace("fixed_candidate", "fixed_incumbent").replace(IP, OLD)
+        for i in (1, 4):
+            lines[i] = lines[i].replace(
+                f"isolated_fixed_incumbent peer={OLD}:443 local=redacted",
+                "production_socks_1070 peer=unknown local=unknown").replace(
+                "byte_check=", f"corroborated_peer={OLD}:443 socket_delta=1 active_delta=2 "
+                "passive_delta=1 matching_frames=3 continuous=1 byte_check=")
+        samples = rot.parse(lines, OLD, IP, NOW, NOW+40, calibration=True)
+        self.assertEqual([s["peer"] for s in samples], [OLD]*4)
+        with self.assertRaises(rot.ReceiptError):
+            rot.parse(lines, OLD, IP, NOW, NOW+40)
+        for before, after in ((OLD, IP), ("continuous=1", "continuous=0"),
+                              ("active_delta=2", "active_delta=3"), ("matching_frames=3", "matching_frames=1")):
+            bad = lines.copy()
+            bad[1] = bad[1].replace(before, after)
+            with self.assertRaises(rot.ReceiptError):
+                rot.parse(bad, OLD, IP, NOW, NOW+40, calibration=True)
+
     def test_live_audit(self):
         snapshot = ("STABLE_LIVE_ATTEMPT=1 verified occupancy_known=1 real_header_verified_format=0 "
                     "real_path_id_valid=0 real_profile_format_valid=0 real_qualified=0 final=0 "

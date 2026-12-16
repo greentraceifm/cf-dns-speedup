@@ -135,14 +135,15 @@ def queue(rows, attempts, now):
     return sorted(filter(due, rows), key=priority)
 
 
-def wire(ip):
+def wire(ip, *, calibration=False):
     ip = str(source.project_ip(ip))
+    mode = "--calibrate-active" if calibration else "--measure-retest"
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
     return (f"""set -eu
 [ "$(sha256sum </root/cf-dns-speedup/router-candidate-gate.sh | cut -d' ' -f1)" = {GATE} ] || exit 1
 rc=0
-bash -s -- {ip} --measure-retest <<'CFIP_RETEST' 2>&1 || rc=$?
+bash -s -- {ip} {mode} <<'CFIP_RETEST' 2>&1 || rc=$?
 {budget}
 {drill}
 CFIP_RETEST
@@ -159,14 +160,16 @@ class ReceiptError(ValueError):
             self.details.update(failed_leg=leg, role=ORDER[leg-1])
 
 
-def parse(lines, incumbent, candidate, start, end):
+def parse(lines, incumbent, candidate, start, end, *, calibration=False):
+    timing = "active_calibration_v1" if calibration else "retest_v1"
+    reserved = "CALIBRATION_RESERVED=" if calibration else "RETEST_RESERVED="
     receipt = (f"VM36_PROFILE_DRILL=PASS auto_A_record={incumbent} candidate={candidate} parsed=3 "
                "malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 "
-               "live_pid_unchanged=1 production_candidate_samples=0 timing=retest_v1")
+               f"live_pid_unchanged=1 production_candidate_samples=0 timing={timing}")
     terminals = [s for s in lines if s.startswith(("VM36_PROFILE_DRILL=", "DRILL_RC="))]
     if lines[-2:] != [receipt, "DRILL_RC=0"] or terminals != lines[-2:]:
         raise ReceiptError("terminal")
-    if [s for s in lines if s.startswith("RETEST_RESERVED=")] != ["RETEST_RESERVED=83886080"]:
+    if [s for s in lines if s.startswith(("RETEST_RESERVED=", "CALIBRATION_RESERVED="))] != [reserved+"83886080"]:
         raise ReceiptError("reservation")
     if incumbent == candidate:
         raise ReceiptError("occupied")
@@ -175,16 +178,23 @@ def parse(lines, incumbent, candidate, start, end):
     rows = [s for s in lines if s.startswith("sample=")]
     if len(rows) != len(ORDER):
         raise ReceiptError("sample_count")
-    if lines.index("RETEST_RESERVED=83886080") > lines.index(rows[0]):
+    if lines.index(reserved+"83886080") > lines.index(rows[0]):
         raise ReceiptError("reservation")
     samples = []
     last_end = start-5
-    for leg, (role, line) in enumerate(zip(ORDER, rows, strict=True), 1):
+    order = ("production", "incumbent", "incumbent", "production") if calibration else ORDER
+    for leg, (role, line) in enumerate(zip(order, rows, strict=True), 1):
         expected = candidate if role == "candidate" else incumbent
+        path = rf"isolated_fixed_{role} peer={re.escape(expected)}:443 local=redacted"
+        extra = ""
+        if role == "production":
+            path = "production_socks_1070 peer=unknown local=unknown"
+            extra = (rf"corroborated_peer={re.escape(expected)}:443 socket_delta=1 "
+                     r"active_delta=2 passive_delta=1 matching_frames=(?:[2-9]|[1-9]\d{1,4}) continuous=1 ")
         match = re.fullmatch(
-            rf"sample=(\d{{10}}) mode=isolated_fixed_{role} peer={re.escape(expected)}:443 local=redacted "
+            rf"sample=(\d{{10}}) mode={path} "
             rf"http=200 bytes=20971520 elapsed=(\d{{1,2}}\.\d{{6}}) MiBps=(\d{{1,8}}\.\d{{3}}) "
-            rf"body_sha256={shadow.BODY} (.+)", line, re.ASCII)
+            rf"body_sha256={shadow.BODY} {extra}(.+)", line, re.ASCII)
         if not match:
             raise ReceiptError("sample_identity_or_body", leg)
         proof = re.fullmatch(r"byte_check=consistent byte_frames=([0-9]{1,5}) edge_reply_bytes=([0-9]{1,12})", match[4])
