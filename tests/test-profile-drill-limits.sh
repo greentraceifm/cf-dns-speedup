@@ -476,6 +476,22 @@ tcp 0 0 192.0.2.9:1001 192.0.2.1:443 ESTABLISHED 101/xray'
     table="${base/ESTABLISHED/CLOSE_WAIT}"
     drill_delta_frame "" 0 1 || fail unrelated_production_close
     if (port=19170; drill_delta_frame "" 0 1); then fail same_target_incumbent; fi
+    (
+      port=19170
+      table="$base"$'\n''tcp 0 0 192.0.2.9:1020 192.0.2.8:443 CLOSE_WAIT 101/xray'
+      [[ $(drill_delta_frame "" 0 1) == "$before" ]] || fail unrelated_incumbent_close
+      if (measure=--calibrate-active; drill_delta_frame "" 0 1); then fail calibration_still_shared; fi
+      if (unset -f cfip_private_sockets; drill_delta_frame "" 0 1); then fail missing_private_owner; fi
+      table="${table/CLOSE_WAIT/ESTABLISHED}"
+      [[ $(drill_delta_frame "" 0 1) == "$before" ]] || fail unrelated_incumbent_dial
+      table="${table/192.0.2.8:443/::ffff:192.0.2.1:443}"
+      [[ $(drill_delta_frame "" 0 1) != "$before" ]] || fail lost_incumbent_competitor
+      if (table="${table/101\/xray/303\/other}"; drill_delta_frame "" 0 1); then fail wrong_incumbent_owner; fi
+      for endpoint in 127.0.0.1:19170 127.0.0.1:19171; do
+        if (table="${table/192.0.2.9:1020/$endpoint}"; drill_delta_frame "" 0 1); then fail private_inlet_busy; fi
+      done
+      if (table="$base"$'\n''tcp bad'; drill_delta_frame "" 0 1); then fail truncated_private_table; fi
+    )
     if (unset -f cfip_candidate_clear; drill_delta_frame "" 0 1); then fail unobserved_candidate; fi
     for state in ESTABLISHED SYN_SENT CLOSE_WAIT FIN_WAIT2; do
       table="${base/192.0.2.1:443/::ffff:192.0.2.2:443}"

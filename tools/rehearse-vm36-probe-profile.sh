@@ -473,22 +473,27 @@ drill_counter_match() {
 drill_delta_frame() {
   # A disappearing old dial can look like a replacement. Require every old
   # endpoint to remain, and match both sides of the curl -> 1070 connection.
-  local pinned=0 isolated_edge=""
+  local pinned=0 isolated_edge="" private_incumbent=0
   if [[ ${measure:-} == --calibration-window || ${measure:-} == --calibrate-active ]] &&
      declare -F cfip_observe_frame >/dev/null && declare -F cfip_edge_snapshot >/dev/null; then
     pinned=1
   fi
-  # Only a private, unoccupied candidate can have an empty target baseline.
-  # The shared production inlet and same-address calibration keep their vetoes.
-  if [[ $3 == 1 && ${port:-} == 19171 && ${candidate:-} != "${incumbent:-}" &&
+  # The private incumbent may share its destination with production. Keep
+  # that set in both snapshots. Only an unused candidate needs an empty set.
+  if [[ $3 == 1 && -n ${candidate:-} && -n ${incumbent:-} && $candidate != "$incumbent" &&
         ( ${measure:-} == --measure-renew || ${measure:-} == --measure-retest ) ]] &&
      declare -F cfip_private_sockets >/dev/null && declare -F cfip_candidate_clear >/dev/null &&
      declare -F cfip_observe_frame >/dev/null; then
-    isolated_edge="$candidate:443"
+    if [[ ${port:-} == 19171 ]]; then
+      isolated_edge="$candidate:443"
+    elif [[ ${port:-} == 19170 && $measure == --measure-retest ]]; then
+      private_incumbent=1
+    fi
   fi
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" -v isolated="$isolated_edge" \
-        -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" -v done_client="${6:-}" '
+        -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" -v done_client="${6:-}" \
+        -v private_incumbent="$private_incumbent" '
     $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad="baseline"; next}
     $1=="retiring" && !header {
       key=$2 SUBSEP $3
@@ -500,9 +505,14 @@ drill_delta_frame() {
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
       if(!header || NF!=7)bad="format"
-      if(isolated!="") {
-        if((r==isolated || l=="127.0.0.1:19171" || r=="127.0.0.1:19171") && $6!="TIME_WAIT")bad="competing"
-        next
+      if(isolated!="" || private_incumbent) {
+        if($6=="TIME_WAIT")next
+        if(l~/^127[.]0[.]0[.]1:1917[01]$/ || r~/^127[.]0[.]0[.]1:1917[01]$/)bad="competing"
+        if(isolated!="") {
+          if(r==isolated)bad="competing"
+          next
+        }
+        if(r!=edge)next
       }
       if(done_client && ((l==done_client && r=="127.0.0.1:1070") ||
          (r==done_client && l=="127.0.0.1:1070"))) {
