@@ -411,6 +411,21 @@ tcp 0 0 192.0.2.9:1001 192.0.2.1:443 ESTABLISHED 101/xray'
   table=$base
   before=$(drill_delta_frame "" 0 1)
   [[ $before == "old 192.0.2.9:1001 192.0.2.1:443" ]] || fail old_connections
+  (
+    measure=--measure-retest port=19171 candidate=192.0.2.2
+    cfip_observe_frame() { :; }
+    cfip_private_sockets() { :; }
+    cfip_candidate_clear() { :; }
+    table="${base/ESTABLISHED/CLOSE_WAIT}"
+    drill_delta_frame "" 0 1 || fail unrelated_production_close
+    if (port=19170; drill_delta_frame "" 0 1); then fail same_target_incumbent; fi
+    if (unset -f cfip_candidate_clear; drill_delta_frame "" 0 1); then fail unobserved_candidate; fi
+    for state in ESTABLISHED SYN_SENT CLOSE_WAIT FIN_WAIT2; do
+      table="${base/192.0.2.1:443/::ffff:192.0.2.2:443}"
+      table="${table/ESTABLISHED/$state}"
+      if drill_delta_frame "" 0 1; then fail "candidate contention $state"; fi
+    done
+  )
   incoming='tcp 0 0 127.0.0.1:4000 127.0.0.1:1070 ESTABLISHED 202/curl
 tcp 0 0 127.0.0.1:1070 127.0.0.1:4000 ESTABLISHED 101/xray'
   new='tcp 0 0 192.0.2.9:1002 192.0.2.1:443 ESTABLISHED 101/xray'

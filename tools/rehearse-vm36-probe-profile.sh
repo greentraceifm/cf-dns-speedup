@@ -460,13 +460,21 @@ drill_counter_match() {
 drill_delta_frame() {
   # A disappearing old dial can look like a replacement. Require every old
   # endpoint to remain, and match both sides of the curl -> 1070 connection.
-  local pinned=0
+  local pinned=0 isolated_edge=""
   if [[ ${measure:-} == --calibration-window || ${measure:-} == --calibrate-active ]] &&
      declare -F cfip_observe_frame >/dev/null && declare -F cfip_edge_snapshot >/dev/null; then
     pinned=1
   fi
+  # Only a private, unoccupied candidate can have an empty target baseline.
+  # The shared production inlet and same-address calibration keep their vetoes.
+  if [[ $3 == 1 && ${port:-} == 19171 && ${candidate:-} != "${incumbent:-}" &&
+        ( ${measure:-} == --measure-renew || ${measure:-} == --measure-retest ) ]] &&
+     declare -F cfip_private_sockets >/dev/null && declare -F cfip_candidate_clear >/dev/null &&
+     declare -F cfip_observe_frame >/dev/null; then
+    isolated_edge="$candidate:443"
+  fi
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
-    awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
+    awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" -v isolated="$isolated_edge" \
         -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" -v done_client="${6:-}" '
     $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad="baseline"; next}
     $1=="retiring" && !header {
@@ -479,6 +487,10 @@ drill_delta_frame() {
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
       if(!header || NF!=7)bad="format"
+      if(isolated!="") {
+        if((r==isolated || l=="127.0.0.1:19171" || r=="127.0.0.1:19171") && $6!="TIME_WAIT")bad="competing"
+        next
+      }
       if(done_client && ((l==done_client && r=="127.0.0.1:1070") ||
          (r==done_client && l=="127.0.0.1:1070"))) {
         if($6=="TIME_WAIT" && $7=="-" && !$2 && !$3)retired++
@@ -566,10 +578,13 @@ drill_baseline() {
       fi
       if [[ -n ${anchor+x} && $snapshot == "$prior" ]]; then
         if (( private )); then
-          # The child has its own listeners and must prove exclusive ownership
-          # on every frame. Still veto production socket churn and counter resets.
+          # Recheck the empty candidate edge independently of netstat before
+          # accepting the baseline. The private child has not started yet.
           read -r a b <<<"$anchor"
           if (( c < a || d < b )); then die "TCP counter reset"; fi
+          if [[ $port == 19171 ]] && declare -F cfip_candidate_clear >/dev/null; then
+            cfip_candidate_clear "$candidate" || die "candidate edge busy before transfer"
+          fi
           printf 'PRIVATE_OPENS=%d %d %d\n' "$((attempted_legs+1))" "$((e-a))" "$((f-b))"
           return 0
         fi

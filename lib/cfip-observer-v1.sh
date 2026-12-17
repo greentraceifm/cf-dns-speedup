@@ -119,6 +119,25 @@ cfip_check_edge() {
   fi
 }
 
+cfip_candidate_clear() {
+  local edge skip=""
+  edge=$(cfip_endpoint "$1:443") || return 1
+  if [[ -n ${2:-} ]]; then
+    skip=$(cfip_endpoint "$2") && [[ ${3:-} =~ ^[1-9][0-9]*$ ]] || return 1
+  fi
+  drill_timeout 2 cat /proc/net/tcp /proc/net/tcp6 | awk -v e="$edge" -v d="$skip" -v inode="${3:-}" '
+    $1=="sl" && $2=="local_address" {headers++; next}
+    $1~/^[0-9]+:$/ && headers && NF>=10 {
+      l=$2; r=$3
+      sub(/^0000000000000000FFFF0000/,"",l)
+      sub(/^0000000000000000FFFF0000/,"",r)
+      if(r==e && $4!="06" && (l!=d || ++remaining>1 || $10!=inode || $4!="01"))bad=1
+      next
+    }
+    {bad=1}
+    END {exit (bad || headers!=2)}'
+}
+
 cfip_socket_ids() {
   # /proc/net/tcp on VM36 is little endian. Cross-check the netstat owner
   # join with three distinct live socket inodes, including IPv4-mapped TCP6.
@@ -137,7 +156,7 @@ cfip_socket_ids() {
       l=$2; r=$3
       sub(/^0000000000000000FFFF0000/,"",l)
       sub(/^0000000000000000FFFF0000/,"",r)
-      if (shared==1070 && r==e && $4!="06" && (l!=d || $4!="01")) {
+      if ((shared==1070 || shared==19171) && r==e && $4!="06" && (l!=d || $4!="01")) {
         if(!(l in old) || $4!="01" || old[l]!=$10 || stable[l]++)competing=1
         next
       }
@@ -278,6 +297,8 @@ cfip_observe_finish() {
     (( loop_frames >= 2 && loop_frames <= observer_frames )) || return 1
     cfip_check_edge "${byte_pair#* }" || return 1
     printf 'CFIP_LOOP_V1=%d %d %d\n' "$attempted_legs" "$loop_frames" "$loop_received"
+  elif [[ $port == 19171 ]]; then
+    cfip_candidate_clear "$byte_edge" "${byte_pair#* }" "${observer_id##* }" || return 1
   fi
   checksum=$(printf '%s\n' "$started $attempted_legs $port $byte_edge $observer_id $observer_trace" |
     sha256sum) || return 1

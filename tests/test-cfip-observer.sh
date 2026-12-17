@@ -68,6 +68,22 @@ with_idle() {
   printf '5: 010200C0:C353 4B221568:01BB 01 - - - - - 74\n'
 }
 if with_idle | check; then fail competing_established; fi
+(
+  port=19171
+  candidate_table() { table | sed 's/:042E/:4AE3/g'; }
+  candidate_table | check || fail isolated_candidate
+  if with_idle | sed 's/:042E/:4AE3/g' | check; then fail isolated_competing; fi
+  drill_timeout() { candidate_table | sed "${filter:-}"; }
+  if cfip_candidate_clear "$byte_edge"; then fail candidate_in_use; fi
+  cfip_candidate_clear "$byte_edge" "${pair#* }" 73 || fail original_dial
+  if cfip_candidate_clear "$byte_edge" "${pair#* }" 74; then fail candidate_reuse; fi
+  filter='/^3:/d'
+  cfip_candidate_clear "$byte_edge" || fail unrelated_close
+  filter='/^3:/s/ 01 / 08 /'
+  if cfip_candidate_clear "$byte_edge" "${pair#* }" 73; then fail candidate_closing; fi
+  filter='/^sl/d'
+  if cfip_candidate_clear "$byte_edge" "${pair#* }" 73; then fail candidate_incomplete; fi
+)
 counter_row() {
   printf 'ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=104.21.34.75 sport=50003 dport=443 packets=2 bytes=150 src=104.21.34.75 dst=192.0.2.1 sport=443 dport=50003 packets=2 bytes=180\n'
 }
