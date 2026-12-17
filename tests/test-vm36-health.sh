@@ -33,3 +33,15 @@ run_health() {
     echo 'CFIP_NATIVE_HEALTH=PASS'
 }
 run_health
+source tools/health-loop.sh
+timeout() {
+    if (( exit_code )); then printf 'sensitive diagnostic'; return "$exit_code"; fi
+    echo good
+}
+exit_code=0
+[[ $(health_sample 123) == good ]]
+for outcome in 75:monitor_lock 124:timeout 137:terminated 143:terminated 1:sample_failed; do
+    exit_code=${outcome%:*}
+    [[ $(health_sample 123) == "schema=cfip.health.v1 epoch=123 path=direct_head apply=false action=check_monitor reason=${outcome#*:}" ]]
+done
+echo 'CFIP_HEALTH_REASONS=PASS'

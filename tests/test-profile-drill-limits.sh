@@ -29,6 +29,31 @@ drill_limits --calibrate-active
   if drill_reserve; then exit 1; fi
 )
 drill_limits --measure-retest
+(
+  dir=$(mktemp -d)
+  sync="$dir/cfip-sidecar-auto-sync.lock"
+  other="$dir/cfip-candidate-gate.lock"
+  trap 'rm -f "$sync" "$other"; rmdir "$dir"' EXIT
+  measure=--calibration-window
+  lock_fds=()
+  if drill_lock "$sync"; then fail missing_sync; fi
+  exec 9>"$sync"
+  flock -sn 9
+  drill_lock "$sync" || fail passive_vs_monitor
+  flock -u 9
+  if flock -n 9; then fail sync_overlapping_passive; fi
+  drill_lock "$other" || fail observer_lock
+  if flock -sn "$other" true; then fail duplicate_observer; fi
+  drill_close_locks
+  flock -n 9 || fail release_passive
+  if drill_lock "$sync"; then fail passive_vs_writer; fi
+  drill_close_locks
+  flock -sn 9
+  for measure in --calibrate-active --measure-renew --measure-retest; do
+    if drill_lock "$sync"; then fail "unexpected sharing $measure"; fi
+    drill_close_locks
+  done
+)
 [[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
    $object_bytes == 20971520 ]] || fail retest_order
 (

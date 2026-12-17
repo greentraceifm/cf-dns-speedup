@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-042",
+  "reason": "Allow passive calibration windows to coexist with direct health snapshots and classify monitor exits without logging raw diagnostics",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test-vm36-health.sh", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "923adf646b958b1554afae9e7dd4b54fb8a15044",
+  "pending": "Monitor exit reasons need a separately verified health package upgrade. Active tests keep exclusive locking. A passive window cannot authorize downloads or eligibility."
+}

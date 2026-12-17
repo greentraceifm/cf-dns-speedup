@@ -255,6 +255,7 @@ class Rotation(unittest.TestCase):
         self.assertEqual(rot.busy_reason([prefix+"tcp_change"]), "tcp_change")
         self.assertEqual(rot.busy_reason([prefix+"private"]), "busy")
         self.assertIn(b"--calibration-window", rot.wire(IP, calibration=True, window=True))
+        self.assertNotIn(b"health monitor busy", rot.wire(IP, calibration=True, window=True))
         with self.assertRaises(ValueError):
             rot.wire(IP, window=True)
 

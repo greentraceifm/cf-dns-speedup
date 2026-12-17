@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 # Keep a bounded, volatile record. Losing history must never grant a qualification.
 set -euo pipefail
+health_sample() {
+    local start=$1 sample rc reason
+    if sample=$(timeout 52 /bin/bash ./vm36-health.sh 2>/dev/null); then
+        printf '%s\n' "$sample"
+        return 0
+    else
+        rc=$?
+    fi
+    case "$rc" in
+        75) reason=monitor_lock ;;
+        124) reason=timeout ;;
+        137|143) reason=terminated ;;
+        *) reason=sample_failed ;;
+    esac
+    printf 'schema=cfip.health.v1 epoch=%s path=direct_head apply=false action=check_monitor reason=%s\n' "$start" "$reason"
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 umask 077
 cd /root/cfip-health
 exec 9<health-loop.sh
@@ -13,9 +31,7 @@ previous=
 while :; do
     start=$(date +%s)
     if [[ -e stop ]]; then exit 0; fi
-    if ! sample=$(timeout 52 /bin/bash ./vm36-health.sh 2>/dev/null); then
-        sample="schema=cfip.health.v1 epoch=$start path=direct_head apply=false action=check_monitor"
-    fi
+    sample=$(health_sample "$start")
     action=${sample#*action=}
     action=${action%% *}
     if [[ $action != "$previous" ]]; then

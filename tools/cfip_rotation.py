@@ -230,7 +230,7 @@ def wire(ip, *, calibration=False, window=False, renewal=False, environment=None
         mode = "--measure-renew"
     if window:
         mode = "--calibration-window"
-    guard = monitor_guard() if calibration else ""
+    guard = monitor_guard() if calibration and not window else ""
     observer = OBSERVER.read_text(encoding="ascii")
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
