@@ -595,6 +595,17 @@ class Qualification(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rot.current_environment(OLD)
 
+    def test_current_l2_requires_environment_and_ledger(self):
+        entry = q.receipt(self.intent, self.result)
+        self.assertEqual(dynamic.reconciled_l2(self.compare([entry])), [])
+        changed = self.compare([entry], current=dict(ENV, binary="a"*64))
+        self.assertEqual(dynamic.reconciled_l2(changed), [])
+        verified = self.compare([entry], current=ENV)
+        self.assertEqual(dynamic.reconciled_l2(verified), [
+            dict(ip=entry["ip"], minimum_MiBps=entry["floor"], expires=entry["expires"])])
+        with self.assertRaises(ValueError):
+            dynamic.reconciled_l2(dict(verified, isolated=2))
+
     def test_reviewed_dynamic_audit(self):
         records, review = self.reviewed_fixture()
         records.append(q.receipt(self.intent, self.result))
@@ -616,7 +627,11 @@ class Qualification(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dynamic.audit(**args)
             env.assert_not_called()
-            audit = dynamic.audit(review=path, review_pin=pin)["qualification"]
+            report = dynamic.audit(review=path, review_pin=pin)
+            audit = report["qualification"]
+            self.assertTrue(report["isolated_environment_checked"])
+            self.assertEqual(report["thresholds"][-1]["isolated"], 1)
+            self.assertEqual(report["isolated"], dynamic.reconciled_l2(audit))
             self.assertTrue(audit["review_checked"])
             self.assertEqual((audit["current_pairs"], audit["reviewed_samples"]), (20, 1))
             self.assertFalse(audit["production_authorized"] or audit["apply"])

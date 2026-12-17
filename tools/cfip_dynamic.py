@@ -56,6 +56,17 @@ def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
     return data
 
 
+def reconciled_l2(qualification: dict) -> list[dict]:
+    """Only the ledger can establish a current L2 floor, including at readback."""
+    if qualification["current_calibration"] is None:
+        return []
+    rows = [dict(ip=r["ip"], minimum_MiBps=r["last_floor_MiBps"], expires=r["l2_expires"])
+            for r in qualification["candidates"] if r["isolated"]]
+    if len(rows) != qualification["isolated"]:
+        raise ValueError("inconsistent L2 count")
+    return sorted(rows, key=lambda r: (-r["minimum_MiBps"], -r["expires"], r["ip"]))
+
+
 def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved: int,
                 *, half_hour: bool = False) -> dict | None:
     """Project the next shared or half-hour tick. Never assume a budget reset."""
@@ -147,8 +158,6 @@ cat "$f"
         data = snapshot(manifests, slots, now, attempts)
     expiry = {r["ip"]: r["expires"] for r in data["retained"]}
     latest = rotation.latest_attempts(attempts, now)
-    isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]
-                if rotation.renewal_expiry(latest[r["ip"]], now)]
     last = max((a["start"] for a in attempts), default=0)
     data["reserved_bytes"] = reserved
     inputs = dict(now=now, active=slots["auto"], due=data["queue"], reserved=reserved, last_start=last,
@@ -185,6 +194,11 @@ cat "$f"
         data["qualification"] = cfip_qualification.compare(
             cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"],
             reviewed=reviewed, current=current, review_pin=review_pin)
+        data["isolated"] = reconciled_l2(data["qualification"])
+        data["isolated_environment_checked"] = current is not None
+        isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]
+                    if rotation.renewal_expiry(latest.get(r["ip"], {}), now) == r["expires"]
+                    and latest[r["ip"]]["renewal_environment"] == current]
     data["thresholds"] = [
         dict(minimum_MiBps=cut, inventory=sum(r["minimum"] >= cut for r in data["retained"]),
              isolated=sum(r["minimum_MiBps"] >= cut for r in data["isolated"]))

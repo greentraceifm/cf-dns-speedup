@@ -2,6 +2,10 @@
 
 ## V3.3 跨机排队核对
 
+CFIP-20261218-012 的 `cfip_dynamic.py --audit --compare-sidecar --check-environment` 从资格账本的当前 L2 明细重建隔离分档和续测回放。只有匹配当前环境、父回执及有效期的四段成绩能进入两段试验计划。未复核环境时 `isolated_environment_checked=false`，顶层隔离分档不计数。历史查询和调度输入保留，队列中的提议不代表资格。实际续测仍须通过 VM36 预扣前环境核验。
+
+现场 Xray 26.11.9 未启用 API。核对原厂 `XTLS/Xray-core` 的 `v26.11.9` 中 `app/router/command/command.proto` 及 `app/stats/command/command.proto`，路由目标和出站标签无法单独证明实际拨号套接字归属。VM36 未发现 `conntrack`、`ss`、`tcpdump` 命令。`/proc` 快照存在观测间隙，维持同址活动、观测缺失及全局计数异常拒绝。`window_changed` 发生在预扣前时不产生测速结果，不补跑、不退款。
+
 CFIP-20261218-002 在同址生产段下载前核对两次连接跟踪表，并在结束后复查两次。仅接受已存在的 `TIME_WAIT` 消失、本次两条连接正常结束。新增已关闭连接、复用、读表失败或终态不符时拒绝。`scope_unverified` 表示终态无法核实。`dial_counts.target` 和 `other` 仅在相加等于新出站总数、其他连接数等于异常数时报告。旧回执不补填。快照通过不能解除全局计数保护。回退时等当前组结束，按登记恢复同版本四个模块，保留原预扣和回执。
 
 062 的 `qualification.current_calibration` 仅统计最近一次明确环境中断之后的本环境样本。未检查实时环境时为空。`missing_pairs`、`missing_periods`、`missing_peak` 指明距 20 对、三个时段和晚高峰的缺口。`first_expiry` 为最早一组样本的七天截止时间。空集偏差为空，全部统计只供评审。`calibration` 仍是按指纹分组的七天历史，可能包含配置恢复前的样本。环境核验明确失败即使没有新指纹，也中断当前覆盖、隔离成绩和续测比较，已批准的评审需重新核验。
