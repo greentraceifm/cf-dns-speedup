@@ -50,6 +50,17 @@ jobs:
         shell: bash
         run: bash tests/run-lock-tests.sh
 
+      - name: Prepare libcurl headers for the isolated callback test
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! pkg-config --atleast-version=7.80.0 libcurl; then
+            sudo apt-get -o Acquire::Retries=2 update -qq
+            sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends libcurl4-openssl-dev
+          fi
+          pkg-config --atleast-version=7.80.0 libcurl
+          pkg-config --modversion libcurl
+
       - name: Verify isolated client routing with the VM36 Xray build
         shell: bash
         run: |
@@ -57,7 +68,7 @@ jobs:
           lab=$(mktemp -d)
           trap 'rm -rf -- "$lab"' EXIT
           cc -O2 -Wall -Wextra -Werror -static lib/cfip-diag-v2.c -o "$lab/cfip-diag-v2"
-          cc -O2 -Wall -Wextra -Werror tests/test-cfip-prereq.c -lcurl -o "$lab/prereq"
+          cc -O2 -Wall -Wextra -Werror tests/test-cfip-prereq.c $(pkg-config --cflags --libs libcurl) -o "$lab/prereq"
           timeout 10 "$lab/prereq"
           curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
             https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o "$lab/xray.zip"
