@@ -613,12 +613,18 @@ drill_baseline() {
 # establish transfer attribution, which is checked separately on each leg.
 drill_quiet_window() {
   local first snapshot final i current stable=0 last_change=frame edge_before edge_after changed
+  local a b c d prev total_active=0 total_passive=0 scoped=0
   quiet_issue=counters
   first=$(drill_opens) || return 1
+  prev=$first
   quiet_issue=frame
   snapshot=$(drill_delta_frame "" 0 1 1) || return 1
   if declare -F cfip_edge_snapshot >/dev/null; then
     edge_before=$(cfip_edge_snapshot "$incumbent") || return 1
+    if [[ ${measure:-} == --calibration-window || ${measure:-} == --calibrate-active ]] &&
+       declare -F cfip_observe_frame >/dev/null; then
+      scoped=1
+    fi
   fi
   for i in 1 2 3 4 5 6; do
     drill_require_time 5
@@ -638,12 +644,22 @@ drill_quiet_window() {
     fi
     quiet_issue=counters
     current=$(drill_opens) || return 1
-    if (( changed )) || [[ $snapshot != "$final" || $first != "$current" ]]; then
+    # No request exists yet. Only the independent, stationary edge and
+    # unchanged proxy can isolate background opens during this precheck.
+    if (( scoped )); then
+      [[ $prev =~ ^[0-9]+\ [0-9]+$ && $current =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+      read -r a b <<<"$prev"
+      read -r c d <<<"$current"
+      (( c >= a && d >= b )) || return 1
+      prev=$current
+    fi
+    if (( changed )) || [[ $snapshot != "$final" || ( $scoped == 0 && $first != "$current" ) ]]; then
       if (( !changed )); then
         last_change=tcp_change
         if [[ $snapshot != "$final" ]]; then last_change=socket_change; fi
       fi
       stable=0
+      total_active=0 total_passive=0
       # Restart all three observations together, even after an edge-only change.
       first=$current
       quiet_issue=frame
@@ -652,8 +668,17 @@ drill_quiet_window() {
         edge_before=$(cfip_edge_snapshot "$incumbent") || return 1
       fi
     else
+      if (( scoped )); then
+        total_active=$((total_active+c-a))
+        total_passive=$((total_passive+d-b))
+      fi
       stable=$((stable+1))
-      if (( stable == 3 )); then return 0; fi
+      if (( stable == 3 )); then
+        if (( total_active || total_passive )); then
+          printf 'CAL_PRE_OPENS=%d %d\n' "$total_active" "$total_passive"
+        fi
+        return 0
+      fi
     fi
   done
   quiet_issue=$last_change

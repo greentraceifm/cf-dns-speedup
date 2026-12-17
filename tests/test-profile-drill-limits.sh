@@ -156,6 +156,24 @@ drill_limits --measure-retest
   elapsed=0
   cfip_edge_snapshot() { echo "idle local $((74 + (elapsed >= 4))) bytes=1/bytes=1"; }
   if drill_quiet_window || [[ $quiet_issue != edge_change ]]; then fail joined_windows; fi
+  (
+    measure=--calibrate-active elapsed=0
+    cfip_observe_frame() { :; }
+    drill_delta_frame() { echo "old a b"; }
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=1"; }
+    drill_opens() { echo "$((20+elapsed)) $((10+2*elapsed))"; }
+    [[ $(drill_quiet_window) == 'CAL_PRE_OPENS=3 6' ]] || fail background_opens
+    drill_opens() { echo "$((20-elapsed)) 10"; }
+    if drill_quiet_window || [[ $quiet_issue != counters ]]; then fail precheck_reset; fi
+    drill_opens() { echo "$((20+elapsed)) 10"; }
+    drill_delta_frame() { echo "old a $elapsed"; }
+    if drill_quiet_window; then fail proxy_churn; fi
+    drill_delta_frame() { echo "old a b"; }
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
+    if drill_quiet_window; then fail concurrent_edge; fi
+    cfip_edge_snapshot() { return 1; }
+    if drill_quiet_window; then fail missing_edge; fi
+  )
 )
 (
   measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1

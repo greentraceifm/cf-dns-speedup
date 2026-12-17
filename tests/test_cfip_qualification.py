@@ -189,6 +189,16 @@ class Qualification(unittest.TestCase):
         self.assertEqual(report["transient_scope"], dict(edge=0, inlet=1, other=1))
         self.assertEqual(report["rejected_windows"][0]["edge_issues"], ["activity"])
         self.assertEqual(rot.window_result(prefix+quiet)["production_samples"], 0)
+        opens = ["CAL_PRE_OPENS=3 6"]
+        self.assertEqual(rot.window_result(prefix+opens+quiet)["precheck_opens"], dict(active=3, passive=6))
+        for invalid in (opens*2, ["CAL_PRE_OPENS=0 0"], ["CAL_PRE_OPENS=1 private"], quiet+opens):
+            with self.assertRaises(ValueError):
+                rot.window_result(invalid+quiet)
+        for history in ([], prefix):
+            attempt, _ = fixture(calibration=True)
+            rot.record_response(attempt, "\n".join(history+opens+["ERROR: system busy", "DRILL_RC=1"]).encode(), NOW)
+            self.assertEqual(attempt["precheck_opens"], dict(active=3, passive=6))
+            self.assertFalse(attempt["reservation_seen"])
         intent, _ = fixture(calibration=True)
         rot.record_response(intent, "\n".join(prefix+busy).encode(), NOW)
         self.assertEqual(intent["rejected_windows"], report["rejected_windows"])

@@ -584,10 +584,22 @@ def current_environment(ip: str) -> dict:
     return parse_environment(lines[:-1], executor)
 
 
+def precheck_opens(lines: list[str], report: dict) -> list[str]:
+    if not any(line.startswith("CAL_PRE_OPENS=") for line in lines):
+        return lines
+    counts = re.fullmatch(r"CAL_PRE_OPENS=([0-9]{1,10}) ([0-9]{1,10})", lines[0])
+    if (not counts or any(line.startswith("CAL_PRE_OPENS=") for line in lines[1:])
+            or not (int(counts[1]) or int(counts[2]))):
+        raise ReceiptError("precheck_opens")
+    report["precheck_opens"] = dict(active=int(counts[1]), passive=int(counts[2]))
+    return lines[1:]
+
+
 def window_result(lines: list[str]) -> dict:
     retries, lines = calibration_prefix(lines)
     history, lines = quiet_history(lines)
     extra = {"rejected_windows": history} if history else {}
+    lines = precheck_opens(lines, extra)
     if retries:
         extra["dns_retries"] = retries
     if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
@@ -644,12 +656,13 @@ def record_response(result, raw, end):
             changes.append(dict(active=int(entry[2]), passive=int(entry[3])))
         if len(changes) == len(counters):
             result["private_opens"] = changes
-    if calibration and (rc == 0 or any(line.startswith("CAL_RETRY=") for line in lines)):
+    if calibration and (rc == 0 or any(line.startswith(("CAL_RETRY=", "CAL_PRE_OPENS=")) for line in lines)):
         try:
             retries, lines = calibration_prefix(lines)
             if retries:
                 result["dns_retries"] = retries
             history, rest = quiet_history(lines)
+            rest = precheck_opens(rest, result)
             if (rc == 0 or result["reservation_seen"]) and (
                     len(history) >= 8 or any(item["reason"] == "counters" for item in history)):
                 raise ReceiptError("window_history")
