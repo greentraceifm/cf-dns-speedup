@@ -14,7 +14,9 @@
 
 013–022 的流程先执行 `python -B tools/cfip_dynamic.py --audit`，核对 VM36 北京日账本、最后意图和两种调度的 `renewal_replay`。`next_day` 只说明次日存在时间窗口，届时重新读账。每条仅规划一次续测，计划不占额度，不代表已交付。`.110` 半小时方案仍为回放，Windows 继续负责原轮测。迁移时需签名发布、核对唯一任务执行方和实际回执。
 
-预扣前 `busy` 或 `budget` 且确认无传输时保留原成绩和到期时间，全局冷却仍从意图起算。校准最多等监测锁 20 秒。预扣后按 80 MiB 整组占用，`observed_bytes` 仅统计已回报正文，不能用差额补测。清理异常、入口变化或额度不明时停止主动测试。
+预扣前 `busy` 或 `budget` 且确认无传输时保留原成绩和到期时间，全局冷却仍从意图起算。校准最多等监测锁 20 秒。首次测试和校准预扣 80 MiB，到期前隔离续测预扣 40 MiB。`observed_bytes` 仅统计已回报正文，不能用差额补测。清理异常、入口变化或额度不明时停止主动测试。
+
+026 起，轮测自动选择续测模式，无需手工指定候选。核对 `renewal=true`、`RENEW_RESERVED=41943040`、两个候选样本、`timing=renew_v1` 和 `status=renewed`。回读下一次只读计划时检查隔离列表及新的到期时间。回退旧版前暂停轮测并核对最近六小时的续测记录，旧版无法识别新终态，不得据此重复下载。`--window` 仅诊断校准环境，`invalid_frame` 和 `transient_state` 分别描述快照异常和 TCP 过渡，出现时跳过。
 
 `python -B tools/cfip_calibration.py --receipts FILE` 读取带 `now` 和 `records` 的 JSON。仅四段完整、环境一致、时序和流量一致的同址校准可生成两对待审样本。`unique=false` 和 `equivalence_reviewed=false` 由独立观察和路径评审另行确认。记录不授予生产资格。
 
