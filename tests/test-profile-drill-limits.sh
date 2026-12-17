@@ -54,6 +54,14 @@ drill_limits --measure-retest
   elapsed=0
   drill_delta_frame() { echo "old a $((elapsed / 2))"; }
   if drill_quiet_window; then fail nonconsecutive; fi
+  elapsed=0
+  drill_delta_frame() { (( elapsed >= 2 )) || return 1; echo "old a b"; }
+  drill_wait_quiet || fail transient_recovery
+  [[ $elapsed == 5 ]] || fail short_recovery
+  elapsed=0
+  drill_delta_frame() { return 1; }
+  if drill_wait_quiet; then fail persistent_ambiguity; fi
+  [[ $elapsed == 2 ]] || fail unbounded_recovery
 )
 (
   measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1

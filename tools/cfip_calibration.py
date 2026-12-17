@@ -67,6 +67,13 @@ def review_input(records: list[dict], now: int) -> dict:
     return dict(status="PENDING", pairs=pairs, count=len(pairs), production_samples=0, apply=False)
 
 
+def deviation_metrics(deviations: list[float]) -> dict:
+    errors = sorted(map(abs, deviations))
+    p90 = errors[math.ceil(.9*len(errors))-1]
+    biased = max(sum(sign*d > 0 for d in deviations) for sign in (-1, 1)) >= .9*len(errors)
+    return dict(median=median(errors), p90=p90, directional_bias=biased)
+
+
 def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
     result = dict(status="BLOCKED", apply=False, production_samples=0)
     if not valid_environment(expected) or expected != current:
@@ -108,12 +115,10 @@ def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
         deviations.append(live["seconds"]/shadow["seconds"] - 1)
     if len(pairs) < 20 or len(periods) < 3 or "peak" not in periods:
         return dict(result, reason="coverage", count=len(pairs))
-    errors = sorted(map(abs, deviations))
-    p90 = errors[math.ceil(.9*len(errors))-1]
-    biased = max(sum(sign*d > 0 for d in deviations) for sign in (-1, 1)) >= .9*len(pairs)
-    ok = median(errors) <= .15 and p90 <= .30 and not biased
+    metrics = deviation_metrics(deviations)
+    ok = metrics["median"] <= .15 and metrics["p90"] <= .30 and not metrics["directional_bias"]
     return dict(result, status="REVIEW_ONLY" if ok else "BLOCKED",
-                median=median(errors), p90=p90, directional_bias=biased, count=len(errors))
+                **metrics, count=len(deviations))
 
 
 if __name__ == "__main__":

@@ -11,6 +11,41 @@ WINDOW = 3600
 FINISH = 300
 
 
+def queues(now: int, active: str, due: list[dict], reserved: int, last_start: int,
+           *, busy: bool = False) -> dict:
+    """Compare one dispatch at the current tick. Never consume a reservation."""
+    if (any(type(n) is not int for n in (now, reserved, last_start)) or type(busy) is not bool
+            or not 0 <= reserved <= LIMIT or not 0 <= last_start <= now
+            or str(IPv4Address(active)) != active or len(due) > 25):
+        raise ValueError("invalid dispatch snapshot")
+    groups = dict(renew=[], calibrate=[dict(ip=active, task_id=f"cal:{now//1800}:{active}",
+                                          cost=2*GROUP)], test=[])
+    seen = {active}
+    for row in due:
+        ip, kind = row["ip"], row["reason"]
+        if (kind not in ("renew", "test") or str(IPv4Address(ip)) != ip or ip in seen
+                or row["task_id"] != f"l2:{now//1800}:{ip}" or type(row["expires"]) is not int
+                or (kind == "renew" and not FINISH < row["expires"]-now <= WINDOW)
+                or (kind == "test" and row["expires"] > now)):
+            raise ValueError("invalid or duplicate task")
+        seen.add(ip)
+        groups[kind].append(dict(row, cost=GROUP if kind == "renew" else 2*GROUP))
+    second = (now+28800) % DAY
+    protected = second+350 >= DAY or (second+350 >= 255*60 and second < 305*60)
+    stop = ("busy" if busy else "protected" if protected else
+            "cooldown" if now-last_start < 1800 else None)
+    # Alternate calibration and discovery; a due renewal takes priority.
+    order = ("renew", "calibrate", "test") if now//1800 % 2 == 0 else ("renew", "test", "calibrate")
+    choices = {}
+    for name, tick, allowed in (("windows", second//60 % 180 == 40 and 6 <= second//3600 <= 21,
+                                 ("renew", "test")), ("sidecar", second//60 % 30 == 10, order)):
+        job = next((groups[k][0] for k in allowed if groups[k]), None)
+        reason = stop or ("off_tick" if not tick else "empty" if not job else
+                          "budget" if job["cost"]+reserved > LIMIT else None)
+        choices[name] = dict(skip=reason, proposed=None if reason else job)
+    return dict(schema="cfip.dispatch.v1", queues=groups, choices=choices, apply=False)
+
+
 def ledger(raw: bytes, now: int) -> int:
     match = re.fullmatch(rb"([1-9][0-9]{9}) (0|[1-9][0-9]{0,9})\n", raw)
     if not match:

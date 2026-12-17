@@ -11,10 +11,12 @@ import time
 
 import collect_cfip_inventory as collector
 import cfip_schedule as schedule
+import cfip_qualification as qualification
 from collect_cfip_inventory import inv, shadow, source
 
 HOME = Path.home() / "CFIP-110"
 TOOLS = Path(__file__).resolve().parent
+OBSERVER = TOOLS.parent / "lib/cfip-observer-v1.sh"
 GATE = "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4"
 ORDER = ("incumbent", "candidate", "candidate", "incumbent")
 CAL_ORDER = ("production", "incumbent", "incumbent", "production")
@@ -200,6 +202,7 @@ def wire(ip, *, calibration=False, window=False, renewal=False):
     if window:
         mode = "--calibration-window"
     guard = monitor_guard() if calibration else ""
+    observer = OBSERVER.read_text(encoding="ascii")
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
     return (f"""set -eu
@@ -207,6 +210,7 @@ def wire(ip, *, calibration=False, window=False, renewal=False):
 {guard}rc=0
 bash -s -- {ip} {mode} <<'CFIP_RETEST' 2>&1 || rc=$?
 {budget}
+{observer}
 {drill}
 CFIP_RETEST
 echo DRILL_RC=$rc
@@ -261,7 +265,7 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
         raise ReceiptError("terminal")
     if [s for s in lines if "_RESERVED=" in s] != [reserved]:
         raise ReceiptError("reservation")
-    if incumbent == candidate:
+    if incumbent == candidate and not calibration:
         raise ReceiptError("occupied")
     if not 0 <= end-start <= 350:
         raise ReceiptError("group_window")
@@ -472,13 +476,13 @@ def record_response(result, raw, end):
             return
     if rc != 0:
         result["reason"] = "drill_failed" if rc is not None else "missing_terminal"
-        for issue in ("production peer", "isolated peer", "byte attribution", "environment"):
+        for issue in ("production peer", "isolated peer", "byte attribution", "environment", "flow identity"):
             if any(line.endswith(f"calibration {issue} rejected") for line in lines):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")
         if calibration and result["reason"] == "calibration_byte_attribution":
             codes = [s for s in lines if s.startswith("CAL_BYTE_REJECT=")]
             if len(codes) == 1 and (match := re.fullmatch(
-                    r"CAL_BYTE_REJECT=(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size) "
+                    r"CAL_BYTE_REJECT=(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size|identity) "
                     r"frames=([0-9]{1,5})", codes[0])):
                 result.update(byte_issue=match[1], byte_frames=int(match[2]))
             result.update(frame_counts(lines))
@@ -493,6 +497,29 @@ def record_response(result, raw, end):
         failure = fallback_evidence(lines, result) if fallback else {}
         samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
                         calibration=calibration, failed=failure.get("failed_leg", 0), renewal=renewal)
+        if result.get("observer_version") == 1:
+            if not fallback and (result.get("observed_legs") != len(samples)
+                                 or result.get("observed_bytes") != len(samples)*20971520):
+                raise ReceiptError("transfer_count")
+            flows = [line for line in lines if line.startswith("CFIP_FLOW_V1=")]
+            if len(flows) != len(samples) + int(failure.get("failed_leg", 0) == 4):
+                raise ReceiptError("flow_count")
+            if fallback:
+                flows = flows[-2:]
+            seen = set()
+            for n, (line, sample) in enumerate(zip(flows, samples, strict=True), 2 if fallback else 1):
+                prefix = f"CFIP_FLOW_V1={n} {sample['peer']} {sample['frames']} "
+                digest = line.removeprefix(prefix)
+                if not re.fullmatch("[a-f0-9]{64}", digest) or digest in seen:
+                    raise ReceiptError("flow_identity")
+                seen.add(digest)
+                sample["flow_sha256"] = digest
+        if calibration or result.get("observer_version") == 1:
+            evidence = [line for line in lines if line.startswith("CAL_ENV=")]
+            if len(evidence) != 1 or not re.fullmatch(r"CAL_ENV=[a-f0-9]{64}( [a-f0-9]{64}){4}", evidence[0]):
+                raise ReceiptError("environment")
+            result["environment"] = dict(zip(("passwall", "xray", "dependencies", "binary", "profile"),
+                                             evidence[0][8:].split(), strict=True), executor=result["executor"])
         if renewal:
             result.update(status="renewed", samples=samples, apply=False)
             return
@@ -500,12 +527,6 @@ def record_response(result, raw, end):
             result.update(status="candidate_only", samples=samples, incumbent_failure=failure,
                           candidate_floor=min(s["MiBps"] for s in samples), apply=False)
             return
-        if calibration:
-            evidence = [line for line in lines if line.startswith("CAL_ENV=")]
-            if len(evidence) != 1 or not re.fullmatch(r"CAL_ENV=[a-f0-9]{64}( [a-f0-9]{64}){4}", evidence[0]):
-                raise ReceiptError("environment")
-            result["environment"] = dict(zip(("passwall", "xray", "dependencies", "binary", "profile"),
-                                             evidence[0][8:].split(), strict=True), executor=result["executor"])
         result.update(samples=samples, observed_bytes=sum(s["received"] for s in samples), observed_legs=4)
     except ReceiptError as exc:
         result["reason"] = "invalid_receipt"
@@ -516,16 +537,21 @@ def record_response(result, raw, end):
 
 def run(execute: bool, *, calibration: bool = False) -> dict:
     archive, state = HOME / "inventory", HOME / "rotation"
-    if not archive.is_dir() or archive.is_symlink() or state.is_symlink():
+    if state.is_symlink() or (not calibration and (not archive.is_dir() or archive.is_symlink())):
         raise ValueError("private archive unavailable")
     production = production_status()
     _, stamp, occupied = source.read_live_slots()
     slots = {k: str(v) for k, v in occupied.items()}
-    cycle, origin, rows = candidates(archive, slots, stamp, collect_missing=execute and not calibration)
+    if calibration:
+        cycle, origin, rows = f"active-{stamp//1800}", "live_slots", []
+    else:
+        cycle, origin, rows = candidates(archive, slots, stamp, collect_missing=execute)
     now = int(time.time())
     if not -5 <= now-stamp <= 90:
         raise ValueError("stale VM36 clock")
     attempts = previous_runs(state, now)
+    if execute and state.exists():
+        qualification.history(state, now)
     pending = queue(rows, attempts, now, dynamic=True)
     days = {}
     for a in attempts:
@@ -536,16 +562,21 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
                   shadow_before=shortlist(rows, slots, attempts, now),
                   isolated_multi_day=sum(len(dates) >= 2 for dates in days.values()),
                   production_samples=0, mode="isolated", status="plan" if pending else "skip")
+    result["executor"] = inv.digest(inv.encode([inv.digest(p.read_bytes()) for p in (
+        TOOLS / "rehearse-vm36-probe-profile.sh", TOOLS.parent / "lib/shadow-budget-v1.sh",
+        OBSERVER, Path(__file__))]))
+    result["observer_version"] = 1
     if calibration:
-        result.update(mode="calibration", equivalence_reviewed=False,
-                      executor=inv.digest(inv.encode([inv.digest(p.read_bytes()) for p in (
-                          TOOLS / "rehearse-vm36-probe-profile.sh", TOOLS.parent / "lib/shadow-budget-v1.sh",
-                          Path(__file__))])))
-    if not pending or production["final"] >= 3:
+        pending = [] if any(now-a["start"] < 1800 for a in attempts) else [{"ip": slots["auto"]}]
+        result.update(mode="calibration", equivalence_reviewed=False, observer_version=1,
+                      pending=len(pending), status="plan" if pending else "skip",
+                      retained=None, minimum_gap=None, target_gap=None, shadow_before=None,
+                      task_id=f"cal:{now//1800}:{slots['auto']}", task_reason="calibrate")
+    if not pending or (not calibration and production["final"] >= 3):
         result["status"] = "skip"
-        if production["final"] >= 3:
+        if not calibration and production["final"] >= 3:
             result["reason"] = "reserve_target_met"
-        elif not rows:
+        elif not calibration and not rows:
             result["reason"] = "empty_inventory"
         elif any(now-a["start"] < 1800 for a in attempts):
             result["reason"] = "global_cooldown"
@@ -566,7 +597,8 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
     # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
     key = now // 1800
     intent = dict(start=now, ip=ip, cycle=cycle, source=origin, script=inv.digest(payload), slots=slots,
-                  mode=result["mode"], renewal=renew)
+                  mode=result["mode"], task_id=result["task_id"], renewal=renew,
+                  executor=result["executor"], observer_version=1)
     inv.save(state / f"attempt-{key}.json", intent)
     result.update(start=now, status="transport_unknown")
     try:
@@ -574,7 +606,8 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
         record_response(result, raw, int(time.time()))
     finally:
         inv.save(state / f"result-{key}.json", result)
-    if result["status"] != "cleanup_failed":
+        qualification.publish(state, intent, result)
+    if not calibration and result["status"] != "cleanup_failed":
         end = int(time.time())
         result["shadow_after"] = shortlist(rows, slots, previous_runs(state, end), end)
     return result
@@ -589,7 +622,7 @@ if __name__ == "__main__":
         args = parser.parse_args()
         if args.window and (args.once or args.calibrate_active):
             parser.error("--window is standalone")
-        report = run(args.once, calibration=args.calibrate_active)
+        report = run(args.once, calibration=args.calibrate_active or args.window)
         if args.window and report["status"] == "plan":
             payload = wire(report["ip"], calibration=True, window=True)
             lines = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90).decode().splitlines()

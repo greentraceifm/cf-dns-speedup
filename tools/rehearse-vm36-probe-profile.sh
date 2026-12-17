@@ -548,6 +548,19 @@ drill_quiet_window() {
   return 1
 }
 
+# Retry only before reservation. A closing connection must disappear before a
+# fresh uninterrupted quiet window starts. Never join frames across a gap.
+drill_wait_quiet() {
+  local attempt
+  for attempt in 1 2 3; do
+    if (( attempt == 3 )); then drill_quiet_window; return; fi
+    if drill_quiet_window 2>/dev/null; then return 0; fi
+    [[ $quiet_issue == frame ]] || return 1
+    drill_require_time 6
+    sleep 1 || return 1
+  done
+}
+
 drill_note_frame() {
   if [[ -n $observed && $1 != "$observed" ]]; then
     delta=0
@@ -622,6 +635,9 @@ drill_note_bytes() {
   [[ -z $byte_pair || $pair == "$byte_pair" ]] || { byte_issue=pair; return 1; }
   (( size >= last_size && reply >= last_reply && reply >= size && reply <= 26214400 )) ||
     { byte_issue=progress; return 1; }
+  if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
+    cfip_observe_frame "$pair" "$size" "$reply" || { byte_issue=identity; return 1; }
+  fi
   if (( size > last_size && reply > last_reply )); then byte_frames=$((byte_frames+1)); fi
   byte_pair=$pair last_size=$size last_reply=$reply
 }
@@ -830,7 +846,8 @@ for slot in auto auto1 auto2 auto3 auto4; do
   name=$slot.greentraceifm.top
   drill_lookup_slot "$name" 127.0.0.1 || die "local slot resolver failed"
   ip=$resolved_slot
-  is_cloudflare_ipv4 "$ip" && [[ $ip != "$candidate" && ! ${occupied[$ip]+x} ]] ||
+  is_cloudflare_ipv4 "$ip" && [[ ! ${occupied[$ip]+x} ]] &&
+    [[ $ip != "$candidate" || ( $slot == auto && ( $measure == --calibrate-active || $measure == --calibration-window ) ) ]] ||
     die "unexpected slot or candidate already occupied"
   for resolver in 192.168.1.1 1.1.1.1; do
     drill_lookup_slot "$name" "$resolver" || die "slot resolver failed"
@@ -842,8 +859,14 @@ for slot in auto auto1 auto2 auto3 auto4; do
 done
 
 compgen -G '/tmp/cfip-profile-drill.*' >/dev/null && die "previous drill still present"
+if drill_budgeted || [[ $measure == --calibration-window ]]; then
+  declare -F cfip_observe_frame >/dev/null && [[ $(uname -m) == x86_64 &&
+    -r /proc/net/tcp6 && -r /proc/net/tcp && -r /proc/$pid/fdinfo ]] ||
+    die "flow observer unavailable"
+fi
 if [[ $measure == --calibration-window || $measure == --calibrate-active ]]; then
-  drill_quiet_window || die "production baseline busy before reservation reason=$quiet_issue"
+  [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
+  drill_wait_quiet || die "production baseline busy before reservation reason=$quiet_issue"
   if [[ $measure == --calibration-window ]]; then
     drill_runtime_intact || die "production changed"
     echo 'CAL_WINDOW=quiet reserved=0 observed=0 qualified=0'
@@ -871,7 +894,7 @@ calibration_environment() {
   done
   printf '%s %s' "${binary%% *}" "${baseline_sha%% *}"
 }
-if [[ $measure == --calibrate-active ]]; then
+if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
   initial_environment=$(calibration_environment) || die "calibration environment rejected"
 fi
 cp -- "$tmp/baseline" "$tmp/profile.json"
@@ -974,6 +997,7 @@ if [[ -n $measure ]]; then
     delta=0; linked=0; prior=""; observed=""; corroboration=""; pending_pair=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
     byte_issue="" fast_polls=0
+    observer_id="" observer_trace="" observer_frames=0
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent
@@ -1084,11 +1108,14 @@ if [[ -n $measure ]]; then
         printf 'INCUMBENT_FAILED=%d\n' "$incumbent_failed"
         continue
       fi
-      if [[ $measure == --calibrate-active ]]; then
+      if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
         if [[ $corroboration != *" byte_check=consistent "* ]]; then
           printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${corroboration##* byte_issue=}" "$byte_frames" >&2
           die "calibration byte attribution rejected"
         fi
+        cfip_observe_finish || die "calibration flow identity rejected"
+      fi
+      if [[ $measure == --calibrate-active ]]; then
         if [[ $port == 1070 ]]; then
           if [[ $corroboration != *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]]; then
             if [[ $corroboration == *" opens=unavailable"* ]]; then issue=counters_unavailable
@@ -1119,7 +1146,7 @@ if [[ -n $measure ]]; then
     fi
   done
 fi
-if [[ $measure == --calibrate-active ]]; then
+if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
   final_environment=$(calibration_environment) || die "calibration environment rejected"
   [[ $initial_environment == "$final_environment" ]] || die "calibration environment rejected"
   printf 'CAL_ENV=%s\n' "$final_environment"

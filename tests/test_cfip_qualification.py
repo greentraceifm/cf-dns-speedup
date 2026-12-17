@@ -1,0 +1,214 @@
+import copy
+import json
+from pathlib import Path
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import cfip_calibration as cal
+import cfip_qualification as q
+import cfip_rotation as rot
+import cfip_schedule as schedule
+
+NOW = 1800000000
+OLD = "162.159.237.251"
+IP = "104.17.153.207"
+SLOTS = dict(zip(("auto", "auto1", "auto2", "auto3", "auto4"),
+                 (OLD, "104.17.2.1", "104.17.2.2", "104.17.2.3", "104.17.2.4")))
+ENV = dict.fromkeys(("passwall", "xray", "binary", "profile", "executor", "dependencies"), "e"*64)
+
+
+def fixture(stamp=NOW-50, *, renewal=False, calibration=False):
+    task = f"{'cal' if calibration else 'l2'}:{stamp//1800}:{OLD if calibration else IP}"
+    intent = dict(start=stamp, ip=OLD if calibration else IP, slots=SLOTS.copy(), task_id=task,
+                  cycle="test", source="live_slots" if calibration else "inventory",
+                  mode="calibration" if calibration else "isolated", executor="e"*64,
+                  observer_version=1, script="f"*64, renewal=renewal)
+    roles = rot.CAL_ORDER if calibration else rot.ORDER[1:3] if renewal else rot.ORDER
+    status = "calibration_complete" if calibration else "renewed" if renewal else "isolated_complete"
+    result = dict(intent, incumbent=OLD, production_samples=0, status=status,
+                  response_sha256="b"*64, end=stamp+40, reservation_seen=True, drill_rc=0,
+                  reserved_bytes=41943040 if renewal else 83886080, environment=ENV.copy(),
+                  observed_bytes=len(roles)*20971520, observed_legs=len(roles),
+                  complete_legs=len(roles), equivalence_reviewed=False)
+    result["samples"] = [
+        dict(epoch=stamp+10*i, role=role, peer=IP if role == "candidate" else OLD,
+             seconds=5, MiBps=4, frames=3, reply_bytes=21500000, http=200, received=20971520,
+             sha256=cal.BODY, flow_sha256=f"{stamp+i:064x}") for i, role in enumerate(roles)]
+    return intent, result
+
+
+class Qualification(unittest.TestCase):
+    def setUp(self):
+        self.intent, self.result = fixture()
+        self.retained = [dict(ip=IP, expires=NOW+86400, days=2, success=1, minimum=4)]
+
+    def compare(self, entries, **kwargs):
+        return q.compare(entries, self.retained, SLOTS, NOW, 0, **kwargs)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_kernel_ownership(self):
+        with socket.socket() as listener, socket.socket() as caller:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            caller.connect(listener.getsockname())
+            with listener.accept()[0] as inlet:
+                inode = os.fstat(inlet.fileno()).st_ino
+                other = os.fstat(caller.fileno()).st_ino
+                def owns():
+                    return subprocess.run(
+                        ["bash", "-euc", 'source "$1"; cfip_owns_sockets "$2" "$3" "$4"',
+                         "observer", str(rot.OBSERVER), str(os.getpid()), str(inode), str(other)],
+                        timeout=5).returncode == 0
+                self.assertTrue(owns())
+                caller.close()
+                self.assertFalse(owns())
+
+    def test_observation_wire(self):
+        stamp = self.intent["start"]
+        lines = ["RETEST_RESERVED=83886080"]
+        for i, row in enumerate(self.result["samples"], 1):
+            mode = "isolated_fixed_"+row["role"]
+            lines.extend([f"leg={i} mode={mode} transfer=complete rc=0 http=200 bytes=20971520 "
+                          "file_bytes=20971520 elapsed=5.000000 phases=unknown",
+                          f"CFIP_FLOW_V1={i} {row['peer']} 3 {row['flow_sha256']}",
+                          f"sample={row['epoch']} mode={mode} peer={row['peer']}:443 local=redacted "
+                          f"http=200 bytes=20971520 elapsed=5.000000 MiBps=4.000 body_sha256={cal.BODY} "
+                          "byte_check=consistent byte_frames=3 edge_reply_bytes=21500000"])
+        lines.extend(["CAL_ENV="+" ".join(["e"*64]*5),
+                      f"VM36_PROFILE_DRILL=PASS auto_A_record={OLD} candidate={IP} parsed=3 malformed_rejected=1 "
+                      "staged_copy_restored=byte_exact test_listeners_after=0 live_pid_unchanged=1 "
+                      "production_candidate_samples=0 timing=retest_v1", "DRILL_RC=0"])
+        def parse(rows):
+            result = dict(self.intent, incumbent=OLD, production_samples=0)
+            rot.record_response(result, "\n".join(rows).encode(), stamp+40)
+            return q.receipt(self.intent, result)
+        self.assertEqual(parse(lines)["level"], "L2")
+        for bad in (lines[:2]+lines[3:], lines[:1]+lines[2:], lines[:-3]+lines[-2:],
+                    lines[:2]+[lines[2].replace(OLD, IP)]+lines[3:]):
+            self.assertEqual(parse(bad)["level"], "NONE")
+
+    def test_isolated_not_real(self):
+        item = q.receipt(self.intent, self.result)
+        out = self.compare([item])
+        self.assertEqual((out["isolated"], out["reviewed_samples"]), (1, 0))
+        self.assertFalse(out["production_authorized"])
+        self.assertFalse(out["apply"])
+
+    def test_binding_and_complete_body(self):
+        for key, value in (("task_id", "x"), ("mode", "x"), ("executor", "a"*64),
+                           ("status", "renewed"), ("drill_rc", 1), ("environment", {})):
+            with self.subTest(key=key), self.assertRaises((ValueError, KeyError)):
+                q.receipt(self.intent, dict(self.result, **{key: value}))
+        for key, value in (("seconds", float("nan")), ("MiBps", float("nan")),
+                           ("seconds", True), ("received", 20971519), ("http", 204),
+                           ("flow_sha256", "bad"), ("frames", True), ("sha256", ""),
+                           ("peer", "1.1.1.1"), ("epoch", NOW+100)):
+            result = copy.deepcopy(self.result)
+            result["samples"][2][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                q.receipt(self.intent, result)
+
+    def test_cross_day_and_expiry(self):
+        entry = q.receipt(*fixture(NOW-22000))
+        self.assertEqual(self.compare([entry])["isolated"], 0)
+        failed = dict(entry, start=NOW-1, expires=NOW-1+q.TTL, level="NONE", samples=[],
+                      task_id=f"l2:{(NOW-1)//1800}:{IP}", status="transport_unknown", reserved=None)
+        self.assertEqual(self.compare([entry, failed])["isolated"], 0)
+        self.assertEqual(self.compare([q.receipt(*fixture(NOW-3600)), failed])["isolated"], 0)
+
+    def test_duplicate_and_reused_flow(self):
+        item = q.receipt(self.intent, self.result)
+        with self.assertRaises(ValueError):
+            self.compare([item, item])
+        later = copy.deepcopy(item)
+        later.update(start=NOW-3600, expires=NOW-3600+q.TTL)
+        with self.assertRaises(ValueError):
+            self.compare([later, item])
+
+    def test_partial_publish_and_tamper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            key = self.intent["start"]//1800
+            q.inv.save(path / f"attempt-{key}.json", self.intent)
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                q.history(path, NOW)
+            q.inv.save(path / f"result-{key}.json", self.result)
+            with self.assertRaises(ValueError):
+                q.history(path, NOW)
+            q.publish(path, self.intent, self.result)
+            self.assertEqual(len(q.history(path, NOW)), 1)
+            with self.assertRaises(FileExistsError):
+                q.publish(path, self.intent, self.result)
+            (path / f"result-{key}.json").write_text(json.dumps(dict(self.result, ip=OLD)), encoding="utf8")
+            with self.assertRaises(ValueError):
+                q.history(path, NOW)
+
+    def test_renewal_never_grants_l3(self):
+        item = q.receipt(*fixture(renewal=True))
+        self.assertEqual(item["level"], "L2")
+        self.assertEqual(self.compare([item])["reviewed_samples"], 0)
+
+    def test_calibration_not_inventory(self):
+        entry = q.receipt(*fixture(calibration=True))
+        self.assertEqual(self.compare([entry])["pending_pairs"], 2)
+        self.assertEqual(self.compare([entry])["isolated"], 0)
+
+    def test_legacy_not_backfilled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            q.inv.save(path / "attempt-0.json", dict(start=0))
+            self.assertEqual(q.history(path, NOW), [])
+        self.assertEqual(q.compare([], self.retained, SLOTS, NOW, 10)["reviewed_samples"], 0)
+
+    def test_calibration_without_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rot, "HOME", Path(tmp)), \
+                patch.object(rot, "production_status", return_value={"final": 0}), \
+                patch.object(rot.source, "read_live_slots", return_value=(None, NOW, SLOTS)), \
+                patch.object(rot.time, "time", return_value=NOW), \
+                patch.object(rot, "candidates", side_effect=AssertionError("inventory must not be read")):
+            report = rot.run(False, calibration=True)
+            self.assertEqual(report["status"], "plan")
+            self.assertEqual(report["ip"], OLD)
+            self.assertEqual(report["task_reason"], "calibrate")
+
+    def test_queue_budget_and_busy(self):
+        # Beijing noon, a :10 sidecar tick. Calibration exists with an empty inventory.
+        now = NOW-NOW % 86400+4*3600+600
+        out = schedule.queues(now, OLD, [], 0, 0)
+        self.assertIsNotNone(out["choices"]["sidecar"]["proposed"])
+        self.assertFalse(out["apply"])
+        self.assertEqual(schedule.queues(now, OLD, [], schedule.LIMIT, 0)
+                         ["choices"]["sidecar"]["skip"], "budget")
+        self.assertEqual(schedule.queues(now, OLD, [], 0, 0, busy=True)
+                         ["choices"]["sidecar"]["skip"], "busy")
+        self.assertEqual(schedule.queues(now, OLD, [], 0, now-1)
+                         ["choices"]["sidecar"]["skip"], "cooldown")
+
+    def test_renewal_priority_and_duplicate(self):
+        now = NOW-NOW % 86400+4*3600+600
+        due = [dict(ip=IP, reason="renew", expires=now+1000, task_id=f"l2:{now//1800}:{IP}")]
+        selected = schedule.queues(now, OLD, due, 0, 0)["choices"]["sidecar"]["proposed"]
+        self.assertEqual(selected["ip"], IP)
+        self.assertEqual(selected["cost"], 41943040)
+        with self.assertRaises(ValueError):
+            schedule.queues(now, OLD, due*2, 0, 0)
+
+    def test_protected_and_midnight(self):
+        day = NOW-NOW % 86400-28800
+        for now in (day+4*3600+10*60, day+23*3600+59*60):
+            self.assertEqual(schedule.queues(now, OLD, [], 0, 0)
+                             ["choices"]["sidecar"]["skip"], "protected")
+        # Stale/unknown balances must pass ledger parsing before planning.
+        with self.assertRaises(ValueError):
+            schedule.ledger(b"broken\n", NOW)
+        self.assertEqual(schedule.ledger(f"{NOW-86400} 83886080\n".encode(), NOW), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

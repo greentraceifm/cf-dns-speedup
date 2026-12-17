@@ -5,6 +5,7 @@ import time
 
 import cfip_rotation as rotation
 import cfip_schedule
+import cfip_qualification
 from cfip_health import validated_slots
 from cfip_v2_shadow import pool, replay
 
@@ -61,6 +62,14 @@ cat "$f"
     isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]]
     last = max((a["start"] for a in attempts), default=0)
     data["reserved_bytes"] = reserved
+    data["dispatch"] = cfip_schedule.queues(now, slots["auto"], data["queue"], reserved, last)
+    live = rotation.production_status()
+    data["qualification"] = cfip_qualification.compare(
+        cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"])
+    data["thresholds"] = [
+        dict(minimum_MiBps=cut, inventory=sum(r["minimum"] >= cut for r in data["retained"]),
+             isolated=sum(r["minimum_MiBps"] >= cut for r in data["isolated"]))
+        for cut in (6.5, 4.0, 3.5, 2.0)]
     data["renewal_replay"] = [
         cfip_schedule.plan(now, isolated, reserved, last, mode) for mode in ("windows", "sidecar")]
     data["replay_current_slots"] = []
