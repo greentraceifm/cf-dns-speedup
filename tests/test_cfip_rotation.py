@@ -142,6 +142,13 @@ class Rotation(unittest.TestCase):
         success.update(equivalence_reviewed=False, production_samples=0)
         draft = cal.review_input([success], NOW+40)
         self.assertEqual(draft["count"], 2)
+        for change in (dict(environment=dict(success["environment"], binary="missing")),
+                       dict(drill_rc=False), dict(observed_bytes=0), dict(reservation_seen=False),
+                       dict(end=float(NOW+40)), dict(samples=[dict(samples[0], seconds=True)]+samples[1:]),
+                       dict(samples=[samples[0], dict(samples[1], epoch=NOW)]+samples[2:])):
+            with self.subTest(fields=list(change)), self.assertRaises(ValueError):
+                cal.review_input([dict(success, **change)], NOW+40)
+        self.assertEqual(cal.review_input([{"status": "skip"}, success], NOW+40), draft)
         self.assertEqual(draft["pairs"][1]["live"]["start"], NOW+30)
         self.assertEqual(cal.evaluate(draft["pairs"], success["environment"],
                                       success["environment"], NOW+40)["status"], "BLOCKED")

@@ -11,20 +11,31 @@ import sys
 from cfip_v2_shadow import BODY
 
 
+def valid_environment(env: dict) -> bool:
+    keys = {"passwall", "xray", "binary", "profile", "executor", "dependencies"}
+    return (isinstance(env, dict) and set(env) == keys
+            and all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in env.values()))
+
+
 def review_input(records: list[dict], now: int) -> dict:
     """Convert complete ABBA receipts to pending review pairs without attesting their source."""
     pairs = []
     seen = set()
     profile = None
     previous = 0
-    for report in sorted(records, key=lambda r: r["start"]):
-        if report["status"] != "calibration_complete":
-            continue
+    complete = [r for r in records if r["status"] == "calibration_complete"]
+    if type(now) is not int or any(type(r.get("start")) is not int for r in complete):
+        raise ValueError("invalid timestamp")
+    for report in sorted(complete, key=lambda r: r["start"]):
         env = report["environment"]
         digest = report["response_sha256"]
         rows = report["samples"]
         if (report["mode"] != "calibration" or report["equivalence_reviewed"] is not False
-                or report["production_samples"] != 0 or report["drill_rc"] != 0
+                or not valid_environment(env) or report.get("reservation_seen") is not True
+                or any(type(report.get(k)) is not int or report[k] != n for k, n in (
+                    ("production_samples", 0), ("drill_rc", 0), ("observed_bytes", 83886080),
+                    ("reserved_bytes", 83886080), ("observed_legs", 4), ("complete_legs", 4)))
+                or type(report["end"]) is not int or not isinstance(digest, str)
                 or not re.fullmatch("[a-f0-9]{64}", digest) or digest in seen
                 or env["executor"] != report["executor"] or profile is not None and profile != env
                 or not 0 <= report["end"]-report["start"] <= 350 or report["end"] > now
@@ -35,7 +46,9 @@ def review_input(records: list[dict], now: int) -> dict:
         legs = []
         for i, row in enumerate(rows):
             epoch, seconds = row["epoch"], row["seconds"]
-            if (row["peer"] != report["incumbent"] or row["frames"] < 2
+            if (any(type(row[k]) is not int for k in ("epoch", "frames", "reply_bytes", "received", "http"))
+                    or type(seconds) not in (int, float)
+                    or row["peer"] != report["incumbent"] or row["frames"] < 2
                     or not 20971520 <= row["reply_bytes"] <= 26214400
                     or row["received"] != 20971520 or row["http"] != 200 or row["sha256"] != BODY
                     or not 0 < seconds <= 35 or not 0 <= now-epoch < 7*86400
@@ -56,9 +69,7 @@ def review_input(records: list[dict], now: int) -> dict:
 
 def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
     result = dict(status="BLOCKED", apply=False, production_samples=0)
-    keys = {"passwall", "xray", "binary", "profile", "executor", "dependencies"}
-    if (set(expected) != keys or expected != current or
-            not all(re.fullmatch("[a-f0-9]{64}", value) for value in expected.values())):
+    if not valid_environment(expected) or expected != current:
         return dict(result, reason="compatibility")
     seen, periods, deviations = set(), set(), []
     last = 0
