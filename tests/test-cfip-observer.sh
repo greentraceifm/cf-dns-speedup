@@ -62,9 +62,15 @@ if with_idle | edge_baseline="${edge_baseline% *}" check; then fail missing_idle
 if with_idle | edge_baseline="${edge_baseline% *} invalid" check; then fail invalid_idle_totals; fi
 if table | check; then fail lost_idle; fi
 if with_idle | sed 's/ 74$/ 75/' | check; then fail idle_reuse; fi
-if idle_rows | sed '/^ino:/d' | snapshot; then fail owner_missing; fi
-if idle_rows | sed '/^ipv4/d' | snapshot; then fail missing_counter; fi
-if idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | snapshot; then fail idle_close; fi
+reject_snapshot() {
+  local reason
+  if reason=$(snapshot 2>&1 >/dev/null); then fail "accepted $1"; fi
+  [[ $reason == "EDGE_REJECT=$1" ]] || fail "diagnostic $1"
+}
+idle_rows | sed '/^ino:/d' | reject_snapshot owner
+idle_rows | sed '/^ipv4/d' | reject_snapshot counter
+idle_rows | sed '/^ipv4/p' | reject_snapshot counter
+idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | reject_snapshot state
 observed_idle=$edge_baseline
 cfip_check_edge "${pair#* }" || fail consistent
 observed_idle=$(idle_rows | sed 's/bytes=180/bytes=181/' | snapshot)

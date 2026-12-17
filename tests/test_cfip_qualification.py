@@ -107,6 +107,9 @@ class Qualification(unittest.TestCase):
             rot.record_response(result, raw.encode(), NOW)
             self.assertEqual(result.get("identity_issue"), None if cause == "unexpected" else cause)
             self.assertEqual(result["byte_issue"], "identity")
+        self.assertEqual(rot.frame_counts(["EDGE_REJECT=owner", "EDGE_REJECT=counter",
+                                           "EDGE_REJECT=owner"])["edge_issues"], ["counter", "owner"])
+        self.assertEqual(rot.frame_counts(["EDGE_REJECT=private"]), {})
 
     def test_isolated_not_real(self):
         item = q.receipt(self.intent, self.result)

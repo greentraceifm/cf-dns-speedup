@@ -378,6 +378,9 @@ def fallback_evidence(lines: list[str], result: dict) -> dict:
 
 def frame_counts(lines: list[str]) -> dict:
     details = {}
+    edge = {s.removeprefix("EDGE_REJECT=") for s in lines if s.startswith("EDGE_REJECT=")}
+    if edge and edge <= {"state", "owner", "counter"}:
+        details["edge_issues"] = sorted(edge)
     for prefix, key, allowed in (
         ("CAL_TRANSIENT=", "transient_state", {"opening", "closing", "other"}),
         ("CAL_INVALID=", "invalid_frame", {"header", "baseline", "format", "owner_missing", "duplicate"}),

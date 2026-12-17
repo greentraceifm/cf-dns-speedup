@@ -41,9 +41,19 @@ cfip_edge_rows() {
       id[l]=$10
     }
     END {
-      if(headers!=2 || bad)exit 1
+      if(headers!=2 || bad) {
+        print "EDGE_REJECT=state" >"/dev/stderr"
+        exit 1
+      }
       for(l in id) {
-        if(owners[id[l]]!=1 || hits[l]!=1)exit 1
+        if(owners[id[l]]!=1) {
+          print "EDGE_REJECT=owner" >"/dev/stderr"
+          exit 1
+        }
+        if(hits[l]!=1) {
+          print "EDGE_REJECT=counter" >"/dev/stderr"
+          exit 1
+        }
         print "idle",l,id[l],totals[l]
       }
     }' | LC_ALL=C sort
