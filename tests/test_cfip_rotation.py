@@ -62,6 +62,9 @@ class Rotation(unittest.TestCase):
             rot.wire(IP, renewal=True, calibration=True)
 
     def test_passive_diagnostics(self):
+        for detail in ("reuse", "opening", "closing", "lost", "competing", "snapshot"):
+            self.assertEqual(rot.frame_counts(["EDGE_REJECT="+detail]), {"edge_issues": [detail]})
+        self.assertEqual(rot.frame_counts(["EDGE_REJECT=lost", "EDGE_REJECT=raw detail"]), {})
         for reason in ("edge_change", "edge_activity"):
             lines = [f"production baseline busy before reservation reason={reason}", "DRILL_RC=1"]
             self.assertEqual(rot.window_result(lines)["reason"], reason)

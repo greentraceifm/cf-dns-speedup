@@ -32,9 +32,12 @@ CFIP_TABLES
 
 cfip_edge_rows() {
   awk -v e="$1" -v host="$2" -v skip="$3" '
-    $1=="TRACK" {if(headers!=2 || after)bad=1; pass++; next}
-    $1=="AFTER" {if(pass!=4 || after++)bad=1; next}
-    $1=="sl" && $2=="local_address" {headers++; next}
+    $1=="TRACK" {if(headers!=2 || after)gap=1; pass++; next}
+    $1=="AFTER" {if(pass!=4 || after)gap=1; after++; next}
+    $1=="sl" && $2=="local_address" {
+      if((!after && pass) || ++headers>(after ? 4 : 2))gap=1
+      next
+    }
     $1=="ino:" {owners[$2]++; next}
     $1=="ipv4" && $3=="tcp" && $8=="dst="host && $10=="dport=443" {
       if (split(substr($7,5),ip,".")!=4 || $9!~/^sport=[0-9]+$/) {bad=1;next}
@@ -47,21 +50,40 @@ cfip_edge_rows() {
       totals[l]=$12 "/" $18; next
     }
     $1~/^[0-9]+:$/ {
+      if((!after && pass) || (after && headers<3) || !headers || NF<10)gap=1
       l=$2; r=$3
       sub(/^0000000000000000FFFF0000/,"",l)
       sub(/^0000000000000000FFFF0000/,"",r)
-      if(r!=e || $4=="06" || l==skip)next
-      if(after) {
-        if($4!="01" || !(l in id) || id[l]!=$10 || checked[l]++)bad=1
+      if(r!=e || l==skip)next
+      if($4=="06") {
+        if(after && l in id)closing=1
         next
       }
-      if($4!="01" || $10!~/^[1-9][0-9]*$/ || seen[$10]++ || id[l] || ++n>512)bad=1
+      if($4!="01") {
+        if($4=="02" || $4=="03")opening=1
+        else if($4~/^(04|05|07|08|09|0B)$/)closing=1
+        else bad=1
+        next
+      }
+      if($10!~/^[1-9][0-9]*$/)bad=1
+      if(after) {
+        if(!(l in id))added=1
+        else if(id[l]!=$10)reused=1
+        else if(checked[l]++)duplicate=1
+        next
+      }
+      if(seen[$10]++ || id[l] || ++n>512)bad=1
       id[l]=$10
     }
     END {
-      for(l in id)if(checked[l]!=1)bad=1
-      if(headers!=4 || pass!=4 || after!=1 || bad) {
-        print "EDGE_REJECT=state" >"/dev/stderr"
+      for(l in id)if(!checked[l])lost=1
+      if(headers!=4 || pass!=4 || after!=1 || gap) {
+        print "EDGE_REJECT=snapshot" >"/dev/stderr"
+        exit 1
+      }
+      if(bad || opening || closing || added || lost || reused) {
+        reason=(bad ? "state" : (reused ? "reuse" : (opening ? "opening" : (closing ? "closing" : (added ? "competing" : "lost")))))
+        print "EDGE_REJECT=" reason >"/dev/stderr"
         exit 1
       }
       if(duplicate || invalid || changed) {
@@ -83,9 +105,18 @@ cfip_edge_rows() {
 }
 
 cfip_check_edge() {
-  local current
+  local current reason=activity
   current=$(cfip_edge_snapshot "$byte_edge" "$1") || return 1
-  [[ ${edge_baseline+x} && $current == "$edge_baseline" ]]
+  [[ ${edge_baseline+x} ]] || { echo EDGE_REJECT=snapshot >&2; return 1; }
+  if [[ $current != "$edge_baseline" ]]; then
+    if [[ $(cut -d' ' -f1-2 <<<"$current") != "$(cut -d' ' -f1-2 <<<"$edge_baseline")" ]]; then
+      reason=competing
+    elif [[ $(cut -d' ' -f1-3 <<<"$current") != "$(cut -d' ' -f1-3 <<<"$edge_baseline")" ]]; then
+      reason=reuse
+    fi
+    echo "EDGE_REJECT=$reason" >&2
+    return 1
+  fi
 }
 
 cfip_socket_ids() {

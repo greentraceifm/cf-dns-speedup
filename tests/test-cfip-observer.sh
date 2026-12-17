@@ -102,15 +102,20 @@ idle_rows | sed '/^ipv4/d' | reject_snapshot counter
 idle_rows 3 | reject_snapshot counter
 idle_rows 4 | reject_snapshot counter
 idle_rows 2 4 | reject_snapshot counter
-idle_rows | awk '/^TRACK/ && ++n==4{next}1' | reject_snapshot state
+idle_rows | awk '/^TRACK/ && ++n==4{next}1' | reject_snapshot snapshot
 idle_rows | awk '/^ipv4/ && ++n==2{sub(/bytes=150/,"bytes=149")}1' | reject_snapshot activity
 idle_rows | sed '/^ipv4/p' | reject_snapshot duplicate
 idle_rows | sed 's/bytes=150/bytes=x/' | reject_snapshot invalid
 idle_rows | awk '/^ipv4/ && ++n==1{sub(/bytes=150/,"bytes=149")}1' | reject_snapshot activity
 idle_rows | awk '/^ipv4/ && ++n==3{sub(/bytes=180/,"bytes=181")}1' | reject_snapshot activity
-idle_rows | sed '/^AFTER/,$s/ 74$/ 75/' | reject_snapshot state
-idle_rows | sed '/^AFTER/,$d' | reject_snapshot state
-idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | reject_snapshot state
+idle_rows | sed '/^AFTER/,$s/ 74$/ 75/' | reject_snapshot reuse
+idle_rows | sed '/^AFTER/,$d' | reject_snapshot snapshot
+idle_rows | sed '/^AFTER/,$ { /^5:/d; }' | reject_snapshot lost
+idle_rows | sed '/^AFTER/,$ { /^5:/s/C353/C354/; }' | reject_snapshot competing
+idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | reject_snapshot closing
+idle_rows | sed 's/ 01 - - - - - 74/ 02 - - - - - 74/' | reject_snapshot opening
+idle_rows | sed '/^AFTER/,$s/ 01 - - - - - 74/ 06 - - - - - 0/' | reject_snapshot closing
+idle_rows | sed '/^AFTER/,$s/ 01 - - - - - 74/ 01/' | reject_snapshot snapshot
 observed_idle=$edge_baseline
 cfip_check_edge "${pair#* }" || fail consistent
 observed_idle=$(idle_rows | sed 's/bytes=180/bytes=181/' | snapshot)

@@ -87,6 +87,17 @@ drill_limits --measure-retest
   drill_delta_frame() { return 1; }
   if drill_wait_quiet; then fail persistent_ambiguity; fi
   [[ $elapsed == 2 ]] || fail unbounded_recovery
+  (
+    measure=--calibrate-active elapsed=0
+    drill_require_time() { tick=$elapsed; }
+    drill_delta_frame() { (( elapsed >= 5 )) || return 1; echo "old a b"; }
+    drill_wait_quiet || fail late_idle
+    [[ $elapsed == 8 ]] || fail joined_late_idle
+    elapsed=0
+    drill_delta_frame() { return 1; }
+    if drill_wait_quiet; then fail persistent_active; fi
+    [[ $elapsed == 7 ]] || fail active_retry_bound
+  )
   incumbent=192.0.2.1
   drill_delta_frame() { echo "old a b"; }
   cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
@@ -405,6 +416,14 @@ ${new/1002/1003}"
   table="${full/1002 192.0.2.1:443 ESTABLISHED/1002 192.0.2.1:443 SYN_SENT}"
   if drill_delta_frame "$before" 202 0; then fail unfinished_dial; fi
   [[ $(drill_delta_frame "$before" 202 0 0 1) == "pending $frame" ]] || fail pending_dial
+  (
+    table="${table/SYN_SENT 101\/xray/SYN_SENT -}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail ownerless; fi
+    [[ $details == *EDGE_REJECT=opening* && $details == *CAL_INVALID=owner_missing* ]] || fail ownerless_details
+    table="${full/1002 192.0.2.1:443 ESTABLISHED 101/1002 192.0.2.1:443 ESTABLISHED 303}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail competing_owner; fi
+    [[ $details == *EDGE_REJECT=competing* && $details == *CAL_INVALID=other_owner* ]] || fail other_owner_details
+  )
   if drill_delta_frame "$before" 203 0 0 1; then fail wrong_pending_caller; fi
   ( table="${table/SYN_SENT/CLOSE_WAIT}"; if drill_delta_frame "$before" 202 0 0 1; then fail closing; fi )
   ( table="$table"$'\n'"${new/1002/1003}"; if drill_delta_frame "$before" 202 0 0 1; then fail competing; fi )

@@ -466,7 +466,12 @@ drill_delta_frame() {
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
       if(!header || NF!=7)bad="format"
-      if(r==edge && $6!="TIME_WAIT" && $7=="-")bad="owner_missing"
+      if(r==edge && $6!="TIME_WAIT") {
+        if($6=="SYN_SENT" || $6=="SYN_RECV")edge_open++
+        else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)edge_close++
+        if($7=="-")bad="owner_missing"
+        else if(index($7,owner)!=1)bad="other_owner"
+      }
       if(index($7,client)==1 && r=="127.0.0.1:1070" && $6=="ESTABLISHED"){c=l; nc++}
       if(index($7,owner)!=1)next
       key=l SUBSEP r
@@ -490,6 +495,9 @@ drill_delta_frame() {
         exit 0
       }
       if(header!=1 || bad || transient || unexpected || lost || n>1 || nc>1 || ni>1) {
+        if(report && edge_open)print "EDGE_REJECT=opening" > "/dev/stderr"
+        if(report && edge_close)print "EDGE_REJECT=closing" > "/dev/stderr"
+        if(report && (n>1 || ni>1 || nc>1 || bad=="other_owner"))print "EDGE_REJECT=competing" > "/dev/stderr"
         if(report && (header!=1 || bad))printf "CAL_INVALID=%s\n",(header!=1 ? "header" : bad) > "/dev/stderr"
         if(report && transient)printf "CAL_TRANSIENT=%s\n", (opening ? "opening" : (closing ? "closing" : "other")) > "/dev/stderr"
         if(report)printf "ordinary_frame invalid=%d transient=%d unexpected=%d lost=%d outbound=%d caller=%d inbound=%d\n",
@@ -579,12 +587,19 @@ drill_quiet_window() {
 # Retry only before reservation. A closing connection must disappear before a
 # fresh uninterrupted quiet window starts. Never join frames across a gap.
 drill_wait_quiet() {
-  local attempt
-  for attempt in 1 2 3; do
-    if (( attempt == 3 )); then drill_quiet_window; return; fi
+  local attempt limit=3 deadline
+  if [[ ${measure:-} == --calibrate-active || ${measure:-} == --calibration-window ]]; then
+    drill_require_time 6
+    deadline=$((tick+15))
+    limit=8
+  fi
+  for ((attempt=1; attempt<=limit; attempt++)); do
+    if (( attempt == limit )); then drill_quiet_window; return; fi
     if drill_quiet_window 2>/dev/null; then return 0; fi
     [[ $quiet_issue == frame ]] || return 1
     drill_require_time 6
+    # Limit retry starts. The final pass retains its own complete diagnostics.
+    if [[ -n ${deadline:-} ]] && (( tick+1 >= deadline )); then limit=$((attempt+1)); fi
     sleep 1 || return 1
   done
 }
