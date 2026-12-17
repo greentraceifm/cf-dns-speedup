@@ -18,6 +18,7 @@ jobs:
       - run: python3 -B tests/test_cfip_flow_v2.py
       - run: python3 -B tests/test_cfip_qualification.py
       - run: python3 -B tests/test_cfip_schedule.py
+      - run: python3 -B tests/test_cfip_retest_plan.py
       - run: python3 -B tests/test_cfip_dispatch_audit.py
       - run: shellcheck lib/cfip-observer-v1.sh
       - run: bash tests/test-cfip-observer.sh
