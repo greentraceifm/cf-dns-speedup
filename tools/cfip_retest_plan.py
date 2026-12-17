@@ -20,6 +20,7 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
     active = slots["auto"]
     day = midnight(now)
     last = 0
+    births = {row["ip"]: row["expires"]-2*schedule.DAY for row in retained}
     latest, roots, covered = {}, {}, set()
     for item in sorted(records, key=lambda r: r["start"]):
         stamp = item["start"]
@@ -35,6 +36,8 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
         if item["mode"] != "isolated" or item.get("untested"):
             continue
         ip = item["ip"]
+        if ip not in births or stamp < births[ip]:
+            continue
         latest[ip] = item
         if (item["status"] != "isolated_complete" or item["level"] != "L2"
                 or item["environment"] != current or item["samples"][0]["peer"] != active
@@ -56,17 +59,16 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
                 or type(row["rank"]) is not int or not 1 <= row["rank"] <= 25
                 or type(floor) not in (float, int) or not math.isfinite(floor) or floor < 2):
             raise ValueError("inventory")
-        birth = expiry-2*schedule.DAY
         deadlines[ip] = expiry
         prior = latest.get(ip)
         seed = roots.get(ip)
-        if seed and seed["start"] >= birth and floor >= 3.5 and ip not in covered and row["days"] < 2:
+        if seed and floor >= 3.5 and ip not in covered and row["days"] < 2:
             due = max(midnight(seed["end"])+schedule.DAY, seed["start"]+q.TTL)
             if due+schedule.FINISH >= expiry:
                 gaps[ip] = "inventory_deadline"
             else:
                 cross_day[ip] = due
-        if (prior and prior["start"] >= birth and prior["status"] == "isolated_complete"
+        if (prior and prior["status"] == "isolated_complete"
                 and prior["samples"][0]["peer"] == active and prior["floor"] >= 2
                 and prior["expires"] > now):
             renewals[ip] = prior["expires"]
@@ -75,6 +77,7 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
     # Keep a full next-day retest ahead of a trial that would break its evidence chain.
     jobs, used, assigned = [], reserved, set()
     skipped = Counter()
+    cal_ticks = {day+h*3600+2400 for h in schedule.CALIBRATION_HOURS}
     for tick in range(day+600, day+schedule.DAY, 1800):
         if tick < now:
             continue
@@ -95,12 +98,18 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
             elif tick >= fresh[ip]:
                 choices.append((3, deadlines[ip], row["rank"], "test", ip, 2))
         # The existing single-pair windows reserve a place for calibration even with no inventory.
-        if schedule.windows_task(tick) == "calibrate":
-            choices.append((2, tick+schedule.FINISH, 0, "calibrate", active, 1))
+        if tick in cal_ticks:
+            choices.append((-1, tick+schedule.FINISH, 0, "calibrate", active, 1))
         if not choices:
             continue
         limit = schedule.planning_limit(tick, "sidecar")
-        affordable = [c for c in choices if used+c[-1]*schedule.GROUP <= limit]
+        # A daily cap alone cannot protect a calibration before the next
+        # six-hour tranche opens. Check every remaining cumulative deadline.
+        cal_limit = min((schedule.planning_limit(t, "sidecar")-i*schedule.GROUP
+                         for i, t in enumerate(sorted(t for t in cal_ticks if t > tick), 1)),
+                        default=limit)
+        affordable = [c for c in choices if used+c[-1]*schedule.GROUP <= limit and
+                      (c[3] == "calibrate" or used+c[-1]*schedule.GROUP <= cal_limit)]
         if not affordable:
             skipped["budget"] += 1
             continue

@@ -59,6 +59,8 @@ class Plan(unittest.TestCase):
         result = self.replay(now=now, retained=[row]+others, records=records, reserved=reserve)
         jobs = result["jobs"]
         self.assertEqual({j["reason"] for j in jobs}, {"calibrate", "renew", "test"})
+        self.assertEqual([j["start"] for j in jobs if j["reason"] == "calibrate"],
+                         [DAY+h*3600+2400 for h in (13, 16, 19)])
         self.assertEqual(len(jobs), len({j["start"]//1800 for j in jobs}))
         self.assertEqual(sum(j["cost"] for j in jobs)+reserve, result["combined_bytes"])
         self.assertLessEqual(result["combined_bytes"], schedule.SHADOW_LIMIT)
@@ -71,6 +73,13 @@ class Plan(unittest.TestCase):
     def test_calibration_without_candidates(self):
         result = self.replay(retained=[], records=[])
         self.assertEqual([j["ip"] for j in result["jobs"]], [OLD]*7)
+
+    def test_morning_saturation_preserves_peak(self):
+        rows = [dict(self.row, rank=i, ip=f"104.17.4.{i}") for i in range(1, 25)]
+        result = self.replay(now=DAY+7*3600+1200, retained=rows, records=[], reserved=240*1024**2)
+        self.assertEqual([j["start"] for j in result["jobs"] if j["reason"] == "calibrate"],
+                         [DAY+h*3600+2400 for h in (7, 10, 13, 16, 19)])
+        self.assertEqual(result["combined_bytes"], 760*1024**2)
 
 
 if __name__ == "__main__":
