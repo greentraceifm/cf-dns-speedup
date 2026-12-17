@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-039",
+  "reason": "Restart the passive calibration baseline together after concurrent edge, socket and TCP changes",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "a0368ec43a0f60cbb5c8e0a00b73abaef10174af",
+  "pending": "On-demand window only. Three consecutive stable intervals and all transfer attribution checks remain required."
+}

@@ -68,6 +68,15 @@ drill_limits --measure-retest
   if drill_quiet_window || [[ $quiet_issue != edge_activity ]]; then fail idle_counter_change; fi
   cfip_edge_snapshot() { echo "idle local $elapsed bytes=1/bytes=1"; }
   if drill_quiet_window || [[ $quiet_issue != edge_change ]]; then fail idle_identity_change; fi
+  elapsed=0
+  drill_opens() { echo "$((20 + (elapsed >= 3))) 10"; }
+  drill_delta_frame() { echo "old a $((elapsed >= 3))"; }
+  cfip_edge_snapshot() { echo "idle local $((74 + (elapsed >= 3))) bytes=1/bytes=1"; }
+  drill_quiet_window || fail simultaneous_change
+  [[ $elapsed == 6 ]] || fail premature_window
+  elapsed=0
+  cfip_edge_snapshot() { echo "idle local $((74 + (elapsed >= 4))) bytes=1/bytes=1"; }
+  if drill_quiet_window || [[ $quiet_issue != edge_change ]]; then fail joined_windows; fi
 )
 (
   measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1

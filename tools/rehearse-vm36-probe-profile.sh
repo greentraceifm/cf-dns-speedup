@@ -519,7 +519,7 @@ drill_baseline() {
 # Require a quiet interval before charging an active group. This cannot
 # establish transfer attribution, which is checked separately on each leg.
 drill_quiet_window() {
-  local first snapshot final i current stable=0 last_change=frame edge_before edge_after
+  local first snapshot final i current stable=0 last_change=frame edge_before edge_after changed
   quiet_issue=counters
   first=$(drill_opens) || return 1
   quiet_issue=frame
@@ -532,28 +532,32 @@ drill_quiet_window() {
     sleep 1 || return 1
     quiet_issue=frame
     final=$(drill_delta_frame "" 0 1 1) || return 1
+    changed=0
     if [[ -n ${edge_before+x} ]]; then
       edge_after=$(cfip_edge_snapshot "$incumbent") || return 1
       if [[ $edge_before != "$edge_after" ]]; then
-        stable=0
+        changed=1
         last_change=edge_change
         if [[ $(cut -d' ' -f1-3 <<<"$edge_before") == "$(cut -d' ' -f1-3 <<<"$edge_after")" ]]; then
           last_change=edge_activity
         fi
-        edge_before=$edge_after
-        continue
       fi
     fi
     quiet_issue=counters
     current=$(drill_opens) || return 1
-    if [[ $snapshot != "$final" || $first != "$current" ]]; then
-      last_change=tcp_change
-      if [[ $snapshot != "$final" ]]; then last_change=socket_change; fi
+    if (( changed )) || [[ $snapshot != "$final" || $first != "$current" ]]; then
+      if (( !changed )); then
+        last_change=tcp_change
+        if [[ $snapshot != "$final" ]]; then last_change=socket_change; fi
+      fi
       stable=0
-      # Start a fresh bracket with counters read before the socket snapshot.
+      # Restart all three observations together, even after an edge-only change.
       first=$current
       quiet_issue=frame
       snapshot=$(drill_delta_frame "" 0 1 1) || return 1
+      if [[ -n ${edge_before+x} ]]; then
+        edge_before=$(cfip_edge_snapshot "$incumbent") || return 1
+      fi
     else
       stable=$((stable+1))
       if (( stable == 3 )); then return 0; fi
