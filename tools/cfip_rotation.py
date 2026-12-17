@@ -27,6 +27,13 @@ TRANSFER_FAILURE = re.compile(
     r"leg=([1-4]) mode=(isolated_fixed_incumbent|isolated_fixed_candidate|production_socks_1070) transfer=rejected "
     r"rc=([0-9]{1,3}) http=([0-9]{3}) bytes=([0-9]{1,8}) file_bytes=([0-9]{1,8}) "
     r"elapsed=([0-9]{1,3}\.[0-9]{6}) ")
+TRANSFER_PHASES = re.compile(
+    r"leg=([1-4]) mode=(isolated_fixed_incumbent|isolated_fixed_candidate|production_socks_1070) "
+    r"transfer=(complete|rejected) rc=([0-9]{1,3}) http=([0-9]{3}) bytes=([0-9]{1,8}) "
+    r"file_bytes=([0-9]{1,8}) elapsed=([0-9]{1,2}\.[0-9]{6}) "
+    r"tls_ready_s=([0-9]{1,2}\.[0-9]{6}) ttfb_s=([0-9]{1,2}\.[0-9]{6}) "
+    r"after_tls_s=([0-9]{1,2}\.[0-9]{6}) response_s=([0-9]{1,2}\.[0-9]{6}) "
+    r"response_MiBps=([0-9]{1,8}\.[0-9]{3})")
 
 
 class PreflightError(ValueError):
@@ -372,6 +379,31 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
     return samples[-2:] if failed else samples
 
 
+def transfer_phases(lines: list[str], order: tuple[str, ...]) -> list[dict]:
+    """Keep timings separate from qualification. Response starts at the first header byte."""
+    if len(lines) > len(order):
+        return []
+    phases = []
+    for leg, line in enumerate(lines, 1):
+        m = TRANSFER_PHASES.fullmatch(line)
+        if not m:
+            continue
+        role = order[leg-1]
+        mode = "production_socks_1070" if role == "production" else "isolated_fixed_"+role
+        rc, http, received, size = map(int, m.group(4, 5, 6, 7))
+        elapsed, tls, first, wait, response, rate = map(float, m.group(8, 9, 10, 11, 12, 13))
+        if (int(m[1]) != leg or m[2] != mode or not 0 < received <= 20971520 or size != received
+                or not 0 < tls <= first < elapsed <= 36 or response <= 0
+                or abs(first-tls-wait) > 1e-8 or abs(elapsed-first-response) > 1e-8
+                or abs(received/1048576/response-rate) > .000501
+                or m[3] == "complete" and (rc != 0 or http != 200 or received != 20971520)):
+            continue
+        phases.append(dict(leg=leg, role=role, transfer=m[3], received=received, seconds=elapsed,
+                           tls_ready_s=tls, ttfb_s=first, after_tls_s=wait, response_s=response,
+                           response_MiBps=rate))
+    return phases
+
+
 def failed_transfer(lines, completed, order=ORDER):
     failures = [line for line in lines if "transfer=rejected" in line]
     if len(failures) != 1 or completed >= len(order):
@@ -614,6 +646,10 @@ def record_response(result, raw, end):
                 break
             sizes.append(int(counter[1]))
         result.update(observed_bytes=sum(sizes), observed_legs=len(sizes))
+        if len(sizes) == len(transfers):
+            phases = transfer_phases(transfers, order)
+            if phases:
+                result["transfer_phases"] = phases
     fallback = any(s.startswith("INCUMBENT_FAILED=") for s in lines)
     for message, status in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
                             ("busy", "busy"), ("transfer=rejected", "transfer_failed")):

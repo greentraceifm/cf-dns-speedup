@@ -486,6 +486,34 @@ echo ready=$waited
         for lines in ([line, line], [line.replace("incumbent", "candidate")], [line.replace("leg=1", "leg=3")]):
             self.assertEqual(rot.failed_transfer(lines, 0), {})
 
+    def test_transfer_phases_are_diagnostic_only(self):
+        first = ("leg=1 mode=isolated_fixed_incumbent transfer=complete rc=0 http=200 "
+                 "bytes=20971520 file_bytes=20971520 elapsed=6.000000 tls_ready_s=0.500000 "
+                 "ttfb_s=1.000000 after_tls_s=0.500000 response_s=5.000000 response_MiBps=4.000")
+        last = ("leg=2 mode=isolated_fixed_candidate transfer=rejected rc=28 http=200 "
+                "bytes=2097152 file_bytes=2097152 elapsed=35.000000 tls_ready_s=1.000000 "
+                "ttfb_s=3.000000 after_tls_s=2.000000 response_s=32.000000 response_MiBps=0.063")
+
+        def report(line):
+            result = {}
+            rot.record_response(result, f"RETEST_RESERVED=83886080\n{first}\n{line}\nDRILL_RC=1".encode(), NOW)
+            self.assertEqual(result["status"], "transfer_failed")
+            self.assertNotIn("samples", result)
+            self.assertNotIn("private", json.dumps(result))
+            return result.get("transfer_phases", [])
+
+        phases = report(last)
+        self.assertEqual([row["role"] for row in phases], ["incumbent", "candidate"])
+        self.assertEqual((phases[1]["response_s"], phases[1]["received"]), (32, 2097152))
+        for old, new in (("0.063", "0.064"), ("32.000000", "0.000000"), ("3.000000", "0.200000"),
+                         ("after_tls_s=2", "after_tls_s=1"), ("file_bytes=2097152", "file_bytes=0"),
+                         ("leg=2", "leg=1"), ("candidate", "incumbent"), ("0.063", "0.063 private")):
+            self.assertFalse(any(r["leg"] == 2 for r in report(last.replace(old, new))))
+        self.assertFalse(rot.transfer_phases([first]*5, rot.ORDER))
+        self.assertFalse(rot.transfer_phases([first.replace("rc=0", "rc=28")], rot.ORDER))
+        production = first.replace("isolated_fixed_incumbent", "production_socks_1070")
+        self.assertEqual(rot.transfer_phases([production], rot.CAL_ORDER)[0]["role"], "production")
+
     def test_recovered_timeout_and_cleanup(self):
         lines = ["slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout"] + receipt()
         for suffix, status in [([], "isolated_complete"), (["drill cleanup incomplete", "DRILL_RC=90"],
