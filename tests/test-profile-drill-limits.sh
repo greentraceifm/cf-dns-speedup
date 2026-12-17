@@ -408,6 +408,13 @@ ${new/1002/1003}"
   drill_note_bytes
   [[ $byte_frames == 2 ]] || fail byte_progress
   (
+    measure=--measure-retest object_bytes=3 byte_valid=1
+    drill_private_complete || fail private_complete
+    for change in 'byte_frames=1' 'byte_pair=' 'object_bytes=4' 'byte_valid=0'; do
+      ( export "$change"; if drill_private_complete; then fail premature_completion; fi )
+    done
+  )
+  (
     measure=--calibrate-active object_bytes=3
     drill_flow_pair() { return 1; }
     drill_note_bytes || fail completed_body

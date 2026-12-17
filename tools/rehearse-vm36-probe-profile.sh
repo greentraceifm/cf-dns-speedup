@@ -569,6 +569,14 @@ drill_reset_body() {
   : >"$tmp/body"
 }
 
+drill_private_complete() {
+  local size
+  [[ $measure == --measure-retest || $measure == --calibrate-active ]] || return 1
+  (( byte_valid && byte_frames >= 2 )) && [[ -n $byte_pair ]] || return 1
+  size=$(wc -c <"$tmp/body") || return 1
+  (( size == object_bytes ))
+}
+
 drill_note_bytes() {
   local pair=${1:-} size reply
   [[ -s $tmp/body ]] || return 0
@@ -983,6 +991,9 @@ if [[ -n $measure ]]; then
       if [[ $port != 1070 ]]; then
         drill_require_time 4
         drill_owned_child "$probe_pid" "$probe_birth" || die "private process changed"
+        # Only a body already complete before netstat can explain a closed socket.
+        private_done=0
+        if (( account )) && drill_private_complete; then private_done=1; fi
         # Isolated process, one caller, mux off. Reject additional sockets,
         # including another private lane or an unexpected outbound.
         frame=$(drill_timeout 3 netstat -ntp 2>/dev/null | awk -v xp="$probe_pid/" -v cp="$curl_pid/" \
@@ -999,8 +1010,8 @@ if [[ -n $measure ]]; then
         if [[ -n $frame ]]; then
           [[ -z $cl || $frame == "$cl $tuple" ]] || die "private connection changed"
           read -r cl tuple <<<"$frame"
-          if (( account && byte_valid )); then drill_note_bytes "$frame" || byte_valid=0; fi
-        elif (( account )) && [[ -n $cl || -s $tmp/body ]]; then
+          if (( account && byte_valid && !private_done )); then drill_note_bytes "$frame" || byte_valid=0; fi
+        elif (( account && !private_done )) && [[ -n $cl || -s $tmp/body ]]; then
           if (( byte_valid )); then byte_issue=frame_lost; fi
           byte_valid=0
         fi
