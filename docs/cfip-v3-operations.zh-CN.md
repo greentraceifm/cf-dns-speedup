@@ -12,6 +12,12 @@
 
 ## 预算及校准
 
+013–022 的流程先执行 `python -B tools/cfip_dynamic.py --audit`，核对 VM36 北京日账本、最后意图和两种调度的 `renewal_replay`。`next_day` 只说明次日存在时间窗口，届时重新读账。每条仅规划一次续测，计划不占额度，不代表已交付。`.110` 半小时方案仍为回放，Windows 继续负责原轮测。迁移时需签名发布、核对唯一任务执行方和实际回执。
+
+预扣前 `busy` 或 `budget` 且确认无传输时保留原成绩和到期时间，全局冷却仍从意图起算。校准最多等监测锁 20 秒。预扣后按 80 MiB 整组占用，`observed_bytes` 仅统计已回报正文，不能用差额补测。清理异常、入口变化或额度不明时停止主动测试。
+
+`python -B tools/cfip_calibration.py --receipts FILE` 读取带 `now` 和 `records` 的 JSON。仅四段完整、环境一致、时序和流量一致的同址校准可生成两对待审样本。`unique=false` 和 `equivalence_reviewed=false` 由独立观察和路径评审另行确认。记录不授予生产资格。
+
 CFIP-20261217-007 起，Windows 入口与影子库存共用排名。双测最低达 2 MiB/s 的候选在第五小时届满至第六小时届满前优先续测。其余队列在北京时间偶数小时优先回访当日或前一日达 3.5 MiB/s 的到期候选。旧成绩到期即失效。`minimum_gap`、`target_gap` 对应库存 10 和 20 的缺口，最大留存 25。跳过时看 `reason`，冷却期间 `pending=0` 不能用于判断库存耗尽。
 
 `python -B tools/cfip_rotation.py --window` 在队列允许时做被动检查，无测速下载，短暂占用项目锁和监测锁。`quiet` 仅表示该时段稳定。`--once --calibrate-active` 会重新检查，遇忙跳过。已登记意图的任务即使未预扣也占用半小时，避免与定时轮测重叠。
