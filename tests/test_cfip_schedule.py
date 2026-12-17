@@ -7,6 +7,38 @@ import cfip_schedule as schedule
 
 
 class Schedule(unittest.TestCase):
+    def test_pair_and_abba_share_task_but_not_cost(self):
+        now = 20000*86400-28800+18*3600+600
+        inputs = dict(now=now, active="104.17.1.1", due=[], last_start=0,
+                      reserved=schedule.SHADOW_LIMIT-schedule.GROUP)
+        layouts = schedule.dispatch_replay(inputs)
+        abba, pair = (layouts[k]["dispatch"] for k in (schedule.ABBA, schedule.PAIR))
+        self.assertEqual(abba["choices"]["sidecar"]["skip"], "budget")
+        proposal = pair["choices"]["sidecar"]["proposed"]
+        old = abba["queues"]["calibrate"][0]
+        self.assertEqual(old["task_id"], proposal["task_id"])
+        self.assertEqual((old["cost"], proposal["cost"]), (83886080, 41943040))
+        self.assertEqual(proposal["calibration_layout"], schedule.PAIR)
+        self.assertFalse(pair["apply"])
+        for field in (dict(reserved=inputs["reserved"]+1), dict(busy=True), dict(last_start=now-1799)):
+            result = schedule.queues(**dict(inputs, **field), calibration_layout=schedule.PAIR)
+            self.assertIsNone(result["choices"]["sidecar"]["proposed"])
+        with self.assertRaises(ValueError):
+            schedule.queues(**inputs, calibration_layout="unknown")
+
+    def test_replay_accounts_for_pairs_not_attempts(self):
+        for candidate in (None, "104.17.1.2"):
+            for layout, factor in ((schedule.PAIR, 1), (schedule.ABBA, 2)):
+                result = schedule.coverage_replay(20000*86400, "104.17.1.1", candidate,
+                                                  calibration_layout=layout)
+                hours = result["calibration_hours"]
+                self.assertTrue({6, 12, 18}.issubset(hours))
+                self.assertEqual(result["max_pairs"], factor*len(hours))
+                self.assertEqual(result["planned_bytes"],
+                                 (result["max_pairs"]+2*result["tests"])*schedule.GROUP)
+                self.assertLessEqual(result["planned_bytes"], schedule.SHADOW_LIMIT)
+                self.assertFalse(result["apply"])
+
     def test_full_transport_deadline(self):
         now = 20000*86400+2*3600+600
         for field in ("expires", "inventory_expires"):

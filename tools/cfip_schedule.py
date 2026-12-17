@@ -11,6 +11,8 @@ WINDOW = 3600
 # Include the SSH round trip, monitor lock and cleanup, not just the drill.
 FINISH = 350
 SHADOW_LIMIT = LIMIT - (200 + 44) * 1024**2
+ABBA = "active_calibration_v1"
+PAIR = "active_pair_v1"
 
 
 def protected_time(epoch: int) -> bool:
@@ -27,14 +29,18 @@ def planning_limit(epoch: int, cadence: str) -> int:
 
 
 def queues(now: int, active: str, due: list[dict], reserved: int, last_start: int,
-           *, busy: bool = False) -> dict:
+           *, busy: bool = False, calibration_layout: str = ABBA) -> dict:
     """Compare one dispatch at the current tick. Never consume a reservation."""
     if (any(type(n) is not int for n in (now, reserved, last_start)) or type(busy) is not bool
+            or calibration_layout not in (PAIR, ABBA)
             or not 0 <= reserved <= LIMIT or not 0 <= last_start <= now
             or str(IPv4Address(active)) != active or len(due) > 25):
         raise ValueError("invalid dispatch snapshot")
-    groups = dict(renew=[], calibrate=[dict(ip=active, task_id=f"cal:{now//1800}:{active}",
-                                          cost=2*GROUP)], test=[])
+    # Changing the planned layout must never create a second dispatch identity.
+    calibration = dict(ip=active, task_id=f"cal:{now//1800}:{active}",
+                       calibration_layout=calibration_layout,
+                       cost=GROUP if calibration_layout == PAIR else 2*GROUP)
+    groups = dict(renew=[], calibrate=[calibration], test=[])
     seen = {active}
     for row in due:
         ip, kind = row["ip"], row["reason"]
@@ -60,7 +66,8 @@ def queues(now: int, active: str, due: list[dict], reserved: int, last_start: in
     return dict(schema="cfip.dispatch.v1", queues=groups, choices=choices, apply=False)
 
 
-def coverage_replay(now: int, active: str, candidate: str | None) -> dict:
+def coverage_replay(now: int, active: str, candidate: str | None, *,
+                    calibration_layout: str = ABBA) -> dict:
     """Synthetic saturation test. Charge every planned attempt, assume no wins."""
     day = (now+28800)//DAY*DAY-28800
     last = used = 0
@@ -69,7 +76,8 @@ def coverage_replay(now: int, active: str, candidate: str | None) -> dict:
     for tick in range(day+600, day+DAY, 1800):
         due = [] if candidate is None else [dict(ip=candidate, reason="test", expires=0,
                                                 task_id=f"l2:{tick//1800}:{candidate}")]
-        choice = queues(tick, active, due, used, last)["choices"]["sidecar"]
+        choice = queues(tick, active, due, used, last,
+                        calibration_layout=calibration_layout)["choices"]["sidecar"]
         job = choice["proposed"]
         if job is None:
             continue
@@ -80,7 +88,18 @@ def coverage_replay(now: int, active: str, candidate: str | None) -> dict:
         else:
             tests += 1
     return dict(schema="cfip.coverage.replay.v1", simulated=True, apply=False, ticks=48,
+                calibration_layout=calibration_layout,
+                max_pairs=len(hours)*(1 if calibration_layout == PAIR else 2),
                 calibration_hours=hours, tests=tests, planned_bytes=used)
+
+
+def dispatch_replay(inputs: dict) -> dict:
+    """Compare mutually exclusive layouts on identical frozen tasks, without I/O."""
+    candidate = next((row["ip"] for row in inputs["due"] if row["reason"] == "test"), None)
+    return {layout: dict(dispatch=queues(**dict(inputs, calibration_layout=layout)),
+                         coverage=coverage_replay(inputs["now"], inputs["active"], candidate,
+                                                  calibration_layout=layout))
+            for layout in (PAIR, ABBA)}
 
 
 def ledger(raw: bytes, now: int) -> int:

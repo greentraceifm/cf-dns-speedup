@@ -65,6 +65,7 @@ def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved
     # Rebuild from manifests: expiry, task IDs and renewal priority can all change.
     due = snapshot(manifests, slots, tick, attempts)["queue"]
     return dict(now=tick, active=slots["auto"], due=due, reserved=reserved,
+                calibration_layout=cfip_schedule.PAIR,
                 last_start=max((a["start"] for a in attempts), default=0))
 
 
@@ -75,23 +76,22 @@ def compare_sidecar(inputs: dict, local: dict, *, sampled_at: int | None = None)
     if len(encoded) > 16384 or len(code) > 32768:
         raise ValueError("oversized dispatch")
     digest = hashlib.sha256(code).hexdigest()
-    candidate = next((row["ip"] for row in inputs["due"] if row["reason"] == "test"), None)
-    coverage = cfip_schedule.coverage_replay(inputs["now"], inputs["active"], candidate)
+    comparison = cfip_schedule.dispatch_replay(inputs)
+    selected = inputs.get("calibration_layout", cfip_schedule.ABBA)
     # Keep data separate from executable bytes, including when a candidate has unusual fields.
     payload = (b"import hashlib,json,time\nmodule=" + repr(code).encode("ascii")
                + b"\ndata=" + repr(encoded).encode("ascii") + b"""
 scope = {"__name__": "cfip_schedule"}
 exec(compile(module, "cfip_schedule.py", "exec"), scope)
 inputs = json.loads(data)
-candidate = next((row["ip"] for row in inputs["due"] if row["reason"] == "test"), None)
 print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexdigest(),
-                      coverage=scope["coverage_replay"](inputs["now"], inputs["active"], candidate),
-                      dispatch=scope["queues"](**inputs))))
+                      layouts=scope["dispatch_replay"](inputs))))
 """)
     remote = json.loads(rotation.source._read_bytes(
         rotation.source.SIDECAR+"python3 -I -B -", payload=payload, timeout=30))
     clock = inputs["now"] if sampled_at is None else sampled_at
-    if (remote["sha256"] != digest or remote["dispatch"] != local or remote["coverage"] != coverage
+    if (remote["sha256"] != digest or remote["layouts"] != comparison
+            or comparison[selected]["dispatch"] != local
             or local["apply"] is not False
             or type(remote["epoch"]) is not int or abs(remote["epoch"]-clock) > 90):
         raise ValueError("sidecar dispatch drift")
@@ -99,7 +99,11 @@ print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexd
     old = proposals["windows"]["proposed"]
     new = proposals["sidecar"]["proposed"]
     return dict(schema="cfip.dispatch.audit.v1", runtime="MATCH", sha256=digest, epoch=remote["epoch"],
-                coverage_replay=coverage, projected=sampled_at is not None, tick=inputs["now"],
+                coverage_replay=comparison[selected]["coverage"],
+                layouts={key: dict(coverage=row["coverage"],
+                                   choice=row["dispatch"]["choices"]["sidecar"])
+                         for key, row in comparison.items()},
+                projected=sampled_at is not None, tick=inputs["now"],
                 selection=("both_idle" if old is None and new is None else
                            "same_task" if old == new else "different"), apply=False)
 
@@ -143,7 +147,8 @@ cat "$f"
                 if rotation.renewal_expiry(latest[r["ip"]], now)]
     last = max((a["start"] for a in attempts), default=0)
     data["reserved_bytes"] = reserved
-    inputs = dict(now=now, active=slots["auto"], due=data["queue"], reserved=reserved, last_start=last)
+    inputs = dict(now=now, active=slots["auto"], due=data["queue"], reserved=reserved, last_start=last,
+                  calibration_layout=cfip_schedule.PAIR)
     data["dispatch"] = cfip_schedule.queues(**inputs)
     if sidecar:
         with audit_stage("sidecar"):
