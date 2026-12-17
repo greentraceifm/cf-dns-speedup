@@ -58,6 +58,8 @@ snapshot() { cfip_edge_rows 4B221568:01BB 104.21.34.75 010200C0:C351; }
 edge_baseline=$(idle_rows | snapshot) || fail baseline
 [[ $edge_baseline == 'idle 010200C0:C353 74 bytes=150/bytes=180' ]] || fail idle
 with_idle | check || fail stable_idle
+if with_idle | edge_baseline="${edge_baseline% *}" check; then fail missing_idle_totals; fi
+if with_idle | edge_baseline="${edge_baseline% *} invalid" check; then fail invalid_idle_totals; fi
 if table | check; then fail lost_idle; fi
 if with_idle | sed 's/ 74$/ 75/' | check; then fail idle_reuse; fi
 if idle_rows | sed '/^ino:/d' | snapshot; then fail owner_missing; fi
@@ -66,5 +68,8 @@ if idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | snapshot; then fail 
 observed_idle=$edge_baseline
 cfip_check_edge "${pair#* }" || fail consistent
 observed_idle=$(idle_rows | sed 's/bytes=180/bytes=181/' | snapshot)
-if cfip_check_edge "${pair#* }"; then fail idle_active; fi
+if cfip_check_edge "${pair#* }"; then fail idle_reply_active; fi
+observed_idle=$(idle_rows | sed 's/bytes=150/bytes=151/' | snapshot)
+if cfip_check_edge "${pair#* }"; then fail idle_request_active; fi
+if cfip_observe_finish; then fail active_at_finish; fi
 echo 'CFIP_OBSERVER_FIXTURES=PASS'

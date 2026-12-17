@@ -64,7 +64,8 @@ cfip_socket_ids() {
   { if [[ $2 == 1070 && -n ${edge_baseline:-} ]]; then printf '%s\n' "$edge_baseline"; fi
     cat; } | awk -v c="$caller" -v i="$inlet" -v d="$dial" -v e="$edge" -v shared="$2" '
     $1=="idle" && !headers {
-      if(NF!=4 || $2==d || old[$2] || seen[$3]++)bad=1
+      if(NF!=4 || $4!~/^bytes=[0-9]+\/bytes=[0-9]+$/ || $2==d ||
+         $3!~/^[1-9][0-9]*$/ || old[$2] || seen[$3]++)bad=1
       old[$2]=$3; next
     }
     $1=="sl" && $2=="local_address" {headers++; next}
