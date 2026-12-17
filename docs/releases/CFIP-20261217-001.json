@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-001",
+  "reason": "Record the V3.2 roadmap, baseline, shadow evidence and unresolved gates",
+  "scope": ["docs", "audit"],
+  "risk": "low",
+  "tests": ["59 local CFIP tests passed", "verified five HEAD responses", "restore drill passed"],
+  "deploy": [],
+  "rollback": "80a00ac5199cce037bfc5bc08f5ee96342ac2680",
+  "pending": "Independent production proof, schedule migration, sustained observation and mirror receipts"
+}
