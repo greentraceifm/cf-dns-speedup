@@ -8,13 +8,14 @@ DAY = 86400
 GROUP = 40 * 1024**2
 LIMIT = 1024**3
 WINDOW = 3600
-FINISH = 300
+# Include the SSH round trip, monitor lock and cleanup, not just the drill.
+FINISH = 350
 SHADOW_LIMIT = LIMIT - (200 + 44) * 1024**2
 
 
 def protected_time(epoch: int) -> bool:
     second = (epoch+28800) % DAY
-    return second+350 >= DAY or (second+350 >= 255*60 and second < 305*60)
+    return second+FINISH >= DAY or (second+FINISH >= 255*60 and second < 305*60)
 
 
 def planning_limit(epoch: int, cadence: str) -> int:

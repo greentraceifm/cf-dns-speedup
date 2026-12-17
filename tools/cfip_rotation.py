@@ -674,7 +674,7 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
     inv.save(state / f"attempt-{key}.json", intent)
     result.update(start=now, status="transport_unknown")
     try:
-        raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=350)
+        raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=schedule.FINISH)
         record_response(result, raw, int(time.time()))
         if renew and result["status"] == "renewed":
             if result["end"] >= prior["start"] + shadow.replay.TTL:

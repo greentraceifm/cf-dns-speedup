@@ -349,9 +349,13 @@ echo ready=$waited
         env = dict.fromkeys(("passwall", "xray", "binary", "profile", "executor", "dependencies"), "a"*64)
         verified = dict(prior, status="isolated_complete", renewal_environment=env, renewal_parent="a"*64)
         self.assertEqual(rot.queue([row, urgent], [verified, second], NOW, dynamic=True), [row, urgent])
-        for remaining, expected in [(301, [row]), (300, []), (50, []), (0, [row])]:
+        for remaining, expected in [(351, [row]), (350, []), (301, []), (300, []), (50, []), (0, [row])]:
             last = dict(prior, start=NOW-21600+remaining)
             self.assertEqual(rot.queue([row], [last], NOW, dynamic=True), expected)
+            self.assertEqual(rot.queue([row], [dict(verified, start=last["start"])], NOW, dynamic=True), expected)
+        for remaining in (301, 350, 351):
+            old = dict(row, epoch=NOW-172800+remaining)
+            self.assertEqual(rot.queue([old], [], NOW, dynamic=True), [old] if remaining > 350 else [])
 
     def test_cross_day_rotation(self):
         row = dict(ip=IP, epoch=NOW-86400, minimum=3.7, formal=False)

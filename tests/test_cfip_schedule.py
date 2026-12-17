@@ -7,6 +7,15 @@ import cfip_schedule as schedule
 
 
 class Schedule(unittest.TestCase):
+    def test_full_transport_deadline(self):
+        now = 20000*86400+2*3600+600
+        for field in ("expires", "inventory_expires"):
+            for left in (301, 350, 351):
+                row = dict(ip="104.17.1.1", expires=now+900, inventory_expires=now+900)
+                row[field] = now+left
+                replay = schedule.plan(now, [row], 0, 0, "sidecar")
+                self.assertEqual(bool(replay["jobs"]), left > 350)
+
     def test_sync_guard_and_later_calibration_budget(self):
         day = 20000*86400-28800
         for hour, minute in ((4, 10), (4, 40)):

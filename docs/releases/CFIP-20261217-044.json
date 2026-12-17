@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-044",
+  "reason": "Budget the full SSH deadline when checking inventory lifetime and renewal expiry, including lock and cleanup time",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_schedule.py", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "96e8024c84f308549155cf3bc9e34f8a7581e3f0",
+  "pending": "No scheduler migration or production eligibility change. Older executor digests cannot authorize a two-leg renewal."
+}
