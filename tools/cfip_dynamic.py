@@ -40,7 +40,14 @@ def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
 
 def audit() -> dict:
     _, stamp, occupied = rotation.source.read_live_slots()
+    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", timeout=15,
+        payload=b"""set -eu
+f=/root/cf-dns-speedup/shadow-download.budget
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(wc -c <"$f")" -le 24 ] || exit 1
+cat "$f"
+""")
     now = int(time.time())
+    reserved = cfip_schedule.ledger(raw, now)
     if abs(now-stamp) > 90:
         raise ValueError("clock")
     slots = {name: str(ip) for name, ip in occupied.items()}
@@ -53,8 +60,9 @@ def audit() -> dict:
     expiry = {r["ip"]: r["expires"] for r in data["retained"]}
     isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]]
     last = max((a["start"] for a in attempts), default=0)
-    data["timing_only_before_budget"] = [
-        cfip_schedule.plan(now, isolated, 0, last, mode) for mode in ("windows", "sidecar")]
+    data["reserved_bytes"] = reserved
+    data["renewal_replay"] = [
+        cfip_schedule.plan(now, isolated, reserved, last, mode) for mode in ("windows", "sidecar")]
     data["replay_current_slots"] = []
     for i, m in enumerate(manifests, 1):
         frame = pool(manifests[:i], slots, m["completed"], dynamic=True)

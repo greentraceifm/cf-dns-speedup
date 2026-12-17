@@ -1,5 +1,6 @@
 """Download-free renewal planning for the sidecar and Windows audit."""
 import json
+import re
 import sys
 from ipaddress import IPv4Address
 
@@ -8,6 +9,16 @@ GROUP = 80 * 1024**2
 LIMIT = 1024**3
 WINDOW = 3600
 FINISH = 300
+
+
+def ledger(raw: bytes, now: int) -> int:
+    match = re.fullmatch(rb"([1-9][0-9]{9}) (0|[1-9][0-9]{0,9})\n", raw)
+    if not match:
+        raise ValueError("budget format")
+    stamp, used = map(int, match.groups())
+    if stamp > now or used > LIMIT:
+        raise ValueError("budget range")
+    return used if (stamp+28800)//DAY == (now+28800)//DAY else 0
 
 
 def plan(now: int, candidates: list[dict], reserved: int, last_start: int,

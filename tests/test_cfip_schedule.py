@@ -7,6 +7,14 @@ import cfip_schedule as schedule
 
 
 class Schedule(unittest.TestCase):
+    def test_read_budget(self):
+        now = 1797473757
+        self.assertEqual(schedule.ledger(b"1797473757 167772160\n", now), 167772160)
+        self.assertEqual(schedule.ledger(b"1797473757 167772160\n", now+86400), 0)
+        for raw in (b"", b"1797473757 0\n\n", b"1797473758 0\n", b"1797473757 1073741825\n"):
+            with self.assertRaises(ValueError):
+                schedule.ledger(raw, now)
+
     def test_renewal(self):
         now = 20000*86400+2*3600  # 10:00 Beijing
         row = dict(ip="104.17.1.1", expires=now+2*3600+2400, inventory_expires=now+86400)
