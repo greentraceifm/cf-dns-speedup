@@ -2,6 +2,8 @@
 
 ## V3.3 跨机排队核对
 
+062 的 `qualification.current_calibration` 仅统计最近一次明确环境中断之后的本环境样本。未检查实时环境时为空。`missing_pairs`、`missing_periods`、`missing_peak` 指明距 20 对、三个时段和晚高峰的缺口。`first_expiry` 为最早一组样本的七天截止时间。空集偏差为空，全部统计只供评审。`calibration` 仍是按指纹分组的七天历史，可能包含配置恢复前的样本。环境核验明确失败即使没有新指纹，也中断当前覆盖、隔离成绩和续测比较，已批准的评审需重新核验。
+
 061 仅在现役同址校准中识别已完成的回环连接。采样前正文必须完整，调用方、实际出站和回环至少有两帧一致进度。仅当原回环端口出现唯一无队列的 `TIME_WAIT`、旧连接完整且无新增活动连接时允许正常结束。终止帧不增加证据，重新出现连接、空表、同址竞争、所有者缺失和计数异常继续拒绝。最终仍核对全机计数、对端、字节、摘要与环境。下载前的忙碌判断保持原样。
 
 060 的 `CFIP_DYNAMIC=BLOCKED stage=...` 仅报告失败阶段。`slots_start/end` 和 `environment_start/end` 分别为前后读取，`environment_changed`、`slots_changed_or_stale` 表示复核不一致或超时。`budget`、`inventory`、`rotation`、`sidecar`、`sidecar_projection`、`legacy`、`qualification` 分别检查预算、库存、轮测历史、实时计划、预测、旧资格和新账本。失败时不产生审计结果，不消费测速预算，不自动重试。

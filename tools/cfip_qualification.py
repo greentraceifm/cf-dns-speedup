@@ -159,10 +159,10 @@ def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, 
     matches = []
     for item in sorted(records, key=lambda r: r["start"]):
         if item["start"] > approved:
-            if "environment" in item and item["environment"] != current:
+            if environment_break(item, current):
                 raise ValueError("environment changed after review")
             continue
-        if "environment" in item and item["environment"] != current:
+        if environment_break(item, current):
             matches.clear()
         elif item["level"] == "CAL" and item["environment"] == current and item["end"] <= approved:
             if now-item["start"] < 7*shadow.DAY:
@@ -182,6 +182,12 @@ def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, 
     return approved
 
 
+def environment_break(item: dict, current: dict) -> bool:
+    # A failed end-of-run fingerprint check has no trusted environment attached.
+    return (item.get("reason") in ("calibration_environment", "renewal_environment_changed")
+            or ("environment" in item and item["environment"] != current))
+
+
 def renewal_followup(records: list[dict], now: int, current: dict | None) -> dict:
     """Compare actual two-leg trials to the next independent full retest, never to their seed."""
     floors = [dict(minimum_MiBps=cut, confirmed=0, dropped=0, improved=0, below=0)
@@ -193,7 +199,7 @@ def renewal_followup(records: list[dict], now: int, current: dict | None) -> dic
     for row in sorted(records, key=lambda r: r["start"]):
         if not 0 <= now-row["start"] < 7*shadow.DAY:
             continue
-        if "environment" in row and current is not None and row["environment"] != current:
+        if current is not None and environment_break(row, current):
             report["changed"] += len(waiting)
             waiting.clear()
             last.clear()
@@ -255,7 +261,8 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
             item["start"] + 7*shadow.DAY for item in records
             if item["source_sha256"] in reviewed["calibration_receipts"]])
     seen, flows, latest, observed = set(), set(), {}, {}
-    pairs = current_pairs = 0
+    pairs = 0
+    current_group = []
     environments, full_tests = {}, {}
     for item in sorted(records, key=lambda x: x["start"]):
         key = item["start"]//1800
@@ -266,15 +273,15 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
             if s["flow_sha256"] in flows:
                 raise ValueError("reused flow")
             flows.add(s["flow_sha256"])
-        if current is not None and "environment" in item and item["environment"] != current:
-            current_pairs = 0
+        if current is not None and environment_break(item, current):
+            current_group.clear()
             latest.clear()
             full_tests.clear()
         if item["mode"] == "calibration":
             if item["level"] == "CAL" and now-item["start"] < 7*shadow.DAY:
                 pairs += 2
                 if current == item["environment"]:
-                    current_pairs += 2
+                    current_group.append(item)
                 key = inv.digest(inv.encode(item["environment"]))
                 environments.setdefault(key, []).append(item)
             continue
@@ -373,7 +380,8 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
 
     replay = [threshold(f) for f in (6.5, 4.0, 3.5, 2.0)]
     return dict(schema=SCHEMA, legacy=legacy, isolated=len(l2), pending_pairs=pairs,
-                current_pairs=current_pairs if current is not None else None,
+                current_pairs=2*len(current_group) if current is not None else None,
+                current_calibration=coverage(current_group, current) if current is not None else None,
                 review_checked=approved is not None,
                 renewal_followup=renewal_followup(records, now, current),
                 calibration=[calibration_metrics(key, group) for key, group in environments.items()],
@@ -393,3 +401,14 @@ def calibration_metrics(key: str, group: list[dict]) -> dict:
             deviations.append(rows[a]["seconds"]/rows[b]["seconds"] - 1)
     return dict(environment=key, pairs=len(deviations), periods=sorted(periods),
                 **calibration.deviation_metrics(deviations), status="PENDING")
+
+
+def coverage(group: list[dict], current: dict) -> dict:
+    """Show only the uninterrupted calibration series. Never issue a review."""
+    key = inv.digest(inv.encode(current))
+    metrics = calibration_metrics(key, group) if group else dict(
+        environment=key, pairs=0, periods=[], median=None, p90=None, directional_bias=None, status="PENDING")
+    return dict(metrics, missing_pairs=max(0, 20-metrics["pairs"]),
+                missing_periods=max(0, 3-len(metrics["periods"])),
+                missing_peak="peak" not in metrics["periods"],
+                first_expiry=group[0]["start"]+7*shadow.DAY if group else None)

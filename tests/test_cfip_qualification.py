@@ -453,9 +453,35 @@ class Qualification(unittest.TestCase):
         changed["environment"]["profile"] = "a"*64
         rows = records+[changed]
         self.assertEqual(self.compare(rows)["current_pairs"], None)
-        self.assertEqual(self.compare(rows, current=ENV)["current_pairs"], 2)
+        self.assertIsNone(self.compare(rows)["current_calibration"])
+        report = self.compare(rows, current=ENV)
+        self.assertEqual(report["current_pairs"], 2)
+        metrics = report["current_calibration"]
+        self.assertEqual((metrics["pairs"], metrics["missing_pairs"], metrics["missing_periods"]), (2, 18, 2))
+        self.assertEqual(metrics["first_expiry"], records[-1]["start"]+7*86400)
+        self.assertEqual(report["calibration"][0]["pairs"], 20)
         with self.assertRaises(ValueError):
             self.compare(rows, current=ENV, reviewed=review, review_pin=q.inv.digest(q.inv.encode(review)))
+
+    def test_failed_fingerprint_invalidates_review_without_a_replacement_profile(self):
+        records, review = self.reviewed_fixture()
+        complete = self.compare(records, current=ENV)["current_calibration"]
+        self.assertEqual((complete["missing_pairs"], complete["missing_periods"]), (0, 0))
+        self.assertFalse(complete["missing_peak"])
+        self.assertEqual(complete["status"], "PENDING")
+        for reason in ("calibration_environment", "renewal_environment_changed"):
+            intent, result = fixture(calibration=True)
+            failed = q.receipt(intent, dict(result, status="rejected", reason=reason))
+            self.assertNotIn("environment", failed)
+            rows = records+[q.receipt(*fixture(NOW-2400)), failed]
+            out = self.compare(rows, current=ENV)
+            metrics = out["current_calibration"]
+            self.assertEqual((out["isolated"], out["current_pairs"], out["pending_pairs"]), (0, 0, 20))
+            self.assertTrue(metrics["missing_peak"])
+            self.assertIsNone(metrics["median"])
+            self.assertIsNone(metrics["first_expiry"])
+            with self.assertRaises(ValueError):
+                self.compare(rows, current=ENV, reviewed=review, review_pin=q.inv.digest(q.inv.encode(review)))
 
     def test_readonly_fingerprint(self):
         wire = rot.wire(OLD, calibration=True, inspect_env=True)
