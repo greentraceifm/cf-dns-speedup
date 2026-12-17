@@ -467,7 +467,7 @@ drill_delta_frame() {
   fi
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
-        -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" '
+        -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" -v done_client="${6:-}" '
     $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad="baseline"; next}
     $1=="retiring" && !header {
       key=$2 SUBSEP $3
@@ -479,6 +479,11 @@ drill_delta_frame() {
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
       if(!header || NF!=7)bad="format"
+      if(done_client && ((l==done_client && r=="127.0.0.1:1070") ||
+         (r==done_client && l=="127.0.0.1:1070"))) {
+        if($6=="TIME_WAIT" && $7=="-" && !$2 && !$3)retired++
+        else if($6!="ESTABLISHED" || $7=="-")bad="owner_missing"
+      }
       if(r==edge && $6!="TIME_WAIT") {
         if($6=="SYN_SENT" || $6=="SYN_RECV")edge_open++
         else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)edge_close++
@@ -533,7 +538,9 @@ drill_delta_frame() {
           (header!=1 || bad),transient,unexpected,lost,n,nc,ni > "/dev/stderr"
         exit 1
       }
-      if(!base && n==1 && nc==1 && ingress[c]==1)print c,dial
+      if(retired && (retired!=1 || n || nc || ni))exit 1
+      if(pinned && retired==1 && !base && !handshake)print "closed"
+      else if(!base && n==1 && nc==1 && ingress[c]==1)print c,dial
     }'
 }
 
@@ -666,12 +673,23 @@ drill_wait_quiet() {
 }
 
 drill_note_frame() {
-  if [[ -n $observed && $1 != "$observed" ]]; then
+  if [[ $1 == closed && ${2:-0} == 1 ]]; then
+    # A terminal snapshot is never a new observation. No later live frame
+    # may reuse the tuple, even if all three port numbers match.
+    production_closed=1
+  elif [[ ${production_closed:-0} == 1 || ( -n $observed && $1 != "$observed" ) ]]; then
     delta=0
   elif [[ -n $1 ]]; then
     observed=$1
     linked=$((linked+1))
   fi
+}
+
+drill_production_complete() {
+  [[ $measure == --calibrate-active && $port == 1070 && -n $observer_id &&
+     $observed == "$byte_pair" && ( -z $pending_pair || $pending_pair == "$observed" ) ]] &&
+    (( delta && linked >= 2 && observer_frames == byte_frames && loop_frames >= 2 &&
+       loop_frames <= observer_frames )) && drill_body_complete
 }
 
 # Independent byte check for the ordinary leg. Ignore unrelated traffic
@@ -717,7 +735,7 @@ drill_reset_body() {
   : >"$tmp/body"
 }
 
-drill_private_complete() {
+drill_body_complete() {
   local size
   drill_budgeted || return 1
   (( byte_valid && byte_frames >= 2 )) && [[ -n $byte_pair ]] || return 1
@@ -1120,7 +1138,7 @@ if [[ -n $measure ]]; then
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
     delta=0; linked=0; prior=""; observed=""; corroboration=""; pending_pair=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
-    byte_issue="" fast_polls=0
+    byte_issue="" fast_polls=0 production_closed=0
     observer_id="" observer_trace="" observer_frames=0 observer_issue=""
     loop_sent=0 loop_received=0 loop_frames=0
     if [[ $port != 1070 ]]; then
@@ -1169,7 +1187,7 @@ if [[ -n $measure ]]; then
         drill_owned_child "$probe_pid" "$probe_birth" || die "private process changed"
         # Only a body already complete before netstat can explain a closed socket.
         private_done=0
-        if (( account )) && drill_private_complete; then private_done=1; fi
+        if (( account )) && drill_body_complete; then private_done=1; fi
         # Isolated process, one caller, mux off. Reject additional sockets,
         # including another private lane or an unexpected outbound.
         frame=$(drill_timeout 3 netstat -ntp 2>/dev/null | awk -v xp="$probe_pid/" -v cp="$curl_pid/" \
@@ -1195,14 +1213,16 @@ if [[ -n $measure ]]; then
         drill_require_time 4
         handshake=0
         if [[ $measure == --calibrate-active && -z $observed && ! -s $tmp/body ]]; then handshake=1; fi
-        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1 "$handshake"); then
+        terminal=0 done_client=""
+        if drill_production_complete; then terminal=1 done_client=${observed% *}; fi
+        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1 "$handshake" "$done_client"); then
           delta=0
-        elif [[ -n $pending_pair && ${frame#pending } != "$pending_pair" ]]; then
+        elif [[ $frame != closed && -n $pending_pair && ${frame#pending } != "$pending_pair" ]]; then
           delta=0
         elif [[ $frame == "pending "* ]]; then
           pending_pair=${frame#pending }
         else
-          drill_note_frame "$frame"
+          drill_note_frame "$frame" "$terminal"
         fi
       fi
       drill_poll_wait || die "poll timer failed"

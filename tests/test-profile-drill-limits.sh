@@ -432,6 +432,41 @@ $new"
     [[ $delta == 0 ]] || fail intermittent_frames
   done
   full=$table
+  (
+    measure=--calibrate-active port=1070 observer_id=verified
+    cfip_observe_frame() { :; }
+    cfip_edge_snapshot() { :; }
+    tmp=$(mktemp -d)
+    trap 'rm -f -- "$tmp/body"; rmdir -- "$tmp"' EXIT
+    printf abc >"$tmp/body"
+    object_bytes=3 observed=$frame byte_pair=$frame pending_pair=$frame
+    delta=1 linked=2 byte_valid=1 byte_frames=2 observer_frames=2 loop_frames=2
+    drill_production_complete || fail complete_live_evidence
+    for change in 'port=19170' 'measure=--measure-current' 'observer_id=' 'linked=1' 'delta=0' \
+      'byte_valid=0' 'loop_frames=1' 'observer_frames=1' 'byte_frames=1' 'object_bytes=4' \
+      'byte_pair=changed' 'pending_pair=changed'; do
+      ( export "$change"; if drill_production_complete; then fail "premature terminal $change"; fi )
+    done
+    closed='tcp 0 0 127.0.0.1:4000 127.0.0.1:1070 TIME_WAIT -'
+    table="$base"$'\n'"$closed"
+    [[ -z $(drill_delta_frame "$before" 202 0) ]] || fail unconfirmed_close
+    terminal_frame() { drill_delta_frame "$before" 202 0 0 0 "${frame% *}"; }
+    [[ $(terminal_frame) == closed ]] || fail confirmed_close
+    drill_note_frame closed 1
+    drill_note_frame closed 1
+    [[ $linked == 2 && $delta == 1 ]] || fail invented_terminal_observation
+    drill_note_frame "$frame" 1
+    [[ $delta == 0 ]] || fail terminal_reuse
+    for row in "" "${closed/4000/4001}"; do
+      table="$base"$'\n'"$row"
+      [[ -z $(terminal_frame) ]] || fail missing_terminal_observation
+    done
+    for row in "$closed" "$new" "$incoming" "${new/ESTABLISHED 101\/xray/FIN_WAIT2 -}" \
+      "${new/101/303}" "${new/1002/1003}"; do
+      table="$base"$'\n'"$closed"$'\n'"$row"
+      if terminal_frame; then fail ambiguous_terminal; fi
+    done
+  )
   table="$full
 tcp 0 0 192.0.2.9:1003 192.0.2.2:443 ESTABLISHED 101/xray"
   if drill_delta_frame "$before" 202 0; then fail unrelated_new_dial; fi
@@ -555,9 +590,9 @@ ${new/1002/1003}"
   [[ $byte_frames == 2 ]] || fail byte_progress
   (
     measure=--measure-retest object_bytes=3 byte_valid=1
-    drill_private_complete || fail private_complete
+    drill_body_complete || fail private_complete
     for change in 'byte_frames=1' 'byte_pair=' 'object_bytes=4' 'byte_valid=0'; do
-      ( export "$change"; if drill_private_complete; then fail premature_completion; fi )
+      ( export "$change"; if drill_body_complete; then fail premature_completion; fi )
     done
   )
   (

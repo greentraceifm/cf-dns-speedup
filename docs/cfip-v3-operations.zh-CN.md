@@ -2,6 +2,8 @@
 
 ## V3.3 跨机排队核对
 
+061 仅在现役同址校准中识别已完成的回环连接。采样前正文必须完整，调用方、实际出站和回环至少有两帧一致进度。仅当原回环端口出现唯一无队列的 `TIME_WAIT`、旧连接完整且无新增活动连接时允许正常结束。终止帧不增加证据，重新出现连接、空表、同址竞争、所有者缺失和计数异常继续拒绝。最终仍核对全机计数、对端、字节、摘要与环境。下载前的忙碌判断保持原样。
+
 060 的 `CFIP_DYNAMIC=BLOCKED stage=...` 仅报告失败阶段。`slots_start/end` 和 `environment_start/end` 分别为前后读取，`environment_changed`、`slots_changed_or_stale` 表示复核不一致或超时。`budget`、`inventory`、`rotation`、`sidecar`、`sidecar_projection`、`legacy`、`qualification` 分别检查预算、库存、轮测历史、实时计划、预测、旧资格和新账本。失败时不产生审计结果，不消费测速预算，不自动重试。
 
 059 的 `qualification.candidates` 按有效库存顺序列出五日内最后一次非跳过的测量、库存截止和 L2 原始截止时间，时间均为 Unix 秒。`unmeasured` 仅表示新账本缺少该次测量，`test_failed` 表示未取得 L2。`gaps` 与各档 `replay[].gaps` 需合看。`reviewed_until` 是库存、成绩、评审及绑定校准样本中最早的截止时间，后续失败、环境漂移或换槽可提前失效。各档回放布尔值求和应与汇总一致。此报告不签发生产资格。
