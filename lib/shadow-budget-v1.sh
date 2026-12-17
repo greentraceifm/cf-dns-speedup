@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Four legs by default. Only isolated renewals use two full objects. No refunds.
+# Four legs by default. Renewal trials and single calibration pairs use two.
 reserve_pair_budget() (
   local now="$1" size="$2" file="$APP_DIR/shadow-download.budget" previous=0 spent=0 day temp
   umask 077
@@ -19,7 +19,7 @@ reserve_pair_budget() (
   fi
   case "$#:${3-}:$size" in
     2::*) spent=$((spent+4*size)) ;;
-    3:renew:20971520) spent=$((spent+2*size)) ;;
+    3:renew:20971520|3:calibrate:20971520) spent=$((spent+2*size)) ;;
     *) return 1 ;;
   esac
   (( spent <= 1073741824 )) || return 1

@@ -11,6 +11,15 @@ import sys
 from cfip_v2_shadow import BODY
 
 
+def pair_indices(record: dict) -> tuple[tuple[int, int], ...]:
+    """Bind pair count and direction to the declared layout, never to surviving legs."""
+    if "calibration_layout" not in record:
+        return ((0, 1), (3, 2))
+    if record["calibration_layout"] != "active_pair_v1" or record["mode"] != "calibration":
+        raise ValueError("invalid calibration layout")
+    return ((0, 1),)
+
+
 def valid_environment(env: dict) -> bool:
     keys = {"passwall", "xray", "binary", "profile", "executor", "dependencies"}
     return (isinstance(env, dict) and set(env) == keys
@@ -18,7 +27,7 @@ def valid_environment(env: dict) -> bool:
 
 
 def review_input(records: list[dict], now: int) -> dict:
-    """Convert complete ABBA receipts to pending review pairs without attesting their source."""
+    """Convert complete AB or ABBA receipts to pending pairs without attesting their source."""
     pairs = []
     seen = set()
     profile = None
@@ -30,16 +39,19 @@ def review_input(records: list[dict], now: int) -> dict:
         env = report["environment"]
         digest = report["response_sha256"]
         rows = report["samples"]
+        indices = pair_indices(report)
+        count = len(indices)*2
+        size = count*20971520
         if (report["mode"] != "calibration" or report["equivalence_reviewed"] is not False
                 or not valid_environment(env) or report.get("reservation_seen") is not True
                 or any(type(report.get(k)) is not int or report[k] != n for k, n in (
-                    ("production_samples", 0), ("drill_rc", 0), ("observed_bytes", 83886080),
-                    ("reserved_bytes", 83886080), ("observed_legs", 4), ("complete_legs", 4)))
+                    ("production_samples", 0), ("drill_rc", 0), ("observed_bytes", size),
+                    ("reserved_bytes", size), ("observed_legs", count), ("complete_legs", count)))
                 or type(report["end"]) is not int or not isinstance(digest, str)
                 or not re.fullmatch("[a-f0-9]{64}", digest) or digest in seen
                 or env["executor"] != report["executor"] or profile is not None and profile != env
                 or not 0 <= report["end"]-report["start"] <= 350 or report["end"] > now
-                or [r["role"] for r in rows] != ["production", "incumbent", "incumbent", "production"]):
+                or [r["role"] for r in rows] != ["production", "incumbent", "incumbent", "production"][:count]):
             raise ValueError("inconsistent calibration")
         seen.add(digest)
         profile = env
@@ -58,7 +70,7 @@ def review_input(records: list[dict], now: int) -> dict:
             legs.append(dict(observation=f"{digest}:{i}", peer=row["peer"], start=epoch,
                              role="production" if i in (0, 3) else "isolated", seconds=seconds,
                              http=200, bytes=row["received"], sha256=BODY, unique=False))
-        for live, shadow in ((0, 1), (3, 2)):
+        for live, shadow in indices:
             first, last = sorted((legs[live], legs[shadow]), key=lambda r: r["start"])
             if last["start"] + last["seconds"] - first["start"] > 120:
                 raise ValueError("pair window")

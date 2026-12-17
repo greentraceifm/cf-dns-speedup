@@ -19,6 +19,15 @@ drill_limits --calibrate-active
 [[ ${ports[*]} == '1070 19170 19170 1070' && $account == 1 && $timing == ' timing=active_calibration_v1' &&
    $object_bytes == 20971520 ]] || fail calibration_order
 (
+  drill_limits --calibrate-pair
+  measure=--calibrate-active
+  [[ ${ports[*]} == '1070 19170' && $account == 1 && $timing == ' timing=active_pair_v1' ]]
+  reserve_pair_budget() { [[ $2 == 20971520 && $3 == calibrate ]]; }
+  [[ $(drill_reserve) == CAL_PAIR_RESERVED=41943040 ]]
+  ports+=(1070)
+  if drill_reserve; then fail extra_pair_leg; fi
+)
+(
   cfip_phase_wait=52
   drill_limits --calibrate-active
   [[ $group_seconds == 268 ]] || fail monitor_deadline

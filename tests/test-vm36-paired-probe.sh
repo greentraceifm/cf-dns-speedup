@@ -23,12 +23,14 @@ fail() { echo "paired probe test failed: $*" >&2; exit 1; }
   flock -n 9
   if reserve_pair_budget "$now" 20971520; then fail busy_budget; fi
   if reserve_pair_budget "$now" 20971520 renew; then fail busy_renew; fi
+  if reserve_pair_budget "$now" 20971520 calibrate; then fail busy_calibration; fi
   exec 9>&-
   for ((i=0;i<12;i++)); do reserve_pair_budget "$now" 20971520 || fail reserve; done
   if reserve_pair_budget "$now" 20971520; then fail over_budget; fi
   reserve_pair_budget "$now" 8388608 || fail range_budget
   reserve_pair_budget "$now" 8388608 || fail exact_budget
   grep -Fxq "$now 1073741824" "$ledger" || fail exact_limit
+  if reserve_pair_budget "$now" 20971520 calibrate; then fail over_calibration; fi
   if reserve_pair_budget "$now" 8388608; then fail extra; fi
   if reserve_pair_budget "$((now+57599))" 8388608; then fail midnight; fi
   reserve_pair_budget "$((now+57600))" 20971520 || fail new_day
@@ -36,6 +38,9 @@ fail() { echo "paired probe test failed: $*" >&2; exit 1; }
   if reserve_pair_budget "$((now+57600))" 20971520 invalid; then fail invalid; fi
   reserve_pair_budget "$((now+57600))" 20971520 renew || fail renewal
   grep -Fxq "$((now+57600)) 125829120" "$ledger" || fail renewal_limit
+  if reserve_pair_budget "$((now+57600))" 8388608 calibrate; then fail small_calibration; fi
+  reserve_pair_budget "$((now+57600))" 20971520 calibrate || fail calibration
+  grep -Fxq "$((now+57600)) 167772160" "$ledger" || fail calibration_limit
   if reserve_pair_budget "$now" 8388608; then fail rollback; fi
   printf 'bad\n' >"$ledger"
   if reserve_pair_budget "$now" 8388608; then fail corrupted_budget; fi

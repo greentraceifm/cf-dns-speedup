@@ -238,11 +238,16 @@ def renewal_expiry(prior: dict, now: int) -> int:
     return expiry if expiry > now else 0
 
 
-def wire(ip, *, calibration=False, window=False, renewal=False, environment=None, inspect_env=False):
+def wire(ip, *, calibration=False, window=False, renewal=False, environment=None, inspect_env=False,
+         single_pair=False):
     ip = str(source.project_ip(ip))
     if (window or inspect_env) and (not calibration or (window and inspect_env)):
         raise ValueError("window requires calibration guard")
     mode = "--calibrate-active" if calibration else "--measure-retest"
+    if single_pair:
+        if not calibration or window or inspect_env or renewal:
+            raise ValueError("invalid calibration layout")
+        mode = "--calibrate-pair"
     binding = ""
     if renewal:
         if (calibration or not qualification.calibration.valid_environment(environment)
@@ -319,13 +324,18 @@ class ReceiptError(ValueError):
             self.details.update(failed_leg=leg, role=role)
 
 
-def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=0, renewal=False):
+def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=0, renewal=False,
+          single_pair=False):
     timing = "active_calibration_v1" if calibration else "retest_v1"
     if failed:
         if calibration or failed not in (1, 4):
             raise ReceiptError("fallback_mode")
         timing = "candidate_only_v1"
     reserved = "CALIBRATION_RESERVED=83886080" if calibration else "RETEST_RESERVED=83886080"
+    if single_pair:
+        if not calibration or incumbent != candidate or failed or renewal:
+            raise ReceiptError("pair_mode")
+        timing, reserved = "active_pair_v1", f"CAL_PAIR_RESERVED={schedule.GROUP}"
     if renewal:
         if calibration or failed:
             raise ReceiptError("renewal_mode")
@@ -345,6 +355,8 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
         raise ReceiptError("group_window")
     rows = [s for s in lines if s.startswith("sample=")]
     order = CAL_ORDER if calibration else ORDER
+    if single_pair:
+        order = CAL_ORDER[:2]
     if renewal:
         order = ORDER[1:3]
         events = [s for s in lines if s.startswith(("leg=", "sample=", "RENEW_RESERVED="))]
@@ -393,7 +405,7 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
         samples.append(dict(epoch=epoch, role=role, peer=expected, seconds=elapsed, MiBps=speed,
                             http=200, received=20971520, sha256=shadow.BODY, frames=int(proof[1]),
                             reply_bytes=int(proof[2])))
-    windows = (len(samples)-2,) if failed or renewal else (0, 2)
+    windows = (len(samples)-2,) if failed or renewal or single_pair else (0, 2)
     if any(samples[i+1]["epoch"]+samples[i+1]["seconds"]-samples[i]["epoch"] > 120 for i in windows):
         raise ReceiptError("pair_window")
     return samples[-2:] if failed else samples
@@ -652,6 +664,9 @@ def record_response(result, raw, end):
         result.update(health_phase_s=int(wait[1]), health_lock_s=int(wait[2]))
     order = CAL_ORDER if calibration else ORDER
     label = "CALIBRATION_RESERVED" if calibration else "RETEST_RESERVED"
+    single_pair = result.get("calibration_layout") == "active_pair_v1"
+    if single_pair:
+        order, label = CAL_ORDER[:2], "CAL_PAIR_RESERVED"
     renewal = result.get("renewal", False)
     if renewal:
         order, label = ORDER[1:3], "RENEW_RESERVED"
@@ -758,8 +773,11 @@ def record_response(result, raw, end):
         return
     try:
         failure = fallback_evidence(lines, result) if fallback else {}
+        if single_pair and result.get("observer_version") != 1:
+            raise ReceiptError("pair_observer")
         samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
-                        calibration=calibration, failed=failure.get("failed_leg", 0), renewal=renewal)
+                        calibration=calibration, failed=failure.get("failed_leg", 0), renewal=renewal,
+                        single_pair=single_pair)
         if result.get("observer_version") == 1:
             events = [s for s in lines if s.startswith(("leg=", "sample=", "CFIP_FLOW_V1=", "CFIP_LOOP_V1=",
                                                         "INCUMBENT_FAILED="))]
@@ -817,7 +835,7 @@ def record_response(result, raw, end):
             result.update(status="candidate_only", samples=samples, incumbent_failure=failure,
                           candidate_floor=min(s["MiBps"] for s in samples), apply=False)
             return
-        result.update(samples=samples, observed_bytes=sum(s["received"] for s in samples), observed_legs=4)
+        result.update(samples=samples, observed_bytes=sum(s["received"] for s in samples), observed_legs=len(samples))
     except ReceiptError as exc:
         result["reason"] = "invalid_receipt"
         result.update(exc.details)
@@ -846,7 +864,9 @@ def preflight() -> tuple[dict, int, dict]:
     return production, stamp, {k: str(v) for k, v in occupied.items()}
 
 
-def run(execute: bool, *, calibration: bool = False) -> dict:
+def run(execute: bool, *, calibration: bool = False, single_pair: bool = False) -> dict:
+    if single_pair and not calibration:
+        raise ValueError("pair requires calibration")
     archive, state = HOME / "inventory", HOME / "rotation"
     if state.is_symlink() or (not calibration and (not archive.is_dir() or archive.is_symlink())):
         raise ValueError("private archive unavailable")
@@ -873,6 +893,8 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
     result["observer_version"] = 1
     if calibration:
         pending = [] if any(now-a["start"] < 1800 for a in attempts) else [{"ip": slots["auto"]}]
+        if single_pair:
+            result["calibration_layout"] = "active_pair_v1"
         result.update(mode="calibration", equivalence_reviewed=False, observer_version=1,
                       pending=len(pending), status="plan" if pending else "skip",
                       retained=None, minimum_gap=None, target_gap=None, shadow_before=None,
@@ -899,7 +921,7 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
         result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test", renewal=renew)
     if not execute:
         return result
-    payload = wire(ip, calibration=calibration, renewal=renew,
+    payload = wire(ip, calibration=calibration, renewal=renew, single_pair=single_pair,
                    environment=prior["renewal_environment"] if renew else None)
     state.mkdir(mode=0o700, exist_ok=True)
     # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
@@ -909,6 +931,8 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
                   executor=result["executor"], observer_version=1)
     if renew:
         intent["renewal_parent"] = result["renewal_parent"]
+    if single_pair:
+        intent["calibration_layout"] = result["calibration_layout"]
     inv.save(state / f"attempt-{key}.json", intent)
     result.update(start=now, status="transport_unknown")
     try:
@@ -931,13 +955,16 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="execute at most one budgeted group")
-    parser.add_argument("--calibrate-active", action="store_true", help="compare auto to its isolated copy")
-    parser.add_argument("--window", action="store_true", help="check passive calibration conditions only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--calibrate-active", action="store_true", help="compare auto to its isolated copy")
+    mode.add_argument("--calibrate-pair", action="store_true", help="one production and one isolated auto leg")
+    mode.add_argument("--window", action="store_true", help="check passive calibration conditions only")
     try:
         args = parser.parse_args()
         if args.window and (args.once or args.calibrate_active):
             parser.error("--window is standalone")
-        report = run(args.once, calibration=args.calibrate_active or args.window)
+        report = run(args.once, calibration=args.calibrate_active or args.window or args.calibrate_pair,
+                     single_pair=args.calibrate_pair)
         if args.window and report["status"] == "plan":
             payload = wire(report["ip"], calibration=True, window=True)
             lines = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90).decode().splitlines()

@@ -38,6 +38,11 @@ def receipt(intent: dict, result: dict) -> dict:
                  source_sha256=inv.digest(inv.encode([intent, result])), status=status,
                  mode=intent["mode"], level="NONE", reason=result.get("reason", status),
                  reserved=result.get("reserved_bytes"), observed=result.get("observed_bytes"))
+    if "calibration_layout" in intent or "calibration_layout" in result:
+        if not cal or intent.get("calibration_layout") != "active_pair_v1" or (
+                result.get("calibration_layout") != intent["calibration_layout"]):
+            raise ValueError("inconsistent calibration layout")
+        entry["calibration_layout"] = intent["calibration_layout"]
     if "renewal_parent" in intent or "renewal_parent" in result:
         if (not renewal or not HASH.fullmatch(intent.get("renewal_parent", ""))
                 or intent["renewal_parent"] != result.get("renewal_parent")):
@@ -52,6 +57,8 @@ def receipt(intent: dict, result: dict) -> dict:
         "incumbent", "candidate", "candidate", "incumbent")
     if renewal or status == "candidate_only":
         expected = ("candidate", "candidate")
+    if cal:
+        expected = expected[:2*len(calibration.pair_indices(entry))]
     samples, env = result["samples"], result["environment"]
     legs, body = len(expected), len(expected)*20971520
     if status == "candidate_only":
@@ -68,7 +75,8 @@ def receipt(intent: dict, result: dict) -> dict:
             or result["complete_legs"] != legs-int(status == "candidate_only")
             or cal and result["equivalence_reviewed"] is not False
             or not HASH.fullmatch(result["response_sha256"]) or result["drill_rc"] != 0
-            or result["reservation_seen"] is not True or entry["reserved"] != (2 if renewal else 4)*20971520
+            or result["reservation_seen"] is not True
+            or entry["reserved"] != (2 if renewal or "calibration_layout" in entry else 4)*20971520
             or type(result["end"]) is not int or not 0 <= result["end"]-start <= 350
             or cal != (status == "calibration_complete") or renewal != (status == "renewed")
             or tuple(s["role"] for s in samples) != expected):
@@ -181,7 +189,8 @@ def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, 
         raise ValueError("unbound calibration receipts")
     reports = [dict(r, incumbent=r["ip"], executor=current["executor"], equivalence_reviewed=False,
                     production_samples=0, drill_rc=0, reservation_seen=True, observed_bytes=r["observed"],
-                    reserved_bytes=r["reserved"], observed_legs=4, complete_legs=4) for r in matches]
+                    reserved_bytes=r["reserved"], observed_legs=len(r["samples"]), complete_legs=len(r["samples"]))
+               for r in matches]
     draft = calibration.review_input(reports, now)["pairs"]
     for pair, actual in zip(reviewed["pairs"], draft, strict=True):
         if (dict(pair, equivalence_reviewed=False, live=dict(pair["live"], unique=False),
@@ -289,7 +298,7 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
             full_tests.clear()
         if item["mode"] == "calibration":
             if item["level"] == "CAL" and now-item["start"] < 7*shadow.DAY:
-                pairs += 2
+                pairs += len(calibration.pair_indices(item))
                 if current == item["environment"]:
                     current_group.append(item)
                 key = inv.digest(inv.encode(item["environment"]))
@@ -390,7 +399,8 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
 
     replay = [threshold(f) for f in (6.5, 4.0, 3.5, 2.0)]
     return dict(schema=SCHEMA, legacy=legacy, isolated=len(l2), pending_pairs=pairs,
-                current_pairs=2*len(current_group) if current is not None else None,
+                current_pairs=sum(len(calibration.pair_indices(r)) for r in current_group)
+                if current is not None else None,
                 current_calibration=coverage(current_group, current) if current is not None else None,
                 review_checked=approved is not None,
                 renewal_followup=renewal_followup(records, now, current),
@@ -404,7 +414,7 @@ def calibration_metrics(key: str, group: list[dict]) -> dict:
     deviations, periods = [], set()
     for record in group:
         rows = record["samples"]
-        for a, b in ((0, 1), (3, 2)):
+        for a, b in calibration.pair_indices(record):
             hour = (min(rows[a]["epoch"], rows[b]["epoch"])//3600 + 8) % 24
             periods.add("peak" if 18 <= hour < 23 else "morning" if 6 <= hour < 12
                         else "afternoon" if 12 <= hour < 18 else "night")

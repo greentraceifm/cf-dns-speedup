@@ -35,7 +35,7 @@ reserve_pair_budget() (
   fi
   case "$#:${3-}:$size" in
     2::*) spent=$((spent+4*size)) ;;
-    3:renew:20971520) spent=$((spent+2*size)) ;;
+    3:renew:20971520|3:calibrate:20971520) spent=$((spent+2*size)) ;;
     *) return 1 ;;
   esac
   (( spent <= 1073741824 )) || return 1

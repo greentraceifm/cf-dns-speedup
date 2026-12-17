@@ -400,6 +400,41 @@ class Qualification(unittest.TestCase):
         self.assertFalse(out["production_authorized"])
         self.assertFalse(out["apply"])
 
+    def test_single_calibration_never_salvages_partial_abba(self):
+        records, reports = [], []
+        for i in range(20):
+            intent, result = fixture(NOW-2*86400+i*3600, calibration=True)
+            result.update(response_sha256=f"{i:064x}", samples=result["samples"][:2],
+                          observed_legs=2, complete_legs=2, observed_bytes=41943040, reserved_bytes=41943040)
+            with self.assertRaises(ValueError):
+                q.receipt(intent, result)
+            result["calibration_layout"] = "active_pair_v1"
+            with self.assertRaises(ValueError):
+                q.receipt(intent, result)
+            intent["calibration_layout"] = "active_pair_v1"
+            for bad in (dict(reserved_bytes=83886080), dict(complete_legs=1),
+                        dict(samples=result["samples"][::-1]), dict(calibration_layout="bad")):
+                with self.assertRaises(ValueError):
+                    q.receipt(intent, dict(result, **bad))
+            records.append(q.receipt(intent, result))
+            reports.append(result)
+        out = self.compare(records, current=ENV)
+        self.assertEqual((out["pending_pairs"], out["current_pairs"], out["current_calibration"]["pairs"]),
+                         (20, 20, 20))
+        self.assertEqual((out["isolated"], out["reviewed_samples"]), (0, 0))
+        self.assertEqual(self.compare(records[:-1], current=ENV)["current_calibration"]["missing_pairs"], 1)
+        pairs = cal.review_input(reports, NOW)["pairs"]
+        self.assertEqual(len(pairs), 20)
+        for pair in pairs:
+            pair["equivalence_reviewed"] = True
+            pair["live"]["unique"] = pair["shadow"]["unique"] = True
+        review = dict(schema="cfip.review.v2", approved=NOW-3600, expires=NOW+3600, environment=ENV,
+                      pairs=pairs, calibration_receipts=[r["source_sha256"] for r in records])
+        out = self.compare(records, current=ENV, reviewed=review, review_pin=q.inv.digest(q.inv.encode(review)))
+        self.assertTrue(out["review_checked"])
+        self.assertFalse(out["production_authorized"] or out["apply"])
+        self.assertEqual(out["reviewed_samples"], 0)
+
     def test_review_cannot_retroactively_promote_or_renew(self):
         records, review = self.reviewed_fixture()
         for args in (dict(stamp=NOW-4000), dict(renewal=True)):

@@ -190,6 +190,29 @@ class Rotation(unittest.TestCase):
                 wire.append(f"CFIP_LOOP_V1={leg} 2 1000000")
             wire.extend([f"CFIP_FLOW_V1={leg} {OLD} {samples[leg-1]['frames']} {leg:064x}", line])
         raw = "\n".join(wire + [env] + lines[-2:])
+        pair = "\n".join(wire[:8] + [env] + lines[-2:]).replace(
+            "CALIBRATION_RESERVED=83886080", "CAL_PAIR_RESERVED=41943040").replace(
+            "active_calibration_v1", "active_pair_v1").replace(f"candidate={IP}", f"candidate={OLD}")
+        for data, declared, valid in (
+            (pair, True, True), (pair, False, False), (raw, True, False),
+            (pair.replace("41943040", "83886080"), True, False),
+            (pair.replace("continuous=1", "continuous=0"), True, False),
+            (pair.replace("active_delta=2", "active_delta=3"), True, False),
+            (pair.replace("CFIP_LOOP_V1=1", "CFIP_LOOP_V1=2"), True, False),
+            (pair.replace("active_pair_v1", "active_calibration_v1"), True, False),
+        ):
+            current = dict(report, ip=OLD, observer_version=1)
+            if declared:
+                current["calibration_layout"] = "active_pair_v1"
+            rot.record_response(current, data.encode(), NOW+40)
+            self.assertEqual(current["status"], "calibration_complete" if valid else "rejected", current)
+            if valid:
+                self.assertEqual(current["observed_bytes"], current["reserved_bytes"])
+                self.assertEqual(current["observed_legs"], 2)
+        self.assertIn(b"--calibrate-pair", rot.wire(OLD, calibration=True, single_pair=True))
+        for kwargs in (dict(), dict(calibration=True, window=True), dict(calibration=True, renewal=True)):
+            with self.assertRaises(ValueError):
+                rot.wire(OLD, single_pair=True, **kwargs)
         scoped = raw.replace("active_delta=2", "active_delta=4").replace(
             "continuous=1 ", "continuous=1 scope=conntrack_v1 ")
         for invalid in (scoped, scoped.replace("active_delta=4", "active_delta=2"),

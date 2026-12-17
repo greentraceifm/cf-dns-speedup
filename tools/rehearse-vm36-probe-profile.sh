@@ -42,7 +42,7 @@ drill_limits() {
     --calibration-window|--calibration-environment)
       account=1
       ;;
-    --calibrate-active)
+    --calibrate-active|--calibrate-pair)
       # Charge phase alignment against the same end-to-end deadline.
       if [[ -n ${cfip_phase_wait+x} ]]; then
         [[ $cfip_phase_wait =~ ^(0|[1-9][0-9]?)$ ]] && (( cfip_phase_wait <= 52 )) || return 64
@@ -51,6 +51,10 @@ drill_limits() {
       ports=(1070 19170 19170 1070)
       account=1
       timing=" timing=active_calibration_v1"
+      if [[ $1 == --calibrate-pair ]]; then
+        ports=(1070 19170)
+        timing=" timing=active_pair_v1"
+      fi
       ;;
     --measure-renew)
       ports=(19171 19171)
@@ -95,7 +99,11 @@ drill_reserve() (
   local stamp
   stamp=$(date +%s) || return 1
   [[ $object_bytes == 20971520 ]] || return 1
-  if [[ $measure == --measure-renew ]]; then
+  if [[ $measure == --calibrate-active && $timing == ' timing=active_pair_v1' ]]; then
+    [[ ${ports[*]} == '1070 19170' ]] || return 1
+    reserve_pair_budget "$stamp" "$object_bytes" calibrate || return 1
+    echo CAL_PAIR_RESERVED=41943040
+  elif [[ $measure == --measure-renew ]]; then
     [[ ${ports[*]} == '19171 19171' ]] || return 1
     reserve_pair_budget "$stamp" "$object_bytes" renew || return 1
     echo RENEW_RESERVED=41943040
@@ -987,6 +995,8 @@ drill_limits "${2:-}"
 . /root/cf-dns-speedup/router-candidate-gate.sh
 candidate=$1
 measure=${2:-}
+# Both calibration layouts use the identical locks, observer and cleanup path.
+if [[ $measure == --calibrate-pair ]]; then measure=--calibrate-active; fi
 drill_init
 if [[ -n $measure ]]; then
   drill_begin
