@@ -95,10 +95,14 @@ cfip_edge_rows() {
           print "EDGE_REJECT=owner" >"/dev/stderr"
           exit 1
         }
-        if(hits[l,3]!=1 || hits[l,4]!=1) {
-          print "EDGE_REJECT=counter" >"/dev/stderr"
-          exit 1
-        }
+        for(p=1;p<=4;p++)if(hits[l,p]!=1)missing[p]++
+        if(hits[l,3]!=1 && hits[l,4]!=1)both++
+      }
+      if(missing[3] || missing[4]) {
+        # Distinguish persistent holes from different sockets missed on each read.
+        printf "EDGE_GAPS=%d %d %d %d %d %d\n",n,missing[1],missing[2],missing[3],missing[4],both >"/dev/stderr"
+        print "EDGE_REJECT=counter" >"/dev/stderr"
+        exit 1
       }
       for(l in id)print "idle",l,id[l],totals[l]
     }' | LC_ALL=C sort

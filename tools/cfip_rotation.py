@@ -481,6 +481,14 @@ def frame_counts(lines: list[str]) -> dict:
     if edge and edge <= {"state", "owner", "counter", "duplicate", "invalid", "activity",
                          "snapshot", "reuse", "opening", "closing", "competing", "lost"}:
         details["edge_issues"] = sorted(edge)
+    gaps = [s for s in lines if s.startswith("EDGE_GAPS=")]
+    if (edge == {"counter"} and len(gaps) == 1
+            and re.fullmatch(r"EDGE_GAPS=[0-9]{1,3}(?: [0-9]{1,3}){5}", gaps[0])):
+        total, *missing, both = map(int, gaps[0].split("=")[1].split())
+        third, fourth = missing[2:]
+        if (max(missing) <= total <= 512 and (third or fourth)
+                and both <= min(third, fourth) and third+fourth-both <= total):
+            details["edge_gaps"] = dict(total=total, missing=missing, missing_both_final=both)
     for prefix, key, allowed in (
         ("CAL_TRANSIENT=", "transient_state", {"opening", "closing", "other"}),
         ("CAL_INVALID=", "invalid_frame", {"header", "baseline", "format", "owner_missing", "other_owner", "duplicate"}),
@@ -512,7 +520,7 @@ def quiet_history(lines: list[str]) -> tuple[list[dict], list[str]]:
         match = re.fullmatch(r"CAL_RETRY=([1-8]) (frame|counters|tcp_change|socket_change|edge_change|edge_activity)", line)
         block = lines[start:index]
         details = frame_counts(block)
-        fields = {"EDGE_REJECT=": "edge_issues", "CAL_INVALID=": "invalid_frame",
+        fields = {"EDGE_REJECT=": "edge_issues", "EDGE_GAPS=": "edge_gaps", "CAL_INVALID=": "invalid_frame",
                   "CAL_TRANSIENT=": "transient_state", "CAL_SCOPE=": "transient_scope",
                   "ordinary_frame ": "frame_counts"}
         if (not match or int(match[1]) != len(history)+1 or len(block) > 10

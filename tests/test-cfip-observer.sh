@@ -107,17 +107,25 @@ if with_idle | edge_baseline="${edge_baseline% *} invalid" check; then fail inva
 if table | check; then fail lost_idle; fi
 if with_idle | sed 's/ 74$/ 75/' | check; then fail idle_reuse; fi
 reject_snapshot() {
-  local reason
+  local reason expected="EDGE_REJECT=$1"
   if reason=$(snapshot 2>&1 >/dev/null); then fail "accepted $1"; fi
-  [[ $reason == "EDGE_REJECT=$1" ]] || fail "diagnostic $1"
+  if [[ -n ${2:-} ]]; then expected="EDGE_GAPS=$2"$'\n'"$expected"; fi
+  [[ $reason == "$expected" ]] || fail "diagnostic $1"
 }
 idle_rows | sed '/^ino:/d' | reject_snapshot owner
-idle_rows | sed '/^ipv4/d' | reject_snapshot counter
+idle_rows | sed '/^ipv4/d' | reject_snapshot counter '1 1 1 1 1 1'
 [[ $(idle_rows 1 | snapshot) == "$edge_baseline" ]] || fail warmup
 [[ $(idle_rows 1 2 | snapshot) == "$edge_baseline" ]] || fail late_visibility
-idle_rows 3 | reject_snapshot counter
-idle_rows 4 | reject_snapshot counter
-idle_rows 2 4 | reject_snapshot counter
+idle_rows 3 | reject_snapshot counter '1 0 0 1 0 0'
+idle_rows 4 | reject_snapshot counter '1 0 0 0 1 0'
+idle_rows 2 4 | reject_snapshot counter '1 0 1 0 1 0'
+idle_rows 3 4 | reject_snapshot counter '1 0 0 1 1 1'
+idle_rows | awk '
+  /^TRACK/ {pass++}
+  /^5:/ {print; sub(/C353/,"C354"); sub(/ 74$/," 75")}
+  /^ino:/ {print "ino: 75"}
+  /^ipv4/ {if(pass!=3)print; if(pass==4)next; gsub(/50003/,"50004")}
+  {print}' | reject_snapshot counter '2 0 0 1 1 0'
 idle_rows | awk '/^TRACK/ && ++n==4{next}1' | reject_snapshot snapshot
 idle_rows | awk '/^ipv4/ && ++n==2{sub(/bytes=150/,"bytes=149")}1' | reject_snapshot activity
 idle_rows | sed '/^ipv4/p' | reject_snapshot duplicate

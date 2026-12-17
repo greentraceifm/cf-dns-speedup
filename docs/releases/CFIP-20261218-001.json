@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-001",
+  "reason": "Distinguish recurring and rotating gaps in same-peer accounting across the four reads. Verify that restarting the preflight interval drops old TCP increments.",
+  "scope": ["observer", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "After the current group exits restore the observer and rotation reader together from fb7fe0626433bcefa795746a4379d8c2b3967bc2. Preserve all evidence and budget reservations.",
+  "pending": "Collect an attributable same-address calibration on VM36. A missing final counter still blocks the observation. No persistent install or change to routing."
+}

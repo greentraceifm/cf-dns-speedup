@@ -178,6 +178,24 @@ class Qualification(unittest.TestCase):
         self.assertIsNone(detail["reviewed_until"])
         self.assertIn("measurement_below_floor", detail["replay"][0]["gaps"])
 
+    def test_counter_gaps(self):
+        tail = ["EDGE_REJECT=counter", "CAL_RETRY=1 frame",
+                "ERROR: production baseline busy before reservation reason=frame", "DRILL_RC=1"]
+        report = rot.window_result(["EDGE_GAPS=42 3 0 2 3 1"]+tail)
+        expected = dict(total=42, missing=[3, 0, 2, 3], missing_both_final=1)
+        self.assertEqual(report["edge_gaps"], expected)
+        self.assertEqual(report["status"], "busy")
+        attempt = dict(mode="calibration")
+        rot.record_response(attempt, "\n".join(["EDGE_GAPS=42 3 0 2 3 1"]+tail).encode(), NOW)
+        self.assertEqual(attempt["rejected_windows"][0]["edge_gaps"], expected)
+        self.assertFalse(attempt["reservation_seen"])
+        for value in ("513 1 2 1 1 0", "3 4 1 0 1 0", "3 0 0 0 0 0", "3 0 0 3 2 0",
+                      "3 0 0 1 2 2", "private", "1 0 0 1 0 0\nEDGE_GAPS=1 0 0 1 0 0"):
+            with self.assertRaises(ValueError):
+                rot.window_result(("EDGE_GAPS="+value).splitlines()+tail)
+        with self.assertRaises(ValueError):
+            rot.window_result(["EDGE_GAPS=1 0 0 1 0 0"]+tail[1:])
+
     def test_quiet_window_receipts(self):
         prefix = ["EDGE_REJECT=activity", "CAL_RETRY=1 frame", "CAL_TRANSIENT=closing",
                   "CAL_SCOPE=edge:0 inlet:1 other:1",
