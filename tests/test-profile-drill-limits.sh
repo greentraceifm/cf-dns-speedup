@@ -19,6 +19,13 @@ drill_limits --calibrate-active
 [[ ${ports[*]} == '1070 19170 19170 1070' && $account == 1 && $timing == ' timing=active_calibration_v1' &&
    $object_bytes == 20971520 ]] || fail calibration_order
 (
+  cfip_phase_wait=52
+  drill_limits --calibrate-active
+  [[ $group_seconds == 268 ]] || fail monitor_deadline
+  cfip_phase_wait=53
+  if drill_limits --calibrate-active; then fail monitor_overrun; fi
+)
+(
   measure=--measure-renew
   drill_limits "$measure"
   [[ ${ports[*]} == '19171 19171' && $timing == ' timing=renew_v1' && $account == 1 ]]

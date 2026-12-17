@@ -256,6 +256,8 @@ def wire(ip, *, calibration=False, window=False, renewal=False, environment=None
     if inspect_env:
         mode = "--calibration-environment"
     guard = monitor_guard() if calibration and not (window or inspect_env) else ""
+    if guard:
+        binding = "readonly cfip_phase_wait=${CFIP_PHASE_WAIT:?}\n"
     observer = OBSERVER.read_text(encoding="ascii")
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
@@ -272,13 +274,29 @@ echo DRILL_RC=$rc
 
 
 def monitor_guard() -> str:
+    # Let an in-progress health sample publish before contending for its lock.
+    # This is only a scheduling hint. Never trust the file to grant a lock.
     return """monitor=/root/cfip-health/vm36-health.sh
+latest=/tmp/cfip-health/latest
+phase=0
+waited=0
 if [ -e "$monitor" ] || [ -L "$monitor" ]; then
     [ -f "$monitor" ] && [ ! -L "$monitor" ] || exit 1
+    while [ "$phase" -lt 52 ] && [ -f "$latest" ] && [ ! -L "$latest" ]; do
+        read -r schema stamp rest <"$latest" || break
+        [ "$schema" = schema=cfip.health.v1 ] || break
+        case "$stamp" in epoch=[1-9]?????????) stamp=${stamp#epoch=} ;; *) break ;; esac
+        case "$stamp" in *[!0-9]*) break ;; esac
+        now=$(date +%s) || exit 1
+        age=$((now-stamp))
+        [ "$age" -ge 60 ] && [ "$age" -le 112 ] || break
+        sleep 1 || exit 1
+        phase=$((phase+1))
+    done
     exec 8<"$monitor"
-    waited=0
     while ! flock -n 8; do
-        if [ "$waited" -ge 20 ]; then
+        if [ "$waited" -ge 20 ] || [ "$((phase+waited))" -ge 52 ]; then
+            echo "CAL_WAIT=$phase $waited"
             echo 'health monitor busy'
             echo DRILL_RC=75
             exit 0
@@ -287,6 +305,8 @@ if [ -e "$monitor" ] || [ -L "$monitor" ]; then
         waited=$((waited+1))
     done
 fi
+export CFIP_PHASE_WAIT=$((phase+waited))
+echo "CAL_WAIT=$phase $waited"
 """
 
 
@@ -595,6 +615,15 @@ def record_response(result, raw, end):
     terminal = re.fullmatch(r"DRILL_RC=([0-9]{1,3})", lines[-1]) if lines else None
     rc = int(terminal[1]) if terminal else None
     calibration = result.get("mode") == "calibration"
+    if calibration and lines and lines[0].startswith("CAL_WAIT="):
+        wait = re.fullmatch(r"CAL_WAIT=([0-9]{1,2}) ([0-9]{1,2})", lines.pop(0))
+        if (not wait or int(wait[2]) > 20 or int(wait[1])+int(wait[2]) > 52
+                or any(line.startswith("CAL_WAIT=") for line in lines)):
+            result.update(reason="invalid_monitor_wait")
+            if any("cleanup incomplete" in line for line in lines):
+                result.update(status="cleanup_failed")
+            return
+        result.update(health_phase_s=int(wait[1]), health_lock_s=int(wait[2]))
     order = CAL_ORDER if calibration else ORDER
     label = "CALIBRATION_RESERVED" if calibration else "RETEST_RESERVED"
     renewal = result.get("renewal", False)

@@ -43,6 +43,11 @@ drill_limits() {
       account=1
       ;;
     --calibrate-active)
+      # Charge phase alignment against the same end-to-end deadline.
+      if [[ -n ${cfip_phase_wait+x} ]]; then
+        [[ $cfip_phase_wait =~ ^(0|[1-9][0-9]?)$ ]] && (( cfip_phase_wait <= 52 )) || return 64
+        if (( cfip_phase_wait > 20 )); then group_seconds=$((320-cfip_phase_wait)); fi
+      fi
       ports=(1070 19170 19170 1070)
       account=1
       timing=" timing=active_calibration_v1"

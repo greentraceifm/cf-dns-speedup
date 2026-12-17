@@ -254,6 +254,15 @@ class Rotation(unittest.TestCase):
         self.assertEqual(report["status"], "busy")
         self.assertFalse(report["reservation_seen"])
         self.assertEqual(report["reason"], "health_lock")
+        for wait in ("32 20", "52 0", "53 0", "1 21", "50 4", "0 0\nCAL_WAIT=0 0", "x private"):
+            result = dict(mode="calibration")
+            rot.record_response(result, f"CAL_WAIT={wait}\nhealth monitor busy\nDRILL_RC=75\n".encode(), NOW)
+            if wait in ("32 20", "52 0"):
+                self.assertEqual(result["health_phase_s"] + result["health_lock_s"], 52)
+                self.assertEqual(result["reason"], "health_lock")
+            else:
+                self.assertEqual(result["reason"], "invalid_monitor_wait")
+                self.assertNotIn("private", json.dumps(result))
         prefix = "production baseline busy before reservation reason="
         self.assertEqual(rot.busy_reason([prefix+"tcp_change"]), "tcp_change")
         self.assertEqual(rot.busy_reason([prefix+"private"]), "busy")
@@ -273,8 +282,31 @@ echo ready=$waited
 """
             output = subprocess.run(["sh", "-s", "--", __file__], input=script, text=True, capture_output=True,
                                     check=True, timeout=3).stdout
-            self.assertEqual(output, f"ready={release}\n" if release <= 20 else
-                             "health monitor busy\nDRILL_RC=75\n")
+            self.assertEqual(output, f"CAL_WAIT=0 {release}\nready={release}\n" if release <= 20 else
+                             "CAL_WAIT=0 20\nhealth monitor busy\nDRILL_RC=75\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux shell")
+    def test_monitor_phase_alignment(self):
+        guard = rot.monitor_guard().replace("/root/cfip-health/vm36-health.sh", '"$1"').replace(
+            "/tmp/cfip-health/latest", '"$2"')
+        with tempfile.TemporaryDirectory() as tmp:
+            latest = Path(tmp) / "latest"
+            for age, after, expected in ((55, 10, 0), (63, 27, 27), (60, 53, 52), (115, 20, 0)):
+                latest.write_text(f"schema=cfip.health.v1 epoch={NOW-age} path=direct_head\n")
+                script = f"""set -eu
+date() {{ echo $(({NOW}+phase)); }}
+sleep() {{
+  [ "$1" = 1 ]
+  if [ "$phase" = {after-1} ]; then
+      echo 'schema=cfip.health.v1 epoch={NOW} path=direct_head' >"$latest"
+  fi
+}}
+{guard}
+echo ready=$CFIP_PHASE_WAIT
+"""
+                out = subprocess.run(["sh", "-s", "--", __file__, latest], input=script,
+                                     capture_output=True, text=True, check=True, timeout=5)
+                self.assertEqual(out.stdout, f"CAL_WAIT={expected} 0\nready={expected}\n")
 
     def test_window_receipt(self):
         notice = "2026-12-17 09:35:00 using PassWall runtime JSON fallback: global.json"
