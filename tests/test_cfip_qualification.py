@@ -169,6 +169,69 @@ class Qualification(unittest.TestCase):
         self.assertEqual(item["level"], "L2")
         self.assertEqual(self.compare([item])["reviewed_samples"], 0)
 
+    def reviewed_fixture(self):
+        reports, records = [], []
+        for i in range(10):
+            intent, result = fixture(NOW-2*86400+i*7200, calibration=True)
+            result["response_sha256"] = f"{i:064x}"
+            reports.append(result)
+            records.append(q.receipt(intent, result))
+        pairs = cal.review_input(reports, NOW)["pairs"]
+        for pair in pairs:
+            pair["equivalence_reviewed"] = True
+            pair["live"]["unique"] = pair["shadow"]["unique"] = True
+        review = dict(schema="cfip.review.v2", approved=NOW-3600, expires=NOW+3600,
+                      environment=ENV.copy(), pairs=pairs,
+                      calibration_receipts=[r["source_sha256"] for r in records])
+        return records, review
+
+    def test_review_binds_calibration_and_allows_later_receipt(self):
+        records, review = self.reviewed_fixture()
+        item = q.receipt(self.intent, self.result)
+        out = self.compare(records+[item], reviewed=review, current=ENV,
+                           review_pin=q.inv.digest(q.inv.encode(review)))
+        self.assertEqual(out["reviewed_samples"], 1)
+        self.assertEqual(out["replay"][1]["reviewed_stable"], 1)
+        self.assertFalse(out["production_authorized"])
+        self.assertFalse(out["apply"])
+
+    def test_review_cannot_retroactively_promote_or_renew(self):
+        records, review = self.reviewed_fixture()
+        for args in (dict(stamp=NOW-4000), dict(renewal=True)):
+            item = q.receipt(*fixture(**args))
+            out = self.compare(records+[item], reviewed=review, current=ENV,
+                               review_pin=q.inv.digest(q.inv.encode(review)))
+            self.assertEqual(out["reviewed_samples"], 0)
+
+    def test_review_pin_expiry_environment_and_tamper(self):
+        records, original = self.reviewed_fixture()
+        for problem in ("pin", "missing_pin", "expires", "environment", "pair", "receipt",
+                        "schema", "changed_then_reverted"):
+            review = copy.deepcopy(original)
+            rows = copy.deepcopy(records)
+            current = ENV.copy()
+            if problem == "expires":
+                review["expires"] = NOW
+            if problem == "environment":
+                current["profile"] = "a"*64
+            if problem == "pair":
+                review["pairs"][0]["live"]["seconds"] = 6
+            if problem == "receipt":
+                review["calibration_receipts"][0] = "b"*64
+            if problem == "schema":
+                review["schema"] = "cfip.review.v1"
+            if problem == "changed_then_reverted":
+                item = q.receipt(*fixture(NOW-1800))
+                item["environment"]["profile"] = "a"*64
+                rows.append(item)
+            pin = q.inv.digest(q.inv.encode(review))
+            if problem == "pin":
+                pin = "0"*64
+            if problem == "missing_pin":
+                pin = None
+            with self.subTest(problem=problem), self.assertRaises(ValueError):
+                self.compare(rows, reviewed=review, current=current, review_pin=pin)
+
     def test_calibration_not_inventory(self):
         entry = q.receipt(*fixture(calibration=True))
         self.assertEqual(self.compare([entry])["pending_pairs"], 2)

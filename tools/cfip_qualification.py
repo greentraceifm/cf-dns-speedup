@@ -121,37 +121,50 @@ def history(state: Path, now: int) -> list[dict]:
     return sorted(records, key=lambda item: item["start"])
 
 
+def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, pin: str | None) -> int:
+    """The review pin must be provided by the reviewer, outside the task ledger."""
+    if (not isinstance(pin, str) or not HASH.fullmatch(pin) or inv.digest(inv.encode(reviewed)) != pin
+            or reviewed.get("schema") != "cfip.review.v2" or not calibration.valid_environment(current)
+            or reviewed.get("environment") != current or type(reviewed.get("approved")) is not int
+            or type(reviewed.get("expires")) is not int
+            or not reviewed["approved"] <= now < reviewed["expires"] <= reviewed["approved"]+7*shadow.DAY):
+        raise ValueError("invalid independent review")
+    approved = reviewed["approved"]
+    matches = []
+    for item in sorted(records, key=lambda r: r["start"]):
+        if item["start"] > approved:
+            if "environment" in item and item["environment"] != current:
+                raise ValueError("environment changed after review")
+            continue
+        if item["level"] == "CAL" and item["environment"] == current and item["end"] <= approved:
+            if now-item["start"] < 7*shadow.DAY:
+                matches.append(item)
+    if [r["source_sha256"] for r in matches] != reviewed.get("calibration_receipts"):
+        raise ValueError("unbound calibration receipts")
+    reports = [dict(r, incumbent=r["ip"], executor=current["executor"], equivalence_reviewed=False,
+                    production_samples=0, drill_rc=0, reservation_seen=True, observed_bytes=r["observed"],
+                    reserved_bytes=r["reserved"], observed_legs=4, complete_legs=4) for r in matches]
+    draft = calibration.review_input(reports, now)["pairs"]
+    for pair, actual in zip(reviewed["pairs"], draft, strict=True):
+        if (dict(pair, equivalence_reviewed=False, live=dict(pair["live"], unique=False),
+                 shadow=dict(pair["shadow"], unique=False)) != actual):
+            raise ValueError("unbound review")
+    if calibration.evaluate(reviewed["pairs"], current, current, approved)["status"] != "REVIEW_ONLY":
+        raise ValueError("invalid independent review")
+    return approved
+
+
 def compare(records: list[dict], retained: list[dict], slots: dict, now: int, legacy: int,
-            *, reviewed: dict | None = None, current: dict | None = None) -> dict:
+            *, reviewed: dict | None = None, current: dict | None = None, review_pin: str | None = None) -> dict:
     """Replay only. Reviewed hashes must come from an independent review, never the executor."""
     validated_slots(slots)
     free = {r["ip"]: r for r in retained if now < r["expires"] <= now+2*shadow.DAY
             and r["ip"] not in slots.values()}
     if len(free) != len(retained) or type(legacy) is not int or legacy < 0:
         raise ValueError("invalid inventory")
-    allowed = set()
+    approved = None
     if reviewed is not None:
-        # Bind the external review to these exact measured legs. Neither a claimed
-        # approval nor a set of synthetic benchmark timings can replace a receipt.
-        matches = [r for r in records if r["level"] == "CAL" and r["environment"] == current
-                   and r["end"] <= reviewed["approved"] and now-r["start"] < 7*shadow.DAY]
-        reports = [dict(r, incumbent=r["ip"], executor=current["executor"], equivalence_reviewed=False,
-                        production_samples=0, drill_rc=0, reservation_seen=True, observed_bytes=r["observed"],
-                        reserved_bytes=r["reserved"], observed_legs=4, complete_legs=4) for r in matches]
-        draft = calibration.review_input(reports, now)["pairs"]
-        for pair, actual in zip(reviewed["pairs"], draft, strict=True):
-            if (dict(pair, equivalence_reviewed=False, live=dict(pair["live"], unique=False),
-                     shadow=dict(pair["shadow"], unique=False)) != actual):
-                raise ValueError("unbound review")
-        verdict = calibration.evaluate(reviewed["pairs"], reviewed["environment"], current, now)
-        if (verdict["status"] != "REVIEW_ONLY" or reviewed["schema"] != "cfip.review.v1"
-                or type(reviewed["approved"]) is not int or reviewed["approved"] > now
-                or any(x[k]["start"]+x[k]["seconds"] > reviewed["approved"]
-                       for x in reviewed["pairs"] for k in ("live", "shadow"))):
-            raise ValueError("invalid independent review")
-        allowed = set(reviewed["receipts"])
-        if len(allowed) != len(reviewed["receipts"]) or not all(HASH.fullmatch(h) for h in allowed):
-            raise ValueError("invalid reviewed receipts")
+        approved = verify_review(records, reviewed, current, now, review_pin)
     seen, flows, latest = set(), set(), {}
     pairs = 0
     environments = {}
@@ -180,8 +193,9 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
         if item["level"] != "L2" or now >= item["expires"] or item["floor"] < 2:
             continue
         l2[ip] = item["floor"]
-        if (item["source_sha256"] in allowed and item["status"] == "isolated_complete"
-                and item["start"] > reviewed["approved"] and item["environment"] == current
+        if (approved is not None and item["status"] == "isolated_complete"
+                and item["start"] > approved and item["environment"] == current
+                and all(s["epoch"] > approved for s in item["samples"])
                 and all(s["peer"] == slots["auto"] for s in item["samples"] if s["role"] == "incumbent")):
             l3[ip] = item["floor"]
     return dict(schema=SCHEMA, legacy=legacy, isolated=len(l2), pending_pairs=pairs,

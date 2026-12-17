@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-033",
+  "reason": "Separate independently pinned calibration certification from later candidate receipts to remove the approval timing contradiction",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "Linux strict CI", "governance CI"],
+  "deploy": [],
+  "rollback": "5c137b4fcabf1e80c8e7054dac4b2b2a7334929b",
+  "pending": "Replay only. Requires an independently pinned review, original calibration receipts, unchanged environment and later complete candidate evidence. No production qualification, DNS or scheduler changes."
+}
