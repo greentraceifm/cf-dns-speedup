@@ -28,6 +28,23 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_skip_preserves_original_expiry_only(self):
+        prior = dict(ip=IP, start=NOW-18000, floor=4)
+        rows = [dict(ip=IP, epoch=NOW-18000)]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            entry = dict(ip=IP, start=NOW, cycle="cycle", source="inventory")
+            (root / f"attempt-{NOW//1800}.json").write_text(json.dumps(entry))
+            for status, reserved, expected in (("busy", False, 1), ("budget", False, 1),
+                                               ("busy", True, 0), ("transfer_failed", False, 0)):
+                report = dict(entry, mode="isolated", production_samples=0, status=status,
+                              reservation_seen=reserved, drill_rc=1, complete_legs=0)
+                (root / f"result-{NOW//1800}.json").write_text(json.dumps(report))
+                attempts = [prior, *rot.previous_runs(root, NOW)]
+                self.assertFalse(rot.queue(rows, attempts, NOW, dynamic=True))
+                self.assertEqual(len(rot.shortlist(rows, SLOTS, attempts, NOW)["candidates"]), expected)
+                self.assertFalse(rot.shortlist(rows, SLOTS, attempts, NOW+3600)["candidates"])
+
     def test_shortlist(self):
         addresses = [IP, OLD] + [f"104.17.1.{i}" for i in range(1, 7)]
         rows = [dict(ip=ip, epoch=NOW-60) for ip in addresses]

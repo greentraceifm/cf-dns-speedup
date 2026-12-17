@@ -101,6 +101,11 @@ def previous_runs(state, now):
             if report["status"] == "cleanup_failed":
                 raise ValueError("unresolved cleanup")
             attempt["status"] = report["status"]
+            # A confirmed pre-reservation skip consumes the interval, not the old sample.
+            if (report["status"] in ("busy", "budget") and report.get("reservation_seen") is False
+                    and report.get("drill_rc") in (1, 75) and report.get("complete_legs") == 0
+                    and "observed_bytes" not in report and "samples" not in report):
+                attempt["untested"] = True
             if (mode == "isolated" and report["status"] == "transfer_failed"
                     and report.get("failed_leg") == 1 and report.get("role") == "incumbent"
                     and report.get("complete_legs") == 0 and report.get("observed_legs") == 1):
