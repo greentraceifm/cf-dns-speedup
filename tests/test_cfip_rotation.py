@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_rotation as rot
+import cfip_calibration as cal
 
 NOW = 1797146359
 IP = "104.17.153.207"
@@ -129,6 +130,16 @@ class Rotation(unittest.TestCase):
         self.assertEqual(success["status"], "calibration_complete")
         self.assertEqual(success["environment"]["profile"], "f"*64)
         self.assertEqual(success["observed_bytes"], 83886080)
+        success.update(equivalence_reviewed=False, production_samples=0)
+        draft = cal.review_input([success], NOW+40)
+        self.assertEqual(draft["count"], 2)
+        self.assertEqual(draft["pairs"][1]["live"]["start"], NOW+30)
+        self.assertEqual(cal.evaluate(draft["pairs"], success["environment"],
+                                      success["environment"], NOW+40)["status"], "BLOCKED")
+        with self.assertRaises(ValueError):
+            cal.review_input([success, success], NOW+40)
+        with self.assertRaises(ValueError):
+            cal.review_input([dict(success, incumbent=IP)], NOW+40)
         rejected = report.copy()
         rot.record_response(rejected, "\n".join(lines).replace("continuous=1", "continuous=0").encode(), NOW+40)
         self.assertEqual(rejected["role"], "production")

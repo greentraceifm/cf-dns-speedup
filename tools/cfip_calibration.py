@@ -11,6 +11,49 @@ import sys
 from cfip_v2_shadow import BODY
 
 
+def review_input(records: list[dict], now: int) -> dict:
+    """Convert complete ABBA receipts to pending review pairs without attesting their source."""
+    pairs = []
+    seen = set()
+    profile = None
+    previous = 0
+    for report in sorted(records, key=lambda r: r["start"]):
+        if report["status"] != "calibration_complete":
+            continue
+        env = report["environment"]
+        digest = report["response_sha256"]
+        rows = report["samples"]
+        if (report["mode"] != "calibration" or report["equivalence_reviewed"] is not False
+                or report["production_samples"] != 0 or report["drill_rc"] != 0
+                or not re.fullmatch("[a-f0-9]{64}", digest) or digest in seen
+                or env["executor"] != report["executor"] or profile is not None and profile != env
+                or not 0 <= report["end"]-report["start"] <= 350 or report["end"] > now
+                or [r["role"] for r in rows] != ["production", "incumbent", "incumbent", "production"]):
+            raise ValueError("inconsistent calibration")
+        seen.add(digest)
+        profile = env
+        legs = []
+        for i, row in enumerate(rows):
+            epoch, seconds = row["epoch"], row["seconds"]
+            if (row["peer"] != report["incumbent"] or row["frames"] < 2
+                    or not 20971520 <= row["reply_bytes"] <= 26214400
+                    or row["received"] != 20971520 or row["http"] != 200 or row["sha256"] != BODY
+                    or not 0 < seconds <= 35 or not 0 <= now-epoch < 7*86400
+                    or epoch < max(previous, report["start"]-5) or epoch+seconds > report["end"]+5):
+                raise ValueError("invalid leg")
+            previous = epoch+seconds
+            legs.append(dict(observation=f"{digest}:{i}", peer=row["peer"], start=epoch,
+                             role="production" if i in (0, 3) else "isolated", seconds=seconds,
+                             http=200, bytes=row["received"], sha256=BODY, unique=False))
+        for live, shadow in ((0, 1), (3, 2)):
+            first, last = sorted((legs[live], legs[shadow]), key=lambda r: r["start"])
+            if last["start"] + last["seconds"] - first["start"] > 120:
+                raise ValueError("pair window")
+            pairs.append(dict(active_ip=report["incumbent"], profile=env["profile"], environment=env,
+                              equivalence_reviewed=False, live=legs[live], shadow=legs[shadow]))
+    return dict(status="PENDING", pairs=pairs, count=len(pairs), production_samples=0, apply=False)
+
+
 def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
     result = dict(status="BLOCKED", apply=False, production_samples=0)
     keys = {"passwall", "xray", "binary", "profile", "executor", "dependencies"}
@@ -65,9 +108,11 @@ def evaluate(pairs: list, expected: dict, current: dict, now: int) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("report", type=Path)
+    parser.add_argument("--receipts", action="store_true", help="prepare unreviewed ABBA receipts")
     args = parser.parse_args()
     try:
-        report = evaluate(**json.loads(args.report.read_text("utf8")))
+        payload = json.loads(args.report.read_text("utf8"))
+        report = review_input(**payload) if args.receipts else evaluate(**payload)
     except (TypeError, KeyError, OSError, ValueError, OverflowError, AttributeError):
         sys.exit("BLOCKED invalid calibration report")
     print(json.dumps(report))
