@@ -14,6 +14,8 @@ table() {
   printf '4: 010200C0:C352 010200C0:01BB 08 - - - - - 98\n'
 }
 drill_timeout() { table; }
+edge_baseline=""
+cfip_edge_snapshot() { printf '%s' "${observed_idle:-}"; }
 drill_stat() { proc_birth=$generation_seen proc_state=S; }
 cfip_owns_sockets() { [[ $* == '200 71' || $* == "100 72 $inode" ]]; }
 inode=73 pid=100 curl_pid=200 generation_seen=42 birth=42 curl_birth=42
@@ -42,4 +44,27 @@ if table | sed '/^2:/d' | check; then fail inbound; fi
 if table | sed 's/010200C0:01BB/4B221568:01BB/' | check; then fail competing; fi
 if table | sed 's/ 73$/ 72/' | check; then fail duplicate; fi
 table | sed 's/0100007F:/0000000000000000FFFF00000100007F:/g' | check || fail tcp6
+with_idle() {
+  table
+  printf '5: 010200C0:C353 4B221568:01BB 01 - - - - - 74\n'
+}
+if with_idle | check; then fail competing_established; fi
+idle_rows() {
+  with_idle
+  printf 'ino: 74\n'
+  printf 'ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=104.21.34.75 sport=50003 dport=443 packets=2 bytes=150 src=104.21.34.75 dst=192.0.2.1 sport=443 dport=50003 packets=2 bytes=180\n'
+}
+snapshot() { cfip_edge_rows 4B221568:01BB 104.21.34.75 010200C0:C351; }
+edge_baseline=$(idle_rows | snapshot) || fail baseline
+[[ $edge_baseline == 'idle 010200C0:C353 74 bytes=150/bytes=180' ]] || fail idle
+with_idle | check || fail stable_idle
+if table | check; then fail lost_idle; fi
+if with_idle | sed 's/ 74$/ 75/' | check; then fail idle_reuse; fi
+if idle_rows | sed '/^ino:/d' | snapshot; then fail owner_missing; fi
+if idle_rows | sed '/^ipv4/d' | snapshot; then fail missing_counter; fi
+if idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | snapshot; then fail idle_close; fi
+observed_idle=$edge_baseline
+cfip_check_edge "${pair#* }" || fail consistent
+observed_idle=$(idle_rows | sed 's/bytes=180/bytes=181/' | snapshot)
+if cfip_check_edge "${pair#* }"; then fail idle_active; fi
 echo 'CFIP_OBSERVER_FIXTURES=PASS'

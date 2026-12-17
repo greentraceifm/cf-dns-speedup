@@ -519,16 +519,28 @@ drill_baseline() {
 # Require a quiet interval before charging an active group. This cannot
 # establish transfer attribution, which is checked separately on each leg.
 drill_quiet_window() {
-  local first snapshot final i current stable=0 last_change=frame
+  local first snapshot final i current stable=0 last_change=frame edge_before edge_after
   quiet_issue=counters
   first=$(drill_opens) || return 1
   quiet_issue=frame
   snapshot=$(drill_delta_frame "" 0 1 1) || return 1
+  if declare -F cfip_edge_snapshot >/dev/null; then
+    edge_before=$(cfip_edge_snapshot "$incumbent") || return 1
+  fi
   for i in 1 2 3 4 5 6; do
     drill_require_time 5
     sleep 1 || return 1
     quiet_issue=frame
     final=$(drill_delta_frame "" 0 1 1) || return 1
+    if [[ -n ${edge_before+x} ]]; then
+      edge_after=$(cfip_edge_snapshot "$incumbent") || return 1
+      if [[ $edge_before != "$edge_after" ]]; then
+        stable=0
+        last_change=socket_change
+        edge_before=$edge_after
+        continue
+      fi
+    fi
     quiet_issue=counters
     current=$(drill_opens) || return 1
     if [[ $snapshot != "$final" || $first != "$current" ]]; then
@@ -988,6 +1000,11 @@ if [[ -n $measure ]]; then
     if drill_budgeted; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
       drill_baseline
+      if [[ $port == 1070 ]]; then
+        edge_baseline=$(cfip_edge_snapshot "$incumbent") ||
+          die "production edge busy before transfer reason=frame"
+        saved_prior=$prior
+      fi
       if (( !attempted_legs )); then
         drill_reserve || die "shadow budget unavailable"
       fi
@@ -997,13 +1014,15 @@ if [[ -n $measure ]]; then
     delta=0; linked=0; prior=""; observed=""; corroboration=""; pending_pair=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
     byte_issue="" fast_polls=0
-    observer_id="" observer_trace="" observer_frames=0
+    observer_id="" observer_trace="" observer_frames=0 observer_issue=""
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent
       if [[ $port == 19171 ]]; then mode=isolated_fixed_candidate; expected=$candidate; fi
       byte_edge=$expected
       start_private
+    elif [[ $measure == --calibrate-active ]]; then
+      prior=$saved_prior delta=1
     else
       drill_baseline
     fi
@@ -1110,6 +1129,7 @@ if [[ -n $measure ]]; then
       fi
       if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
         if [[ $corroboration != *" byte_check=consistent "* ]]; then
+          if [[ -n $observer_issue ]]; then printf 'FLOW_REJECT=%s\n' "$observer_issue" >&2; fi
           printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${corroboration##* byte_issue=}" "$byte_frames" >&2
           die "calibration byte attribution rejected"
         fi

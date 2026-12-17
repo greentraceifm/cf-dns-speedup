@@ -91,8 +91,22 @@ class Qualification(unittest.TestCase):
             return q.receipt(self.intent, result)
         self.assertEqual(parse(lines)["level"], "L2")
         for bad in (lines[:2]+lines[3:], lines[:1]+lines[2:], lines[:-3]+lines[-2:],
+                    lines[:1]+[lines[1].replace("file_bytes=20971520", "file_bytes=1")]+lines[2:],
+                    lines[:1]+[lines[1].replace("5.000000", "5.000001")]+lines[2:],
+                    lines[:2]+[lines[3], lines[2]]+lines[4:], lines[:-3]+[lines[1]]+lines[-3:],
+                    [s.replace("5.000000", "10.000001").replace("MiBps=4.000", "MiBps=2.000")
+                     for s in lines],
                     lines[:2]+[lines[2].replace(OLD, IP)]+lines[3:]):
             self.assertEqual(parse(bad)["level"], "NONE")
+
+    def test_redacted_identity_failure(self):
+        for cause in ("owner", "reuse", "edge_activity", "socket", "process", "counter", "unexpected"):
+            raw = (f"FLOW_REJECT={cause}\nCAL_BYTE_REJECT=identity frames=1\n"
+                   "ERROR: calibration byte attribution rejected\nDRILL_RC=1")
+            result = dict(self.intent)
+            rot.record_response(result, raw.encode(), NOW)
+            self.assertEqual(result.get("identity_issue"), None if cause == "unexpected" else cause)
+            self.assertEqual(result["byte_issue"], "identity")
 
     def test_isolated_not_real(self):
         item = q.receipt(self.intent, self.result)

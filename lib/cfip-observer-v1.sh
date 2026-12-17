@@ -10,19 +10,72 @@ cfip_endpoint() {
   printf '%02X%02X%02X%02X:%04X' "$d" "$c" "$b" "$a" "$port"
 }
 
+cfip_edge_snapshot() {
+  # Only idle, already-owned dials may coexist with the measured dial.
+  # Keep tuple, inode and both counters in memory, never in the receipt.
+  local edge skip=""
+  edge=$(cfip_endpoint "$1:443") || return 1
+  if [[ -n ${2:-} ]]; then skip=$(cfip_endpoint "$2") || return 1; fi
+  drill_timeout 3 cat /proc/net/tcp /proc/net/tcp6 /proc/net/nf_conntrack \
+    /proc/"$pid"/fdinfo/[0-9]* 2>/dev/null |
+    cfip_edge_rows "$edge" "$1" "$skip"
+}
+
+cfip_edge_rows() {
+  awk -v e="$1" -v host="$2" -v skip="$3" '
+    $1=="sl" && $2=="local_address" {headers++; next}
+    $1=="ino:" {owners[$2]++; next}
+    $1=="ipv4" && $3=="tcp" && $8=="dst="host && $10=="dport=443" && $6=="ESTABLISHED" {
+      if (split(substr($7,5),ip,".")!=4 || $9!~/^sport=[0-9]+$/ ||
+          $13!="src="host || $14!="dst="substr($7,5) || $15!="sport=443" ||
+          $16!="dport="substr($9,7) || $12!~/^bytes=[0-9]+$/ || $18!~/^bytes=[0-9]+$/) next
+      l=sprintf("%02X%02X%02X%02X:%04X",ip[4],ip[3],ip[2],ip[1],substr($9,7))
+      hits[l]++; totals[l]=$12 "/" $18; next
+    }
+    $1~/^[0-9]+:$/ {
+      l=$2; r=$3
+      sub(/^0000000000000000FFFF0000/,"",l)
+      sub(/^0000000000000000FFFF0000/,"",r)
+      if(r!=e || $4=="06" || l==skip)next
+      if($4!="01" || $10!~/^[1-9][0-9]*$/ || seen[$10]++ || id[l] || ++n>512)bad=1
+      id[l]=$10
+    }
+    END {
+      if(headers!=2 || bad)exit 1
+      for(l in id) {
+        if(owners[id[l]]!=1 || hits[l]!=1)exit 1
+        print "idle",l,id[l],totals[l]
+      }
+    }' | LC_ALL=C sort
+}
+
+cfip_check_edge() {
+  local current
+  current=$(cfip_edge_snapshot "$byte_edge" "$1") || return 1
+  [[ ${edge_baseline+x} && $current == "$edge_baseline" ]]
+}
+
 cfip_socket_ids() {
   # /proc/net/tcp on VM36 is little endian. Cross-check the netstat owner
   # join with three distinct live socket inodes, including IPv4-mapped TCP6.
   local caller inlet dial edge
   caller=$(cfip_endpoint "$1") && inlet=$(cfip_endpoint "127.0.0.1:$2") &&
     dial=$(cfip_endpoint "$3") && edge=$(cfip_endpoint "$4:443") || return 1
-  awk -v c="$caller" -v i="$inlet" -v d="$dial" -v e="$edge" -v shared="$2" '
+  { if [[ $2 == 1070 && -n ${edge_baseline:-} ]]; then printf '%s\n' "$edge_baseline"; fi
+    cat; } | awk -v c="$caller" -v i="$inlet" -v d="$dial" -v e="$edge" -v shared="$2" '
+    $1=="idle" && !headers {
+      if(NF!=4 || $2==d || old[$2] || seen[$3]++)bad=1
+      old[$2]=$3; next
+    }
     $1=="sl" && $2=="local_address" {headers++; next}
     {
       l=$2; r=$3
       sub(/^0000000000000000FFFF0000/,"",l)
       sub(/^0000000000000000FFFF0000/,"",r)
-      if (shared==1070 && r==e && $4!="06" && (l!=d || $4!="01")) competing=1
+      if (shared==1070 && r==e && $4!="06" && (l!=d || $4!="01")) {
+        if(!(l in old) || $4!="01" || old[l]!=$10 || stable[l]++)competing=1
+        next
+      }
       if (l==c && r==i) k=1
       else if(l==i && r==c) k=2
       else if(l==d && r==e) k=3
@@ -31,6 +84,7 @@ cfip_socket_ids() {
       id[k]=$10
     }
     END {
+      for(l in old)if(stable[l]!=1)competing=1
       if(headers!=2 || competing || bad || !id[1] || !id[2] || !id[3]) exit 1
       print id[1],id[2],id[3]
     }'
@@ -54,17 +108,28 @@ cfip_observe_frame() {
   local pair=$1 size=$2 reply=$3 owner=$pid generation=$birth ids identity
   local client inbound outbound
   if [[ $port != 1070 ]]; then owner=$probe_pid generation=$probe_birth; fi
+  observer_issue=process
   drill_stat "$owner" && [[ $proc_birth == "$generation" && $proc_state != Z ]] || return 1
   drill_stat "$curl_pid" && [[ $proc_birth == "$curl_birth" && $proc_state != Z ]] || return 1
+  observer_issue=socket
   ids=$(drill_timeout 2 cat /proc/net/tcp /proc/net/tcp6 |
     cfip_socket_ids "${pair% *}" "$port" "${pair#* }" "$byte_edge") || return 1
   read -r client inbound outbound <<<"$ids"
+  observer_issue=owner
   cfip_owns_sockets "$curl_pid" "$client" && cfip_owns_sockets "$owner" "$inbound" "$outbound" || return 1
+  if [[ $port == 1070 ]]; then
+    observer_issue=edge_activity
+    cfip_check_edge "${pair#* }" || return 1
+  fi
+  observer_issue=process
   drill_stat "$owner" && [[ $proc_birth == "$generation" && $proc_state != Z ]] || return 1
   drill_stat "$curl_pid" && [[ $proc_birth == "$curl_birth" && $proc_state != Z ]] || return 1
   identity="$owner $generation $curl_pid $curl_birth $pair $ids"
+  observer_issue=reuse
   [[ -z $observer_id || $observer_id == "$identity" ]] || return 1
+  observer_issue=counter
   (( size >= last_size && reply >= last_reply && reply >= size )) || return 1
+  observer_issue=""
   observer_id=$identity
   if (( size > last_size && reply > last_reply )); then
     observer_frames=$((observer_frames+1))
@@ -77,6 +142,9 @@ cfip_observe_finish() {
   [[ -n $observer_id && $byte_pair == "127.0.0.1:$local_port "* &&
     ( $port != 1070 || $byte_pair == "$observed" ) ]] &&
     (( byte_valid && observer_frames >= 2 && observer_frames == byte_frames )) || return 1
+  if [[ $port == 1070 ]]; then
+    cfip_check_edge "${byte_pair#* }" || return 1
+  fi
   checksum=$(printf '%s\n' "$started $attempted_legs $port $byte_edge $observer_id $observer_trace" |
     sha256sum) || return 1
   printf 'CFIP_FLOW_V1=%d %s %d %s\n' "$attempted_legs" "$byte_edge" "$observer_frames" "${checksum%% *}"

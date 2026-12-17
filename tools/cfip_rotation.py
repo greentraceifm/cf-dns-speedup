@@ -313,7 +313,9 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
             raise ReceiptError("rate", leg, role)
         if int(proof[1]) < 2 or not 20971520 <= int(proof[2]) <= 26214400:
             raise ReceiptError("byte_range", leg, role)
-        last_end = epoch + int(elapsed)
+        # Use the same end time as the immutable ledger and calibration review.
+        # Reject uncertain ordering here, before publishing a successful terminal.
+        last_end = epoch + elapsed
         samples.append(dict(epoch=epoch, role=role, peer=expected, seconds=elapsed, MiBps=speed,
                             http=200, received=20971520, sha256=shadow.BODY, frames=int(proof[1]),
                             reply_bytes=int(proof[2])))
@@ -479,12 +481,16 @@ def record_response(result, raw, end):
         for issue in ("production peer", "isolated peer", "byte attribution", "environment", "flow identity"):
             if any(line.endswith(f"calibration {issue} rejected") for line in lines):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")
-        if calibration and result["reason"] == "calibration_byte_attribution":
+        if result["reason"] == "calibration_byte_attribution":
             codes = [s for s in lines if s.startswith("CAL_BYTE_REJECT=")]
             if len(codes) == 1 and (match := re.fullmatch(
                     r"CAL_BYTE_REJECT=(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size|identity) "
                     r"frames=([0-9]{1,5})", codes[0])):
                 result.update(byte_issue=match[1], byte_frames=int(match[2]))
+                causes = [s for s in lines if s.startswith("FLOW_REJECT=")]
+                if (match[1] == "identity" and len(causes) == 1 and
+                        re.fullmatch(r"FLOW_REJECT=(process|socket|owner|edge_activity|reuse|counter)", causes[0])):
+                    result["identity_issue"] = causes[0].split("=")[1]
             result.update(frame_counts(lines))
         if calibration and result["reason"] == "calibration_production_peer":
             codes = [s for s in lines if s.startswith("CAL_PEER_REJECT=")]
@@ -498,6 +504,28 @@ def record_response(result, raw, end):
         samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
                         calibration=calibration, failed=failure.get("failed_leg", 0), renewal=renewal)
         if result.get("observer_version") == 1:
+            events = [s for s in lines if s.startswith(("leg=", "sample=", "CFIP_FLOW_V1=", "INCUMBENT_FAILED="))]
+            count = 3 if failure.get("failed_leg") == 1 else len(order)
+            for leg in range(1, count+1):
+                if not events:
+                    raise ReceiptError("missing_transfer")
+                transfer = events.pop(0)
+                if failure.get("failed_leg") == leg:
+                    if not events or events.pop(0) != f"INCUMBENT_FAILED={leg}":
+                        raise ReceiptError("fallback_order")
+                    continue
+                if (len(events) < 2 or not events[0].startswith(f"CFIP_FLOW_V1={leg} ")
+                        or not events[1].startswith("sample=")):
+                    raise ReceiptError("transfer_order")
+                role = order[leg-1]
+                mode = "production_socks_1070" if role == "production" else "isolated_fixed_"+role
+                timing = re.match(rf"leg={leg} mode={mode} transfer=complete rc=0 http=200 "
+                                  r"bytes=20971520 file_bytes=20971520 elapsed=(\d{1,2}\.\d{6}) ", transfer)
+                if not timing or f" elapsed={timing[1]} " not in events[1]:
+                    raise ReceiptError("transfer_evidence")
+                del events[:2]
+            if events:
+                raise ReceiptError("extra_transfer")
             if not fallback and (result.get("observed_legs") != len(samples)
                                  or result.get("observed_bytes") != len(samples)*20971520):
                 raise ReceiptError("transfer_count")
