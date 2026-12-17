@@ -77,6 +77,7 @@ class LabOrigin(http.server.ThreadingHTTPServer):
         self.arrival_lock = threading.Lock()
         self.body_gates = {}
         self.fixed_gate = None
+        self.midpoint = None
         self.handler_failed = threading.Event()
 
     def received(self, request):
@@ -120,7 +121,15 @@ class Origin(http.server.BaseHTTPRequestHandler):
         gate = self.server.fixed_gate if fixed else self.server.body_gates.get(request)
         if gate is not None and not gate.wait(timeout=30):
             return
-        self.wfile.write(memoryview(OBJECT)[len(CHUNK):])
+        offset = len(CHUNK)
+        if fixed and self.server.midpoint is not None:
+            middle, finish = self.server.midpoint
+            self.wfile.write(memoryview(OBJECT)[offset:len(OBJECT)//2])
+            middle.wait()
+            if not finish.wait(timeout=25):
+                return
+            offset = len(OBJECT)//2
+        self.wfile.write(memoryview(OBJECT)[offset:])
 
     def log_message(self, *_):
         pass
@@ -697,7 +706,8 @@ def assert_closed(port):
         pass
 
 
-def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False, split=False):
+def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False,
+                 split=False, observer=None):
     lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
     if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
         raise AssertionError("fixed-target window started with a busy lane")
@@ -723,6 +733,16 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
     ingress = {}
     ready = threading.Barrier(len(ports) + 1, timeout=10)
     release = origin.fixed_gate = threading.Event()
+    if observer:
+        middle = threading.Barrier(len(ports)+1, timeout=12)
+        finish = threading.Event()
+        origin.midpoint = middle, finish
+        generation = tcp_stamp(pid).generation
+        profile = hashlib.sha256((directory / "client.json").read_bytes()).hexdigest()
+        task = uuid.uuid4().hex
+
+        def binding(index, proof):
+            return observer.Binding(f"{task}:{index}", profile, proof.session, generation, proof.ingress, proof.dial)
 
     def first_block(index, connection):
         ingress[index] = connection
@@ -753,6 +773,14 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                     raise AssertionError("wrong simultaneous fixed-target dial count")
             access, info = read_window()
             live = proofs(access, info, ports)
+            if observer:
+                first = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in live.items()}
+                release.set()
+                middle.wait()
+                short_ordinary_connection()
+                second = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in live.items()}
+                if not all(second[i].opens > f.opens for i, f in first.items()):
+                    raise EvidenceError("unrelated connection was not exercised")
             if mutations:
                 a, b = live.values()
                 args = (a.lane, a.ingress, target, (NORMAL, UPSTREAM_PORT), access, info, sockets)
@@ -780,6 +808,9 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 must_reject(fixed_peer_evidence, *args[:6], sockets - {(a.ingress[1], a.ingress[0])})
         finally:
             release.set()
+            if observer:
+                finish.set()
+                origin.midpoint = None
             receipts = [future.result() for future in futures]
             origin.fixed_gate = None
     all_ports = list(ports)
@@ -791,6 +822,12 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
     final = proofs(*read_window(), all_ports)
     if final != {i: proof for i, proof in live.items() if ports[i] != late_port}:
         raise EvidenceError("fixed-target proof changed before window close")
+    if observer:
+        for i, proof in final.items():
+            verdict = observer.verify(binding(i, live[i]), binding(i, proof), [first[i], second[i]], edges[i],
+                                      http=200, received=len(OBJECT), digest=OBJECT_SHA, expected=OBJECT_SHA)
+            if verdict["status"] != "LAB_ONLY" or verdict["production_samples"] != 0:
+                raise EvidenceError("unexpected lab qualification")
 
     # Independent truth, consulted only after the local verdicts. The origin
     # mints the receipt in its response; all callers sent identical GET bytes.
@@ -933,6 +970,8 @@ def exercise_transport(transport):
 
         exercise_normal()
         if transport == "ws":
+            import cfip_flow_v2
+
             a, b = [lane.listener[1] for lane in FIXED_LANES]
             secrets = {port: uuid.uuid4().hex for port in (a, b)}
             pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
@@ -944,7 +983,8 @@ def exercise_transport(transport):
             for extra, late in (([], None), ([a], None), ([b], None), ([], a)):
                 ports = [ORDINARY_PORT, a, b, ORDINARY_PORT] + extra
                 ok, unknown = fixed_window(pid, server_pids[NORMAL], d, origin, secrets, ports,
-                                           late_port=late, mutations=not extra and late is None)
+                                           late_port=late, mutations=not extra and late is None,
+                                           observer=cfip_flow_v2)
                 verified += ok
                 rejected += unknown
                 scenarios.append((ok, unknown))
@@ -952,6 +992,7 @@ def exercise_transport(transport):
                 raise AssertionError("unexpected fixed-window attribution counts")
             stop_fixed()
             print(f"fixed_target=ws+tls local_verified={verified} ambiguous_requests_rejected={rejected} "
+                  "observer=cfip.flow.v2 unrelated_open=observed "
                   "oracle_mismatches=0 crossed_claims_rejected=1 after_snapshot_extra_request_rejected=1")
         pid, stop_client = activate(CANDIDATE)
         check_test_auth()

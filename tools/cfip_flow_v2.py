@@ -1,0 +1,113 @@
+"""Session-scoped observation for the disconnected native Xray experiment."""
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+SCHEMA = "cfip.flow.v2"
+BODY = 20 * 1024**2
+Endpoint = tuple[str, int]
+Connection = tuple[Endpoint, Endpoint]
+
+
+@dataclass(frozen=True)
+class Socket:
+    inode: int
+    cookie: int
+    acked: int
+    received: int
+
+
+@dataclass(frozen=True)
+class Binding:
+    task: str
+    environment: str
+    session: str
+    generation: tuple[int, int]
+    ingress: Connection  # Caller -> listener
+    dial: Connection
+
+
+@dataclass(frozen=True)
+class Frame:
+    stamp: int
+    generation: tuple[int, int]
+    ingress: Socket
+    dial: Socket
+    opens: int
+
+
+def _lookup(connection: Connection) -> Socket:
+    args = [str(v) for endpoint in connection for v in endpoint]
+    proc = subprocess.run(["/lab/cfip-diag-v2", *args], timeout=2, capture_output=True)
+    if proc.returncode or not proc.stdout.endswith(b"\n") or len(proc.stdout) > 96:
+        raise ValueError("socket_unavailable")
+    return Socket(*map(int, proc.stdout.split()))
+
+
+def observe(binding: Binding, stamp) -> Frame:
+    """Check both owners around the exact inet_diag queries, including PID reuse."""
+    pid = binding.generation[0]
+
+    def owners() -> set[str]:
+        links = set()
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                links.add(os.readlink(fd))
+            except FileNotFoundError:
+                # An unrelated socket may close. Both required inodes must survive.
+                continue
+        return links
+
+    before = stamp(pid)
+    prior = owners()
+    ingress = _lookup(binding.ingress[::-1])
+    dial = _lookup(binding.dial)
+    present = owners() & prior
+    after = stamp(pid)
+    if (before.generation != binding.generation or after.generation != binding.generation
+            or any(f"socket:[{s.inode}]" not in present for s in (ingress, dial))):
+        raise ValueError("socket_owner")
+    return Frame(time.monotonic_ns(), after.generation, ingress, dial, after.active)
+
+
+def verify(start: Binding, end: Binding, frames: list[Frame], peer: Endpoint,
+           *, http: int, received: int, digest: str, expected: str) -> dict:
+    """Bindings must be independently resolved from the entire native log window.
+
+    No heuristic assignment from byte counts. No raw endpoints in the receipt.
+    """
+    if (start != end or not start.task or not start.session or not start.environment
+            or start.dial[1] != peer or start.ingress[0][0] != "127.0.0.1"
+            or start.ingress[1][0] != "127.0.0.1" or len(frames) < 2):
+        raise ValueError("attribution_unavailable")
+    if (http != 200 or received != BODY or len(expected) != 64 or digest != expected):
+        raise ValueError("incomplete_body")
+    for f in frames:
+        if (f.generation != start.generation or f.ingress.cookie == f.dial.cookie
+                or f.ingress.inode == f.dial.inode or type(f.stamp) is not int or f.stamp <= 0
+                or type(f.opens) is not int or f.opens < 0):
+            raise ValueError("identity")
+        for s in (f.ingress, f.dial):
+            if (not all(type(v) is int and 0 <= v < 2**64 for v in vars(s).values())
+                    or not s.inode or not 0 < s.cookie < 2**64-1):
+                raise ValueError("socket")
+    for a, b in zip(frames, frames[1:]):
+        if a.stamp >= b.stamp or a.opens > b.opens:
+            raise ValueError("clock_or_counter")
+        for left, right in ((a.ingress, b.ingress), (a.dial, b.dial)):
+            if (left.inode != right.inode or left.cookie != right.cookie
+                    or left.acked > right.acked or left.received > right.received):
+                raise ValueError("reused_or_reset")
+    first, last = frames[0], frames[-1]
+    progress = (last.ingress.acked-first.ingress.acked, last.dial.received-first.dial.received)
+    # First sample follows the first 64 KiB block. Second precedes final close.
+    if not all(0 < n <= BODY*5//4 for n in progress):
+        raise ValueError("no_progress")
+    encoded = json.dumps([vars(start), frames, digest], default=vars, sort_keys=True).encode("ascii")
+    return dict(schema=SCHEMA, status="LAB_ONLY", apply=False, production_samples=0,
+                flow_sha256=hashlib.sha256(encoded).hexdigest(), frames=len(frames),
+                opens_delta=last.opens-first.opens, ingress_progress=progress[0], dial_progress=progress[1])

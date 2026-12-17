@@ -15,6 +15,7 @@ jobs:
       - run: python3 -B tools/cfip_reconcile.py --registration-only
       - run: shellcheck tools/vm36-doctor.sh lib/shadow-budget-v1.sh
       - run: python3 -B tests/test_cfip_v3.py
+      - run: python3 -B tests/test_cfip_flow_v2.py
       - run: python3 -B tests/test_cfip_qualification.py
       - run: python3 -B tests/test_cfip_schedule.py
       - run: python3 -B tests/test_cfip_dispatch_audit.py

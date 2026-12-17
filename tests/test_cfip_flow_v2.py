@@ -1,0 +1,56 @@
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import cfip_flow_v2 as flow
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        self.edge = ("127.0.0.2", 24443)
+        self.binding = flow.Binding("task", "lab", "abc", (501, 1000),
+                                    (("127.0.0.1", 4000), ("127.0.0.1", 29080)),
+                                    (("127.0.0.1", 5000), self.edge))
+        self.first = flow.Frame(10, (501, 1000), flow.Socket(7, 31, 66000, 200),
+                                flow.Socket(8, 32, 500, 72000), 3)
+        self.last = flow.Frame(20, (501, 1000), flow.Socket(7, 31, 20972000, 200),
+                               flow.Socket(8, 32, 1100, 21024000), 89)
+
+    def verify(self, **changes):
+        data = dict(start=self.binding, end=self.binding, frames=[self.first, self.last], peer=self.edge,
+                    http=200, received=flow.BODY, digest="a"*64, expected="a"*64)
+        return flow.verify(**dict(data, **changes))
+
+    def test_other_connections_are_diagnostic_only(self):
+        proof = self.verify()
+        self.assertEqual((proof["schema"], proof["opens_delta"]), ("cfip.flow.v2", 86))
+        self.assertFalse(proof["apply"])
+        self.assertEqual(proof["production_samples"], 0)
+        self.assertNotIn("127.", str(proof))
+
+    def test_refuse_changed_binding_or_response(self):
+        for change in (dict(session="other"), dict(session=""), dict(environment="changed"),
+                       dict(task="B"), dict(generation=(501, 1111)), dict(dial=self.binding.ingress)):
+            with self.assertRaises(ValueError):
+                self.verify(end=replace(self.binding, **change))
+        for invalid in (dict(peer=("127.0.0.3", 24443)), dict(http=204), dict(received=100),
+                        dict(digest="b"*64), dict(frames=[self.first])):
+            with self.assertRaises(ValueError):
+                self.verify(**invalid)
+
+    def test_reuse_process_restart_and_missing_counters(self):
+        for change in (dict(generation=(501, 2000)), dict(stamp=10), dict(opens=1),
+                       dict(dial=replace(self.last.dial, inode=9)),
+                       dict(dial=replace(self.last.dial, cookie=55)),
+                       dict(dial=replace(self.last.dial, received=72000)),
+                       dict(ingress=replace(self.last.ingress, received=100)),
+                       dict(ingress=replace(self.last.ingress, acked=66000)),
+                       dict(ingress=replace(self.last.ingress, cookie=0))):
+            with self.assertRaises(ValueError):
+                self.verify(frames=[self.first, replace(self.last, **change)])
+
+
+if __name__ == "__main__":
+    unittest.main()

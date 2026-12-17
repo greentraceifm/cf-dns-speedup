@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-016",
+  "reason": "Cross-check attributed Xray sessions against the Linux socket lifetime and byte progress under competing same-address traffic.",
+  "scope": ["tools", "lib", "isolated Xray fixture", "CI"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-xray-client-route.py", "tests/test-cfip-prereq.c", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the isolated experiment and CI mounts together. No live configuration, scheduler, executor or ledger migration.",
+  "pending": "Lab evidence only. Production attribution, current PassWall calibration and independent review remain mandatory."
+}
