@@ -624,6 +624,7 @@ drill_baseline() {
 drill_quiet_window() {
   local first snapshot final i current stable=0 last_change=frame edge_before edge_after changed
   local a b c d prev total_active=0 total_passive=0 scoped=0
+  unset quiet_edge
   quiet_issue=counters
   first=$(drill_opens) || return 1
   prev=$first
@@ -684,6 +685,7 @@ drill_quiet_window() {
       fi
       stable=$((stable+1))
       if (( stable == 3 )); then
+        if (( scoped )); then quiet_edge=$edge_after; fi
         if (( total_active || total_passive )); then
           printf 'CAL_PRE_OPENS=%d %d\n' "$total_active" "$total_passive"
         fi
@@ -693,6 +695,13 @@ drill_quiet_window() {
   done
   quiet_issue=$last_change
   return 1
+}
+
+# A successful window can go stale while netstat waits for two stable reads.
+# Bind the first reservation to the last quiet observation, including an empty set.
+drill_confirm_quiet_edge() {
+  [[ ${quiet_edge+x} && ${edge_baseline+x} ]] || return 1
+  cfip_compare_edge "$edge_baseline" "$quiet_edge"
 }
 
 # Retry only before reservation. A closing connection must disappear before a
@@ -1076,8 +1085,8 @@ if [[ $measure == --calibration-environment ]]; then
 fi
 if [[ $measure == --calibration-window || $measure == --calibrate-active ]]; then
   [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
-  drill_wait_quiet || die "production baseline busy before reservation reason=$quiet_issue"
   if [[ $measure == --calibration-window ]]; then
+    drill_wait_quiet || die "production baseline busy before reservation reason=$quiet_issue"
     drill_runtime_intact || die "production changed"
     echo 'CAL_WINDOW=quiet reserved=0 observed=0 qualified=0'
     exit 0
@@ -1185,6 +1194,9 @@ if [[ -n $measure ]]; then
     if (( incumbent_failed )) && [[ $port == 19170 ]]; then break; fi
     if drill_budgeted; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
+      if [[ $port == 1070 ]] && (( !attempted_legs )); then
+        drill_wait_quiet || die "production baseline busy before reservation reason=$quiet_issue"
+      fi
       unset scope_before
       if [[ $port == 1070 ]] && declare -F cfip_scope_snapshot >/dev/null; then
         scope_before=$(cfip_scope_snapshot) || unset scope_before
@@ -1197,6 +1209,9 @@ if [[ -n $measure ]]; then
           [[ ${scope_before+x} ]] && scope_check=$(cfip_scope_snapshot) && cfip_scope_compare "$scope_before" "$scope_check" ||
             die "production edge busy before transfer reason=frame"
           scope_before=$scope_check
+        fi
+        if (( !attempted_legs )); then
+          drill_confirm_quiet_edge || die "production edge busy before reservation reason=window_changed"
         fi
         saved_prior=$prior
       fi

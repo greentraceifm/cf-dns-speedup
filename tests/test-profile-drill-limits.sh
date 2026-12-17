@@ -173,6 +173,20 @@ drill_limits --measure-retest
     drill_opens() { echo "$((20+elapsed)) $((10+2*elapsed))"; }
     [[ $(drill_quiet_window) == 'CAL_PRE_OPENS=3 6' ]] || fail background_opens
     (
+      cfip_compare_edge() { [[ $1 == "$2" ]]; }
+      drill_quiet_window >/dev/null || fail missing_window
+      edge_baseline='idle local 74 bytes=1/bytes=1'
+      drill_confirm_quiet_edge || fail consistent_edge
+      edge_baseline='idle local 74 bytes=1/bytes=2'
+      if drill_confirm_quiet_edge; then fail resumed_traffic; fi
+      cfip_edge_snapshot() { :; }
+      drill_quiet_window >/dev/null || fail empty_window
+      edge_baseline=""
+      drill_confirm_quiet_edge || fail empty_edge
+      cfip_edge_snapshot() { return 1; }
+      if drill_quiet_window || drill_confirm_quiet_edge; then fail stale_quiet_edge; fi
+    )
+    (
       # Discard the first two increments and the jump at the transition.
       drill_opens() { echo "$((20+elapsed+90*(elapsed>=3))) $((10+2*elapsed+70*(elapsed>=3)))"; }
       cfip_edge_snapshot() { echo "idle local $((74+(elapsed>=3))) bytes=1/bytes=1"; }

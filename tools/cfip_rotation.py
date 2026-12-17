@@ -555,6 +555,8 @@ def busy_reason(lines: list[str]) -> str:
                           r"(frame|socket_change|tcp_change|counters|edge_change|edge_activity)$", line)
         if match:
             return match[1]
+        if line.endswith("production edge busy before reservation reason=window_changed"):
+            return "window_changed"
         if line == "health monitor busy":
             return "health_lock"
         if line.endswith("project busy or unexpected lock"):

@@ -164,19 +164,24 @@ cfip_edge_rows() {
     }' | LC_ALL=C sort
 }
 
-cfip_check_edge() {
-  local current reason=activity
-  current=$(cfip_edge_snapshot "$byte_edge" "$1") || return 1
-  [[ ${edge_baseline+x} ]] || { echo EDGE_REJECT=snapshot >&2; return 1; }
-  if [[ $current != "$edge_baseline" ]]; then
-    if [[ $(cut -d' ' -f1-2 <<<"$current") != "$(cut -d' ' -f1-2 <<<"$edge_baseline")" ]]; then
+cfip_compare_edge() {
+  local current=$1 baseline=$2 reason=activity
+  if [[ $current != "$baseline" ]]; then
+    if [[ $(cut -d' ' -f1-2 <<<"$current") != "$(cut -d' ' -f1-2 <<<"$baseline")" ]]; then
       reason=competing
-    elif [[ $(cut -d' ' -f1-3 <<<"$current") != "$(cut -d' ' -f1-3 <<<"$edge_baseline")" ]]; then
+    elif [[ $(cut -d' ' -f1-3 <<<"$current") != "$(cut -d' ' -f1-3 <<<"$baseline")" ]]; then
       reason=reuse
     fi
     echo "EDGE_REJECT=$reason" >&2
     return 1
   fi
+}
+
+cfip_check_edge() {
+  local current
+  current=$(cfip_edge_snapshot "$byte_edge" "$1") || return 1
+  [[ ${edge_baseline+x} ]] || { echo EDGE_REJECT=snapshot >&2; return 1; }
+  cfip_compare_edge "$current" "$edge_baseline"
 }
 
 cfip_candidate_clear() {

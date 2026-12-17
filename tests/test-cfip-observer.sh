@@ -169,6 +169,11 @@ idle_rows | sed 's/ 01 - - - - - 74/ 02 - - - - - 74/' | reject_snapshot opening
 idle_rows | sed '/^AFTER/,$s/ 01 - - - - - 74/ 06 - - - - - 0/' | reject_snapshot closing
 idle_rows | sed '/^AFTER/,$s/ 01 - - - - - 74/ 01/' | reject_snapshot snapshot
 observed_idle=$edge_baseline
+cfip_compare_edge "" "" || fail empty_quiet_edge
+for change in "activity:${edge_baseline%180}181" "reuse:${edge_baseline/ 74 / 75 }" "competing:"; do
+  if message=$(cfip_compare_edge "${change#*:}" "$edge_baseline" 2>&1); then fail precharge_change; fi
+  [[ $message == "EDGE_REJECT=${change%%:*}" ]] || fail precharge_reason
+done
 cfip_check_edge "${pair#* }" || fail consistent
 observed_idle=$(idle_rows | sed 's/bytes=180/bytes=181/' | snapshot)
 if cfip_check_edge "${pair#* }"; then fail idle_reply_active; fi
