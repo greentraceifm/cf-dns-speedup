@@ -1,5 +1,13 @@
 # V3 运行及对账
 
+## V3.2 五槽直连观察
+
+`python -B tools/cfip_health_release.py FULL_SHA` 只在 VM36 临时目录复核四文件和五个 HEAD。首次安装增加 `--install`，校验制品登记、Git 树及两项 CI。安装前基线为目标目录、服务和临时状态均不存在，冲突时退出。首次启动后独立核对清单、进程、至少两次连续记录再启用开机启动。
+
+`/etc/init.d/cfip-health` 独立运行。每分钟检查五槽三路解析和固定 HTTPS 目标，超时上限 52 秒。`/tmp/cfip-health/latest` 记录最近一轮，每槽为结果及尝试数。`history` 与 `previous` 各约 1 MiB，状态切换写系统日志。读数超过 120 秒视为未知。`check_monitor` 查监测器及 DNS，`verify_forwarding` 复核真实转发，`check_shared_upstream` 查共享出口。均无换槽权限。
+
+撤回前核对 `/etc/init.d/cfip-health` 链接目标及 `/root/cfip-health/manifest` 摘要。仅对本服务执行 `disable`、`stop`，确认进程退出，再归档本次安装文件与回执。若安装中断，先检查文件归属，不覆盖同名目录。无需重载 PassWall、Xray 或同步任务。
+
 开发机执行 `python -B tools/cfip_doctor.py dev`。Linux 使用 `ci` 或 `sidecar`，VM36 运行 `sh tools/vm36-doctor.sh`。检查只反映所列依赖的可用性，发布仍需独立核实安装摘要、生产状态及恢复能力。
 
 ## 预算及校准
