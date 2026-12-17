@@ -156,6 +156,28 @@ class Qualification(unittest.TestCase):
         self.assertFalse(out["production_authorized"])
         self.assertFalse(out["apply"])
 
+    def test_candidate_reasons_and_expiry(self):
+        def candidate(*rows, **opts):
+            return self.compare(rows, **opts)["candidates"][0]
+        self.assertEqual(candidate()["gaps"], ["environment_unchecked", "review_missing", "unmeasured"])
+        old = q.receipt(*fixture(NOW-q.TTL))
+        self.assertIn("expired", candidate(old, current=ENV)["gaps"])
+        fresh = q.receipt(*fixture(NOW-3600))
+        changed = q.receipt(*fixture(calibration=True))
+        changed["environment"]["binary"] = "a"*64
+        self.assertIn("environment_changed", candidate(fresh, changed, current=ENV)["gaps"])
+        failure = q.receipt(self.intent, dict(self.result, status="rejected", reason="untrusted-text"))
+        detail = candidate(fresh, failure, current=ENV)
+        self.assertIn("test_failed", detail["gaps"])
+        self.assertNotIn("untrusted-text", json.dumps(detail))
+        self.assertIsNone(detail["l2_expires"])
+        detail = candidate(fresh, dict(failure, untested=True), current=ENV)
+        self.assertEqual(detail["l2_expires"], fresh["expires"])
+        self.assertTrue(detail["isolated"])
+        self.assertFalse(detail["reviewed_sample"])
+        self.assertIsNone(detail["reviewed_until"])
+        self.assertIn("measurement_below_floor", detail["replay"][0]["gaps"])
+
     def test_quiet_window_receipts(self):
         prefix = ["EDGE_REJECT=activity", "CAL_RETRY=1 frame", "CAL_TRANSIENT=closing",
                   "CAL_SCOPE=edge:0 inlet:1 other:1",
@@ -331,6 +353,11 @@ class Qualification(unittest.TestCase):
                            review_pin=q.inv.digest(q.inv.encode(review)))
         self.assertEqual(out["reviewed_samples"], 1)
         self.assertEqual(out["replay"][1]["reviewed_stable"], 1)
+        detail = out["candidates"][0]
+        self.assertTrue(detail["reviewed_sample"])
+        self.assertEqual(detail["reviewed_until"], review["expires"])
+        self.assertEqual(detail["gaps"], [])
+        self.assertEqual(detail["replay"][1]["gaps"], [])
         self.assertFalse(out["production_authorized"])
         self.assertFalse(out["apply"])
 
@@ -341,6 +368,8 @@ class Qualification(unittest.TestCase):
             out = self.compare(records+[item], reviewed=review, current=ENV,
                                review_pin=q.inv.digest(q.inv.encode(review)))
             self.assertEqual(out["reviewed_samples"], 0)
+            self.assertIn("renewal_only" if "renewal" in args else "before_review", out["candidates"][0]["gaps"])
+            self.assertIsNone(out["candidates"][0]["reviewed_until"])
 
     def test_targeted_cross_day_is_a_separate_replay(self):
         records, review = self.reviewed_fixture()
@@ -353,6 +382,8 @@ class Qualification(unittest.TestCase):
         row = out["replay"][1]
         self.assertEqual((row["inventory_stable"], row["reviewed_stable"]), (0, 0))
         self.assertEqual((row["targeted_only"], row["targeted_replay"]), (1, 1))
+        self.assertTrue(out["candidates"][0]["replay"][1]["targeted_only"])
+        self.assertEqual(out["candidates"][0]["replay"][1]["gaps"], [])
         self.assertFalse(out["production_authorized"] or out["apply"])
         self.assertEqual(self.compare([previous, latest])["replay"][1]["targeted_replay"], 0)
         failed = dict(previous, start=NOW-40000, expires=NOW-40000+q.TTL,
@@ -369,6 +400,18 @@ class Qualification(unittest.TestCase):
         self.assertEqual((row["reviewed_stable"], row["targeted_only"], row["targeted_replay"]), (1, 0, 1))
         self.retained[0].update(days=1, expires=NOW+90000)
         self.assertEqual(self.compare(records+[previous, latest], **opts)["replay"][1]["targeted_replay"], 0)
+
+    def test_candidate_counts_match_all_thresholds(self):
+        records, review = self.reviewed_fixture()
+        self.retained[0]["expires"] = NOW+30
+        self.retained.append(dict(ip="104.17.153.208", days=1, success=.5, minimum=3.5, expires=NOW+120))
+        out = self.compare(records+[q.receipt(*fixture())], reviewed=review, current=ENV,
+                           review_pin=q.inv.digest(q.inv.encode(review)))
+        self.assertEqual(out["candidates"][0]["reviewed_until"], NOW+30)
+        for i, totals in enumerate(out["replay"]):
+            for field in totals.keys() - {"floor"}:
+                self.assertEqual(totals[field], sum(r["replay"][i][field] for r in out["candidates"]))
+        self.assertIn("screen_failure", out["candidates"][1]["replay"][2]["gaps"])
 
     def test_review_pin_expiry_environment_and_tamper(self):
         records, original = self.reviewed_fixture()

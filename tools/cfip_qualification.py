@@ -245,13 +245,16 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
             and r["ip"] not in slots.values()}
     if len(free) != len(retained) or type(legacy) is not int or legacy < 0:
         raise ValueError("invalid inventory")
-    approved = None
+    approved = review_deadline = None
     if (reviewed is None) != (review_pin is None) or (
             current is not None and not calibration.valid_environment(current)):
         raise ValueError("incomplete review or environment")
     if reviewed is not None:
         approved = verify_review(records, reviewed, current, now, review_pin)
-    seen, flows, latest = set(), set(), {}
+        review_deadline = min([reviewed["expires"]] + [
+            item["start"] + 7*shadow.DAY for item in records
+            if item["source_sha256"] in reviewed["calibration_receipts"]])
+    seen, flows, latest, observed = set(), set(), {}, {}
     pairs = current_pairs = 0
     environments, full_tests = {}, {}
     for item in sorted(records, key=lambda x: x["start"]):
@@ -275,10 +278,10 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
                 key = inv.digest(inv.encode(item["environment"]))
                 environments.setdefault(key, []).append(item)
             continue
-        if (now-item["start"] >= 5*shadow.DAY or item["ip"] not in free
-                or current is not None and "environment" in item and item["environment"] != current):
+        if now-item["start"] >= 5*shadow.DAY or item["ip"] not in free or item.get("untested"):
             continue
-        if item.get("untested"):
+        observed[item["ip"]] = item
+        if current is not None and "environment" in item and item["environment"] != current:
             continue
         latest[item["ip"]] = item
         # Never bridge a failed test, a partial group, or a change of path.
@@ -297,6 +300,41 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
         if ip in full_tests:
             l3[ip] = item["floor"]
 
+    def detail(ip: str) -> dict:
+        row = free[ip]
+        item = observed.get(ip)
+        gaps = []
+        if current is None:
+            gaps.append("environment_unchecked")
+        if approved is None:
+            gaps.append("review_missing")
+        if item is None:
+            gaps.append("unmeasured")
+        elif item["level"] != "L2":
+            gaps.append("test_failed")
+        else:
+            if ip not in latest:
+                gaps.append("environment_changed")
+            if now >= item["expires"]:
+                gaps.append("expired")
+            if item["status"] != "isolated_complete":
+                gaps.append("renewal_only" if item["status"] == "renewed" else "candidate_only")
+            if approved is not None and (item["start"] <= approved or
+                                         any(s["epoch"] <= approved for s in item["samples"])):
+                gaps.append("before_review")
+            if any(s["peer"] != slots["auto"] for s in item["samples"] if s["role"] == "incumbent"):
+                gaps.append("incumbent_changed")
+        # Report historical deadlines separately from the replay's earliest cutoff.
+        return dict(ip=ip, inventory_expires=row["expires"], minimum_MiBps=row["minimum"],
+                    days=row["days"], success=row["success"], last_start=item and item["start"],
+                    last_floor_MiBps=item and item.get("floor"),
+                    l2_expires=item["expires"] if item and item["level"] == "L2" else None,
+                    isolated=ip in l2, reviewed_sample=ip in l3, gaps=gaps, replay=[],
+                    reviewed_until=min(row["expires"], item["expires"], review_deadline)
+                    if ip in l3 else None)
+
+    details = {ip: detail(ip) for ip in free}
+
     def threshold(floor: float) -> dict:
         screened = {ip for ip, row in free.items() if row["minimum"] >= floor}
         baseline = {ip for ip in screened if free[ip]["days"] >= 2 and free[ip]["success"] == 1}
@@ -313,17 +351,34 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
                     and valid[-1]["start"] - valid[0]["start"] >= TTL
                     and (valid[0]["end"]+28800)//shadow.DAY < (valid[-1]["start"]+28800)//shadow.DAY):
                 targeted.add(ip)
+        stable = recent & baseline
+        for ip, candidate in details.items():
+            gaps = []
+            if ip not in screened:
+                gaps.append("screen_below_floor")
+            if free[ip]["success"] != 1:
+                gaps.append("screen_failure")
+            if free[ip]["days"] < 2 and ip not in targeted:
+                gaps.append("cross_day_missing")
+            speed = candidate["last_floor_MiBps"]
+            if speed is not None and speed < floor:
+                gaps.append("measurement_below_floor")
+            candidate["replay"].append(dict(floor=floor, screened=ip in screened,
+                                             inventory_stable=ip in baseline, reviewed_stable=ip in stable,
+                                             targeted_only=ip in targeted and ip not in stable,
+                                             targeted_replay=ip in stable or ip in targeted, gaps=gaps))
         return dict(floor=floor, screened=len(screened), inventory_stable=len(baseline),
-                    reviewed_stable=len(recent & baseline), targeted_only=len(targeted - baseline),
-                    targeted_replay=len((recent & baseline) | targeted))
+                    reviewed_stable=len(stable), targeted_only=len(targeted - baseline),
+                    targeted_replay=len(stable | targeted))
 
+    replay = [threshold(f) for f in (6.5, 4.0, 3.5, 2.0)]
     return dict(schema=SCHEMA, legacy=legacy, isolated=len(l2), pending_pairs=pairs,
                 current_pairs=current_pairs if current is not None else None,
                 review_checked=approved is not None,
                 renewal_followup=renewal_followup(records, now, current),
                 calibration=[calibration_metrics(key, group) for key, group in environments.items()],
                 reviewed_samples=len(l3), production_authorized=False, apply=False,
-                replay=[threshold(f) for f in (6.5, 4.0, 3.5, 2.0)])
+                replay=replay, candidates=list(details.values()))
 
 
 def calibration_metrics(key: str, group: list[dict]) -> dict:
