@@ -478,6 +478,9 @@ drill_delta_frame() {
       key=l SUBSEP r
       if($6!="ESTABLISHED") {
         transient++
+        if(r==edge)edge_transition++
+        else if(l=="127.0.0.1:1070")inlet_transition++
+        else other_transition++
         if($6=="SYN_SENT" && r==edge && !(key in old))opening++
         else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)closing++
       }
@@ -501,6 +504,7 @@ drill_delta_frame() {
         if(report && (n>1 || ni>1 || nc>1 || bad=="other_owner"))print "EDGE_REJECT=competing" > "/dev/stderr"
         if(report && (header!=1 || bad))printf "CAL_INVALID=%s\n",(header!=1 ? "header" : bad) > "/dev/stderr"
         if(report && transient)printf "CAL_TRANSIENT=%s\n", (opening ? "opening" : (closing ? "closing" : "other")) > "/dev/stderr"
+        if(report && transient)printf "CAL_SCOPE=edge:%d inlet:%d other:%d\n",edge_transition,inlet_transition,other_transition > "/dev/stderr"
         if(report)printf "ordinary_frame invalid=%d transient=%d unexpected=%d lost=%d outbound=%d caller=%d inbound=%d\n",
           (header!=1 || bad),transient,unexpected,lost,n,nc,ni > "/dev/stderr"
         exit 1
@@ -595,8 +599,10 @@ drill_wait_quiet() {
     limit=8
   fi
   for ((attempt=1; attempt<=limit; attempt++)); do
-    if (( attempt == limit )); then drill_quiet_window; return; fi
-    if drill_quiet_window 2>/dev/null; then return 0; fi
+    if drill_quiet_window; then return 0; fi
+    # Delimit rejected observations even when the deadline prevents a last pass.
+    printf 'CAL_RETRY=%d %s\n' "$attempt" "$quiet_issue" >&2
+    if (( attempt == limit )); then return 1; fi
     # A burst can change a complete frame as well as interrupt one. Retry
     # only before reservation, with fresh counters, tuples and edge owners.
     case "$quiet_issue" in

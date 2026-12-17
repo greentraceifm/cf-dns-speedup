@@ -127,6 +127,34 @@ class Qualification(unittest.TestCase):
         self.assertFalse(out["production_authorized"])
         self.assertFalse(out["apply"])
 
+    def test_quiet_window_receipts(self):
+        prefix = ["EDGE_REJECT=activity", "CAL_RETRY=1 frame", "CAL_TRANSIENT=closing",
+                  "CAL_SCOPE=edge:0 inlet:1 other:1",
+                  "ordinary_frame invalid=0 transient=2 unexpected=0 lost=0 outbound=0 caller=0 inbound=0",
+                  "CAL_RETRY=2 frame"]
+        busy = ["ERROR: production baseline busy before reservation reason=frame", "DRILL_RC=1"]
+        quiet = ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]
+        report = rot.window_result(prefix+busy)
+        self.assertEqual(report["transient_scope"], dict(edge=0, inlet=1, other=1))
+        self.assertEqual(report["rejected_windows"][0]["edge_issues"], ["activity"])
+        self.assertEqual(rot.window_result(prefix+quiet)["production_samples"], 0)
+        intent, _ = fixture(calibration=True)
+        rot.record_response(intent, "\n".join(prefix+busy).encode(), NOW)
+        self.assertEqual(intent["rejected_windows"], report["rejected_windows"])
+        self.assertEqual(intent["status"], "busy")
+        for invalid in (["CAL_RETRY=2 frame"], ["CAL_RETRY=1 counters"],
+                        ["CAL_SCOPE=edge:0 inlet:1 other:0", "CAL_RETRY=1 frame"],
+                        ["EDGE_REJECT=private", "CAL_RETRY=1 frame"],
+                        ["CALIBRATION_RESERVED=83886080", "CAL_RETRY=1 frame"],
+                        [f"CAL_RETRY={i} frame" for i in range(1, 9)]):
+            with self.assertRaises(ValueError):
+                rot.window_result(invalid+quiet)
+        result = dict(mode="calibration")
+        rot.record_response(result, b"CALIBRATION_RESERVED=83886080\nCAL_RETRY=1 frame\n"
+                                    b"cleanup incomplete\nDRILL_RC=1", NOW)
+        self.assertEqual(result["status"], "cleanup_failed")
+        self.assertEqual(result["reserved_bytes"], 83886080)
+
     def test_binding_and_complete_body(self):
         for key, value in (("task_id", "x"), ("mode", "x"), ("executor", "a"*64),
                            ("status", "renewed"), ("drill_rc", 1), ("environment", {})):

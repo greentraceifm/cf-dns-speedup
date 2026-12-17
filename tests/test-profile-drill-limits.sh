@@ -449,6 +449,15 @@ ${new/1002/1003}"
   )
   if drill_delta_frame "$before" 203 0 0 1; then fail wrong_pending_caller; fi
   ( table="${table/SYN_SENT/CLOSE_WAIT}"; if drill_delta_frame "$before" 202 0 0 1; then fail closing; fi )
+  (
+    table="${table/SYN_SENT/CLOSE_WAIT}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail closing_edge; fi
+    [[ $details == *"CAL_SCOPE=edge:1 inlet:0 other:0"* ]] || fail edge_scope
+    table="${table/1002 192.0.2.1/1002 192.0.2.2}"
+    table="${table/4000 ESTABLISHED 101/4000 CLOSE_WAIT 101}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail closing_elsewhere; fi
+    [[ $details == *"CAL_SCOPE=edge:0 inlet:1 other:1"* ]] || fail unrelated_scope
+  )
   ( table="$table"$'\n'"${new/1002/1003}"; if drill_delta_frame "$before" 202 0 0 1; then fail competing; fi )
   drill_counter_match '30 10' '32 11' || fail expected_opens
   for counts in '32 12' '33 11' '31 11' '32 10' '' 'bad'; do

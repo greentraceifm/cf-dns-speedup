@@ -425,7 +425,34 @@ def frame_counts(lines: list[str]) -> dict:
     pattern = "ordinary_frame " + " ".join(key + r"=([0-9]{1,6})" for key in fields)
     if len(frames) == 1 and (match := re.fullmatch(pattern, frames[0])):
         details["frame_counts"] = dict(zip(fields, map(int, match.groups())))
+        scope = [s for s in lines if s.startswith("CAL_SCOPE=")]
+        if len(scope) == 1 and (parts := re.fullmatch(
+                r"CAL_SCOPE=edge:([0-9]{1,6}) inlet:([0-9]{1,6}) other:([0-9]{1,6})", scope[0])):
+            counts = dict(zip(("edge", "inlet", "other"), map(int, parts.groups())))
+            if sum(counts.values()) == details["frame_counts"]["transient"]:
+                details["transient_scope"] = counts
     return details
+
+
+def quiet_history(lines: list[str]) -> tuple[list[dict], list[str]]:
+    """Consume only complete, bounded, pre-transfer diagnostic blocks."""
+    history = []
+    start = 0
+    for index, line in enumerate(lines):
+        if not line.startswith("CAL_RETRY="):
+            continue
+        match = re.fullmatch(r"CAL_RETRY=([1-8]) (frame|counters|tcp_change|socket_change|edge_change|edge_activity)", line)
+        block = lines[start:index]
+        details = frame_counts(block)
+        fields = {"EDGE_REJECT=": "edge_issues", "CAL_INVALID=": "invalid_frame",
+                  "CAL_TRANSIENT=": "transient_state", "CAL_SCOPE=": "transient_scope",
+                  "ordinary_frame ": "frame_counts"}
+        if (not match or int(match[1]) != len(history)+1 or len(block) > 10
+                or any(not any(row.startswith(p) and k in details for p, k in fields.items()) for row in block)):
+            raise ReceiptError("window_history")
+        history.append(dict(reason=match[2], **details))
+        start = index+1
+    return history, lines[start:]
 
 
 def busy_reason(lines: list[str]) -> str:
@@ -469,13 +496,19 @@ def current_environment(ip: str) -> dict:
 
 
 def window_result(lines: list[str]) -> dict:
-    lines = without_notice(lines)
+    history, lines = quiet_history(without_notice(lines))
+    extra = {"rejected_windows": history} if history else {}
     if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
-        return dict(status="plan", window="quiet", production_samples=0)
+        if len(history) >= 8 or any(item["reason"] == "counters" for item in history):
+            raise ReceiptError("window_history")
+        return dict(status="plan", window="quiet", production_samples=0, **extra)
     if (lines and lines[-1] in ("DRILL_RC=1", "DRILL_RC=75")
             and any("busy" in line for line in lines)):
+        if history:
+            extra.update({k: v for k, v in history[-1].items() if k != "reason"})
+        extra.update(frame_counts(lines))
         return dict(status="busy", window="busy", reason=busy_reason(lines),
-                    production_samples=0, **frame_counts(lines))
+                    production_samples=0, **extra)
     raise ValueError("unverified window")
 
 
@@ -499,6 +532,23 @@ def record_response(result, raw, end):
     result.update(drill_rc=rc, reservation_seen=f"{label}={amount}" in lines,
                   complete_legs=sum(line.startswith("sample=") for line in lines))
     if result["reservation_seen"]:
+        result.update(reserved_bytes=amount)
+    if calibration and any(line.startswith("CAL_RETRY=") for line in lines):
+        try:
+            history, rest = quiet_history(without_notice(lines))
+            if (rc == 0 or result["reservation_seen"]) and (
+                    len(history) >= 8 or any(item["reason"] == "counters" for item in history)):
+                raise ReceiptError("window_history")
+            result["rejected_windows"] = history
+            if not result["reservation_seen"]:
+                result.update({k: v for k, v in history[-1].items() if k != "reason"})
+            lines = rest
+        except ReceiptError:
+            result.update(reason="window_history")
+            if any("cleanup incomplete" in line for line in lines):
+                result.update(status="cleanup_failed")
+            return
+    if result["reservation_seen"]:
         transfers = [line for line in lines if line.startswith("leg=")]
         sizes = []
         for index, line in enumerate(transfers[:len(order)]):
@@ -509,7 +559,7 @@ def record_response(result, raw, end):
             if not counter or int(counter[1]) > 20971520:
                 break
             sizes.append(int(counter[1]))
-        result.update(reserved_bytes=amount, observed_bytes=sum(sizes), observed_legs=len(sizes))
+        result.update(observed_bytes=sum(sizes), observed_legs=len(sizes))
     fallback = any(s.startswith("INCUMBENT_FAILED=") for s in lines)
     for message, status in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
                             ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
