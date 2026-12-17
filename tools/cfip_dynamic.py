@@ -40,7 +40,19 @@ def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
     return data
 
 
-def compare_sidecar(inputs: dict, local: dict) -> dict:
+def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved: int) -> dict | None:
+    """Project today's next shared tick from frozen inputs. Never assume a budget reset."""
+    day = (now+28800)//cfip_schedule.DAY*cfip_schedule.DAY-28800
+    tick = next((day+h*3600+2400 for h in range(6, 22, 3) if day+h*3600+2400 > now), None)
+    if tick is None:
+        return None
+    # Rebuild from manifests: expiry, task IDs and renewal priority can all change.
+    due = snapshot(manifests, slots, tick, attempts)["queue"]
+    return dict(now=tick, active=slots["auto"], due=due, reserved=reserved,
+                last_start=max((a["start"] for a in attempts), default=0))
+
+
+def compare_sidecar(inputs: dict, local: dict, *, sampled_at: int | None = None) -> dict:
     """Ask .110 to evaluate the same frozen input in memory, without installing a scheduler."""
     code = Path(cfip_schedule.__file__).read_bytes()
     encoded = json.dumps(inputs, allow_nan=False, sort_keys=True).encode("ascii")
@@ -62,15 +74,16 @@ print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexd
 """)
     remote = json.loads(rotation.source._read_bytes(
         rotation.source.SIDECAR+"python3 -I -B -", payload=payload, timeout=30))
+    clock = inputs["now"] if sampled_at is None else sampled_at
     if (remote["sha256"] != digest or remote["dispatch"] != local or remote["coverage"] != coverage
             or local["apply"] is not False
-            or type(remote["epoch"]) is not int or abs(remote["epoch"]-inputs["now"]) > 90):
+            or type(remote["epoch"]) is not int or abs(remote["epoch"]-clock) > 90):
         raise ValueError("sidecar dispatch drift")
     proposals = local["choices"]
     old = proposals["windows"]["proposed"]
     new = proposals["sidecar"]["proposed"]
     return dict(schema="cfip.dispatch.audit.v1", runtime="MATCH", sha256=digest, epoch=remote["epoch"],
-                coverage_replay=coverage,
+                coverage_replay=coverage, projected=sampled_at is not None, tick=inputs["now"],
                 selection=("both_idle" if old is None and new is None else
                            "same_task" if old == new else "different"), apply=False)
 
@@ -113,6 +126,13 @@ cat "$f"
     data["dispatch"] = cfip_schedule.queues(**inputs)
     if sidecar:
         data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
+        forecast = common_tick(manifests, slots, attempts, now, reserved)
+        data["common_tick_projection"] = None
+        if forecast is not None:
+            planned = cfip_schedule.queues(**forecast)
+            comparison = compare_sidecar(forecast, planned, sampled_at=now)
+            data["common_tick_projection"] = dict(comparison, choices=planned["choices"],
+                                                  sampled_at=now, reserved_bytes=reserved)
     live = rotation.production_status()
     if current is not None:
         if rotation.current_environment(slots["auto"]) != current:

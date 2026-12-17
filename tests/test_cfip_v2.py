@@ -168,6 +168,20 @@ class TestV2(unittest.TestCase):
         self.assertEqual(dynamic.budget(80, 3)["renewal_gap_MiB"], 600)
         self.assertEqual(dynamic.budget(40, 3)["renewal_gap_MiB"], 0)
 
+    def test_shared_tick_recomputes_expiry_and_cooldown(self):
+        slots = {key: f"104.18.2.{n}" for n, key in enumerate(SLOTS, 1)}
+        day = (NOW+28800)//86400*86400-28800
+        tick = next(day+h*3600+2400 for h in range(6, 22, 3) if day+h*3600+2400 > NOW+1800)
+        history = [self.manifest([4])]
+        attempt = dict(ip=slots["auto"], mode="calibration", start=tick-1800)
+        projected = dynamic.common_tick(history, slots, [attempt], tick-1700, 1024)
+        self.assertEqual((projected["now"], projected["reserved"]), (tick, 1024))
+        self.assertEqual(projected["due"][0]["task_id"], f"l2:{tick//1800}:104.17.1.1")
+        attempt["start"] += 1
+        self.assertFalse(dynamic.common_tick(history, slots, [attempt], tick-1700, 0)["due"])
+        self.assertFalse(dynamic.common_tick(history, slots, [], tick+172800-1, 0)["due"])
+        self.assertIsNone(dynamic.common_tick(history, slots, [], day+22*3600, 0))
+
     def test_grades_and_cap(self):
         m = self.manifest([2, 3.5, 4, 6.5, 1.9])
         result = v2.pool([m], SLOTS, NOW)

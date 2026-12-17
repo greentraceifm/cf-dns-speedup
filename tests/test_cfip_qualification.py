@@ -466,6 +466,14 @@ class Qualification(unittest.TestCase):
             return json.dumps(dict(json.loads(response), epoch=now)).encode("ascii")
         with patch.object(rot.source, "_read_bytes", side_effect=simulate):
             self.assertEqual(dynamic.compare_sidecar(params, local)["selection"], "same_task")
+            future = dict(params, now=now+10800, due=[dict(due[0], task_id=f"l2:{(now+10800)//1800}:{IP}")])
+            plan = schedule.queues(**future)
+            projection = dynamic.compare_sidecar(future, plan, sampled_at=now)
+            self.assertTrue(projection["projected"])
+            self.assertFalse(projection["apply"])
+            self.assertEqual(projection["selection"], "same_task")
+            with self.assertRaises(ValueError):
+                dynamic.compare_sidecar(future, plan, sampled_at=now-91)
             with self.assertRaises(ValueError):
                 dynamic.compare_sidecar(params, dict(local, apply=True))
             with self.assertRaises(ValueError):
