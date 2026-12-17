@@ -320,6 +320,37 @@ echo ready=$waited
                 read.return_value = snapshot.replace(field, "unknown").encode()
                 with self.assertRaises((KeyError, ValueError)):
                     rot.production_status()
+            read.return_value = snapshot.replace("final=0", "final=0 final=1").encode()
+            with self.assertRaisesRegex(rot.PreflightError, "^audit_format$"):
+                rot.production_status()
+            read.return_value = snapshot.replace("inbounds=3", "inbounds=4").encode()
+            with self.assertRaisesRegex(rot.PreflightError, "^layout_unverified$"):
+                rot.preflight()
+            read.return_value = ("STABLE_LIVE_ATTEMPT=1 unknown reason=api_dns\n"
+                                 "STABLE_LIVE_ATTEMPT=2 unknown reason=api_dns\nSTABLE_LIVE=unknown\n"
+                                 + snapshot.splitlines()[-1]).encode()
+            with self.assertRaisesRegex(rot.PreflightError, "^audit_api_dns$"):
+                rot.preflight()
+            read.return_value = ("STABLE_LIVE_ATTEMPT=1 unknown reason=invalid_evidence\n"
+                                 "STABLE_LIVE=unknown\n" + snapshot.splitlines()[-1]).encode()
+            with self.assertRaisesRegex(rot.PreflightError, "^audit_invalid_evidence$"):
+                rot.preflight()
+
+    def test_preflight_stops_before_intent_and_redacts_remote_input(self):
+        with (tempfile.TemporaryDirectory() as temp, patch.object(rot, "HOME", Path(temp)),
+              patch.object(rot, "production_status", return_value=dict(final=0)) as live,
+              patch.object(rot.source, "read_live_slots") as read, patch.object(rot, "wire") as wire):
+            for msg, code in (("missing or conflicting DNS for auto2", "slot_dns_auto2"),
+                              ("missing or conflicting DNS for auto2 private", "snapshot_input"),
+                              ("fixed maintenance read failed or timed out", "snapshot_transport")):
+                read.side_effect = ValueError(msg)
+                with self.assertRaisesRegex(rot.PreflightError, "^"+code+"$"):
+                    rot.run(True, calibration=True)
+            live.side_effect = ValueError("private")
+            with self.assertRaisesRegex(rot.PreflightError, "^audit_input$"):
+                rot.run(True, calibration=True)
+            self.assertFalse((rot.HOME / "rotation").exists())
+            wire.assert_not_called()
 
     def test_transport(self):
         with patch.object(subprocess, "check_output", return_value=b"ok") as call:

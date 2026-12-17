@@ -29,6 +29,10 @@ TRANSFER_FAILURE = re.compile(
     r"elapsed=([0-9]{1,3}\.[0-9]{6}) ")
 
 
+class PreflightError(ValueError):
+    """Only fixed codes may reach the CLI. Never echo a remote diagnostic."""
+
+
 def production_status():
     script = (TOOLS / "audit-vm36-stable-live.sh").read_text(encoding="ascii")
     lines = source._read_bytes(source.VM36 + " --stdin", payload=script.encode(), timeout=115).decode().splitlines()
@@ -37,11 +41,23 @@ def production_status():
         attempt = 2
     else:
         attempt = 1
-    if (len(lines) != 3 or lines[1] != "STABLE_LIVE=verified"
-            or not lines[0].startswith(f"STABLE_LIVE_ATTEMPT={attempt} verified occupancy_known=1 ")
-            or lines[2] != "PAIR_LAYOUT=absent inbounds=3 vmess=1 api=false probe_ports=0"):
-        raise ValueError("unknown audit or production layout changed")
-    fields = dict(token.split("=") for token in lines[0].split()[2:])
+    if len(lines) != 3:
+        raise PreflightError("audit_format")
+    if lines[2] != "PAIR_LAYOUT=absent inbounds=3 vmess=1 api=false probe_ports=0":
+        raise PreflightError("layout_unverified")
+    unknown = re.fullmatch(rf"STABLE_LIVE_ATTEMPT={attempt} unknown reason="
+                           r"(api_dns|consumer_failed|unreviewed_loader|occupancy_unknown|invalid_evidence)", lines[0])
+    if unknown and lines[1] == "STABLE_LIVE=unknown":
+        raise PreflightError("audit_"+unknown[1])
+    if (lines[1] != "STABLE_LIVE=verified"
+            or not lines[0].startswith(f"STABLE_LIVE_ATTEMPT={attempt} verified occupancy_known=1 ")):
+        raise PreflightError("audit_unverified")
+    fields = {}
+    for token in lines[0].split()[2:]:
+        match = re.fullmatch(r"([a-z][a-z0-9_]*)=([0-9]{1,8})", token)
+        if not match or match[1] in fields:
+            raise PreflightError("audit_format")
+        fields[match[1]] = match[2]
     return dict(layout="absent", **{key: shadow.replay.uint(fields[key]) for key in (
         "real_header_verified_format", "real_path_id_valid", "real_profile_format_valid",
         "real_qualified", "real_stale_timestamp", "final")})
@@ -706,13 +722,32 @@ def record_response(result, raw, end):
     result["status"] = "calibration_complete" if calibration else "isolated_complete"
 
 
+def preflight() -> tuple[dict, int, dict]:
+    try:
+        production = production_status()
+    except PreflightError:
+        raise
+    except (ValueError, OSError, KeyError) as exc:
+        raise PreflightError("audit_transport" if str(exc) == "fixed maintenance read failed or timed out"
+                             else "audit_input") from None
+    try:
+        _, stamp, occupied = source.read_live_slots()
+    except (ValueError, OSError, KeyError) as exc:
+        code = {"fixed maintenance read failed or timed out": "snapshot_transport",
+                "VM36 maintenance check failed": "maintenance_check",
+                "missing or inconsistent VM36 snapshot": "snapshot_inconsistent",
+                "invalid or duplicate VM36 slot": "slot_identity"}.get(str(exc), "snapshot_input")
+        if re.fullmatch(r"missing or conflicting DNS for auto[1-4]?", str(exc)):
+            code = "slot_dns_"+str(exc).split()[-1]
+        raise PreflightError(code) from None
+    return production, stamp, {k: str(v) for k, v in occupied.items()}
+
+
 def run(execute: bool, *, calibration: bool = False) -> dict:
     archive, state = HOME / "inventory", HOME / "rotation"
     if state.is_symlink() or (not calibration and (not archive.is_dir() or archive.is_symlink())):
         raise ValueError("private archive unavailable")
-    production = production_status()
-    _, stamp, occupied = source.read_live_slots()
-    slots = {k: str(v) for k, v in occupied.items()}
+    production, stamp, slots = preflight()
     if calibration:
         cycle, origin, rows = f"active-{stamp//1800}", "live_slots", []
     else:
@@ -804,6 +839,8 @@ if __name__ == "__main__":
             payload = wire(report["ip"], calibration=True, window=True)
             lines = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90).decode().splitlines()
             report = window_result(lines)
+    except PreflightError as exc:
+        raise SystemExit(f"CFIP_ROTATION=BLOCKED preflight={exc}") from None
     except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
         raise SystemExit(f"CFIP_ROTATION=BLOCKED ({type(exc).__name__})") from None
     print(json.dumps(report, sort_keys=True))
