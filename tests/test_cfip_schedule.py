@@ -7,6 +7,24 @@ import cfip_schedule as schedule
 
 
 class Schedule(unittest.TestCase):
+    def test_sync_guard_and_later_calibration_budget(self):
+        day = 20000*86400-28800
+        for hour, minute in ((4, 10), (4, 40)):
+            now = day+hour*3600+minute*60
+            row = dict(ip="104.17.1.2", expires=now+1200, inventory_expires=now+86400)
+            result = schedule.plan(now, [row], 0, 0, "sidecar")
+            self.assertEqual(result["gaps"][0]["reason"], "no_slot")
+        for candidate in (None, "104.17.1.2"):
+            result = schedule.coverage_replay(day, "104.17.1.1", candidate)
+            self.assertTrue(result["simulated"])
+            self.assertFalse(result["apply"])
+            self.assertEqual(result["ticks"], 48)
+            self.assertTrue({6, 12, 18}.issubset(result["calibration_hours"]))
+            self.assertLessEqual(sum(h < 6 for h in result["calibration_hours"]), 3)
+            self.assertNotIn(4, result["calibration_hours"])
+            self.assertLessEqual(result["planned_bytes"], schedule.SHADOW_LIMIT)
+            self.assertEqual(result["tests"] > 0, candidate is not None)
+
     def test_earlier_inventory_deadline(self):
         now = 20000*86400+2*3600
         a = dict(ip="104.17.1.1", expires=now+3600, inventory_expires=now+86400)
@@ -58,3 +76,7 @@ class Schedule(unittest.TestCase):
         tomorrow = dict(row, expires=late+7200)
         self.assertEqual(schedule.plan(late, [tomorrow], 0, late, "sidecar")["gaps"][0]["reason"],
                          "next_day")
+
+
+if __name__ == "__main__":
+    unittest.main()

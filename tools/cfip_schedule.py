@@ -9,6 +9,20 @@ GROUP = 40 * 1024**2
 LIMIT = 1024**3
 WINDOW = 3600
 FINISH = 300
+SHADOW_LIMIT = LIMIT - (200 + 44) * 1024**2
+
+
+def protected_time(epoch: int) -> bool:
+    second = (epoch+28800) % DAY
+    return second+350 >= DAY or (second+350 >= 255*60 and second < 305*60)
+
+
+def planning_limit(epoch: int, cadence: str) -> int:
+    if cadence == "windows":
+        return LIMIT
+    # Leave room for a calibration and a retest in each later daytime period.
+    hour = (epoch+28800) % DAY // 3600
+    return SHADOW_LIMIT - 4*GROUP*sum(hour < start for start in (6, 12, 18))
 
 
 def queues(now: int, active: str, due: list[dict], reserved: int, last_start: int,
@@ -31,8 +45,7 @@ def queues(now: int, active: str, due: list[dict], reserved: int, last_start: in
         seen.add(ip)
         groups[kind].append(dict(row, cost=GROUP if kind == "renew" else 2*GROUP))
     second = (now+28800) % DAY
-    protected = second+350 >= DAY or (second+350 >= 255*60 and second < 305*60)
-    stop = ("busy" if busy else "protected" if protected else
+    stop = ("busy" if busy else "protected" if protected_time(now) else
             "cooldown" if now-last_start < 1800 else None)
     # Alternate calibration and discovery; a due renewal takes priority.
     order = ("renew", "calibrate", "test") if now//1800 % 2 == 0 else ("renew", "test", "calibrate")
@@ -41,9 +54,32 @@ def queues(now: int, active: str, due: list[dict], reserved: int, last_start: in
                                  ("renew", "test")), ("sidecar", second//60 % 30 == 10, order)):
         job = next((groups[k][0] for k in allowed if groups[k]), None)
         reason = stop or ("off_tick" if not tick else "empty" if not job else
-                          "budget" if job["cost"]+reserved > LIMIT else None)
+                          "budget" if job["cost"]+reserved > planning_limit(now, name) else None)
         choices[name] = dict(skip=reason, proposed=None if reason else job)
     return dict(schema="cfip.dispatch.v1", queues=groups, choices=choices, apply=False)
+
+
+def coverage_replay(now: int, active: str, candidate: str | None) -> dict:
+    """Synthetic saturation test. Charge every planned attempt, assume no wins."""
+    day = (now+28800)//DAY*DAY-28800
+    last = used = 0
+    hours = []
+    tests = 0
+    for tick in range(day+600, day+DAY, 1800):
+        due = [] if candidate is None else [dict(ip=candidate, reason="test", expires=0,
+                                                task_id=f"l2:{tick//1800}:{candidate}")]
+        choice = queues(tick, active, due, used, last)["choices"]["sidecar"]
+        job = choice["proposed"]
+        if job is None:
+            continue
+        used += job["cost"]
+        last = tick
+        if job["ip"] == active:
+            hours.append((tick-day)//3600)
+        else:
+            tests += 1
+    return dict(schema="cfip.coverage.replay.v1", simulated=True, apply=False, ticks=48,
+                calibration_hours=hours, tests=tests, planned_bytes=used)
 
 
 def ledger(raw: bytes, now: int) -> int:
@@ -70,6 +106,7 @@ def plan(now: int, candidates: list[dict], reserved: int, last_start: int,
         times = list(range(day + 600, day + DAY, 1800))
     else:
         raise ValueError("unknown cadence")
+    times = [t for t in times if not protected_time(t)]
     earliest = max(now, last_start+1800)
     tomorrow = [t+DAY for t in times if t+DAY >= earliest]
     times = [t for t in times if t >= earliest]
@@ -83,9 +120,10 @@ def plan(now: int, candidates: list[dict], reserved: int, last_start: int,
             raise ValueError("invalid candidate")
         seen.add(ip)
         deadline = min(expiry, inventory)
-        start = next((t for t in times if expiry-WINDOW <= t and t+FINISH < deadline), None)
-        if start is None or reserved+GROUP > LIMIT:
-            reason = "budget" if start is not None else "no_slot"
+        available = [t for t in times if expiry-WINDOW <= t and t+FINISH < deadline]
+        start = next((t for t in available if reserved+GROUP <= planning_limit(t, cadence)), None)
+        if start is None:
+            reason = "budget" if available else "no_slot"
             # Never assume a new day's budget or count deferred jobs as scheduled.
             if start is None and any(expiry-WINDOW <= t and t+FINISH < deadline for t in tomorrow):
                 reason = "next_day"

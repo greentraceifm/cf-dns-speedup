@@ -47,23 +47,30 @@ def compare_sidecar(inputs: dict, local: dict) -> dict:
     if len(encoded) > 16384 or len(code) > 32768:
         raise ValueError("oversized dispatch")
     digest = hashlib.sha256(code).hexdigest()
+    candidate = next((row["ip"] for row in inputs["due"] if row["reason"] == "test"), None)
+    coverage = cfip_schedule.coverage_replay(inputs["now"], inputs["active"], candidate)
     # Keep data separate from executable bytes, including when a candidate has unusual fields.
     payload = (b"import hashlib,json,time\nmodule=" + repr(code).encode("ascii")
                + b"\ndata=" + repr(encoded).encode("ascii") + b"""
 scope = {"__name__": "cfip_schedule"}
 exec(compile(module, "cfip_schedule.py", "exec"), scope)
+inputs = json.loads(data)
+candidate = next((row["ip"] for row in inputs["due"] if row["reason"] == "test"), None)
 print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexdigest(),
-                      dispatch=scope["queues"](**json.loads(data)))))
+                      coverage=scope["coverage_replay"](inputs["now"], inputs["active"], candidate),
+                      dispatch=scope["queues"](**inputs))))
 """)
     remote = json.loads(rotation.source._read_bytes(
         rotation.source.SIDECAR+"python3 -I -B -", payload=payload, timeout=30))
-    if (remote["sha256"] != digest or remote["dispatch"] != local or local["apply"] is not False
+    if (remote["sha256"] != digest or remote["dispatch"] != local or remote["coverage"] != coverage
+            or local["apply"] is not False
             or type(remote["epoch"]) is not int or abs(remote["epoch"]-inputs["now"]) > 90):
         raise ValueError("sidecar dispatch drift")
     proposals = local["choices"]
     old = proposals["windows"]["proposed"]
     new = proposals["sidecar"]["proposed"]
     return dict(schema="cfip.dispatch.audit.v1", runtime="MATCH", sha256=digest, epoch=remote["epoch"],
+                coverage_replay=coverage,
                 selection=("both_idle" if old is None and new is None else
                            "same_task" if old == new else "different"), apply=False)
 
