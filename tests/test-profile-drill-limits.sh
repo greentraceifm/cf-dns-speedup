@@ -403,6 +403,16 @@ ${new/1002/1003}"
   table=${fixture_reply/22000000/200}
   drill_note_bytes
   [[ $byte_frames == 2 ]] || fail byte_progress
+  (
+    measure=--calibrate-active object_bytes=3
+    drill_flow_pair() { return 1; }
+    drill_note_bytes || fail completed_body
+    [[ $byte_frames == 2 ]] || fail invented_frame
+    byte_frames=1
+    if drill_note_bytes; then fail missing_live_sample; fi
+    byte_valid=0
+    [[ $(drill_byte_result) == *" byte_issue=pair" ]] || fail missing_reason
+  )
   table=${fixture_reply/22000000/120}
   if drill_note_bytes; then fail reply_decreased; fi
   measure=--measure-retest

@@ -29,6 +29,15 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_calibration_byte_reason(self):
+        for code in ("pair", "private", "pair frames=3\nCAL_BYTE_REJECT=pair"):
+            report = dict(mode="calibration")
+            raw = f"CAL_BYTE_REJECT={code} frames=3\nERROR: calibration byte attribution rejected\nDRILL_RC=1"
+            rot.record_response(report, raw.encode(), NOW)
+            self.assertEqual(report.get("byte_issue"), "pair" if code == "pair" else None)
+            self.assertEqual(report["status"], "rejected")
+            self.assertNotIn("private", json.dumps(report))
+
     def test_skip_preserves_original_expiry_only(self):
         prior = dict(ip=IP, start=NOW-18000, floor=4)
         rows = [dict(ip=IP, epoch=NOW-18000)]

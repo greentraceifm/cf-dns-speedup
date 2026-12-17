@@ -434,6 +434,13 @@ def record_response(result, raw, end):
         for issue in ("production peer", "isolated peer", "byte attribution", "environment"):
             if any(line.endswith(f"calibration {issue} rejected") for line in lines):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")
+        if calibration and result["reason"] == "calibration_byte_attribution":
+            codes = [s for s in lines if s.startswith("CAL_BYTE_REJECT=")]
+            if len(codes) == 1 and (match := re.fullmatch(
+                    r"CAL_BYTE_REJECT=(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size) "
+                    r"frames=([0-9]{1,5})", codes[0])):
+                result.update(byte_issue=match[1], byte_frames=int(match[2]))
+            result.update(frame_counts(lines))
         if calibration and result["reason"] == "calibration_production_peer":
             codes = [s for s in lines if s.startswith("CAL_PEER_REJECT=")]
             if len(codes) == 1 and codes[0].split("=", 1)[1] in {

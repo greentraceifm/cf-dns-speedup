@@ -564,6 +564,10 @@ drill_note_bytes() {
   [[ -s $tmp/body ]] || return 0
   drill_require_time 7
   size=$(wc -c <"$tmp/body") || { byte_issue=size; return 1; }
+  # A completed body may outlive its socket. Never count it as another live frame.
+  if [[ $measure == --calibrate-active ]] && (( size == object_bytes && byte_frames >= 2 )); then
+    return 0
+  fi
   if [[ -z $pair ]]; then pair=$(drill_flow_pair) || { byte_issue=pair; return 1; }; fi
   reply=$(drill_reply_bytes "$pair") || { byte_issue=counter_read; return 1; }
   [[ -z $byte_pair || $pair == "$byte_pair" ]] || { byte_issue=pair; return 1; }
@@ -585,7 +589,9 @@ drill_byte_result() {
     return 0
   fi
   printf ' byte_check=unknown byte_frames=%d' "$byte_frames"
-  if [[ ${measure:-} == --measure-retest ]]; then printf ' byte_issue=%s' "$issue"; fi
+  if [[ ${measure:-} == --measure-retest || ${measure:-} == --calibrate-active ]]; then
+    printf ' byte_issue=%s' "$issue"
+  fi
 }
 
 # VM36 sleep accepts whole seconds only. A private empty pipe gives Bash
@@ -1027,7 +1033,10 @@ if [[ -n $measure ]]; then
         continue
       fi
       if [[ $measure == --calibrate-active ]]; then
-        [[ $corroboration == *" byte_check=consistent "* ]] || die "calibration byte attribution rejected"
+        if [[ $corroboration != *" byte_check=consistent "* ]]; then
+          printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${corroboration##* byte_issue=}" "$byte_frames" >&2
+          die "calibration byte attribution rejected"
+        fi
         if [[ $port == 1070 ]]; then
           if [[ $corroboration != *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]]; then
             if [[ $corroboration == *" opens=unavailable"* ]]; then issue=counters_unavailable
