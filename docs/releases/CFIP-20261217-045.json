@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261217-045",
+  "reason": "Release classified monitor failures with a guarded 004 loop upgrade, backup, fresh sample check and recovery",
+  "scope": ["vm36", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_health.py", "tests/test-vm36-health.sh", "VM36 --rehearse-upgrade", "Linux strict CI"],
+  "deploy": ["vm36"],
+  "artifacts": {"vm36": "f4950f1e2394b74862df8be1cf67c126f9e28324d77cb5f62a692ba307b9dad0"},
+  "rollback": "fb522ba2a03c1c90cf2a5c8e85ff8b696eb5e274, verify health 004 backup and restore loop and manifest only",
+  "pending": "Requires installed digest and fresh direct HEAD readback. No forwarding or qualification authority."
+}
