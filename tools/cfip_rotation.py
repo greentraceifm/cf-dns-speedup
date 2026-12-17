@@ -719,6 +719,20 @@ def record_response(result, raw, end):
                 break
             sizes.append(int(counter[1]))
         result.update(observed_bytes=sum(sizes), observed_legs=len(sizes))
+        aborts = [line for line in lines if line.startswith("CAL_ABORT=")]
+        if aborts:
+            abort = re.fullmatch(r"CAL_ABORT=([14]) body_min=([0-9]{1,8})", aborts[0])
+            if (not calibration or rc == 0 or len(aborts) != 1 or not abort
+                    or len(sizes) != len(transfers) or len(sizes) >= len(order)
+                    or int(abort[1]) != len(sizes)+1 or order[len(sizes)] != "production"
+                    or int(abort[2]) > 20971520 or result["complete_legs"] != len(sizes)
+                    or not any(s.endswith("calibration byte attribution rejected") for s in lines)):
+                result.update(reason="invalid_abort")
+                if rc == 90 or any("cleanup incomplete" in s for s in lines):
+                    result.update(status="cleanup_failed")
+                return
+            result.update(aborted_leg=int(abort[1]), body_min_bytes=int(abort[2]),
+                          observed_bytes=sum(sizes)+int(abort[2]), observed_lower_bound=True)
         if len(sizes) == len(transfers):
             phases = transfer_phases(transfers, order)
             if phases:

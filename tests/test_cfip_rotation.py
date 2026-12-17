@@ -82,6 +82,36 @@ class Rotation(unittest.TestCase):
         self.assertEqual(rot.frame_counts(["CAL_INVALID=private", "CAL_TRANSIENT=other",
                                            "CAL_TRANSIENT=closing"]), {})
 
+    def test_abort_accounting(self):
+        def abort(note, rc=1, fourth=False):
+            report = dict(mode="calibration")
+            if fourth:
+                lines = ["CALIBRATION_RESERVED=83886080"]
+                for i, role in enumerate(rot.CAL_ORDER[:3], 1):
+                    mode = "production_socks_1070" if role == "production" else "isolated_fixed_incumbent"
+                    lines += [f"leg={i} mode={mode} transfer=complete rc=0 http=200 bytes=20971520 ", "sample=x"]
+            else:
+                report["calibration_layout"] = "active_pair_v1"
+                lines = ["CAL_PAIR_RESERVED=41943040"]
+            lines += ["FLOW_REJECT=edge_activity", "CAL_BYTE_REJECT=identity frames=2", note,
+                      "ERROR: calibration byte attribution rejected"]
+            if rc == 90:
+                lines.append("drill cleanup incomplete")
+            rot.record_response(report, "\n".join(lines+[f"DRILL_RC={rc}"]).encode(), NOW)
+            return report
+
+        note = "CAL_ABORT=1 body_min=123"
+        result = abort(note)
+        self.assertEqual((result["status"], result["observed_bytes"], result["reserved_bytes"],
+                          result["identity_issue"]), ("rejected", 123, 41943040, "edge_activity"))
+        self.assertTrue(result["observed_lower_bound"])
+        self.assertEqual(abort(note, 90)["status"], "cleanup_failed")
+        fourth = abort("CAL_ABORT=4 body_min=123", fourth=True)
+        self.assertEqual((fourth["observed_bytes"], fourth["reserved_bytes"]), (3*20971520+123, 83886080))
+        for bad in (note+"\n"+note, "CAL_ABORT=1 body_min=20971521", "CAL_ABORT=4 body_min=3"):
+            self.assertEqual(abort(bad)["reason"], "invalid_abort")
+        self.assertEqual(abort(note, 0)["status"], "rejected")
+
     def test_calibration_byte_reason(self):
         for code in ("pair", "private", "pair frames=3\nCAL_BYTE_REJECT=pair"):
             report = dict(mode="calibration")

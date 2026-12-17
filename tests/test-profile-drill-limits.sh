@@ -817,6 +817,32 @@ run_case 75 take_locks
 exec 8>&-
 check_released
 
+abort_calibration() {
+  take_locks
+  tmp=$fixture/abort
+  mkdir "$tmp"
+  printf 'partial' >"$tmp/body"
+  cfip_observe_rejection() { echo FLOW_REJECT=edge_activity; }
+  measure=--calibrate-active port=1070 attempted_legs=1 object_bytes=20971520
+  byte_issue=identity byte_frames=2 byte_valid=1
+  drill_abort_unattributed
+  byte_valid=0
+  (port=19170; drill_abort_unattributed)
+  (measure=--measure-current; drill_abort_unattributed)
+  drill_exec_child sleep 20 &
+  curl_pid=$!
+  drill_stat "$curl_pid"
+  curl_birth=$proc_birth
+  printf '%s\n' "$curl_pid" >"$fixture/aborted"
+  drill_abort_unattributed
+  fail missed_abort
+}
+run_case 1 abort_calibration
+grep -qx 'CAL_ABORT=1 body_min=7' "$fixture/err" || fail abort_bytes
+grep -qx 'CAL_BYTE_REJECT=identity frames=2' "$fixture/err" || fail abort_reason
+[[ ! -e $fixture/abort && ! -d /proc/$(<"$fixture/aborted") ]] || fail abort_cleanup
+check_released
+
 interrupted() {
   local fd child try
   take_locks

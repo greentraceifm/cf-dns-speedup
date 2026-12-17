@@ -828,6 +828,20 @@ drill_note_bytes() {
   byte_pair=$pair last_size=$size last_reply=$reply
 }
 
+drill_abort_unattributed() {
+  local size
+  # Never signal a proxy here. EXIT reaps only the registered child after
+  # checking its parent and birth time. The file may grow before cleanup.
+  [[ $measure == --calibrate-active && $port == 1070 && $byte_valid == 0 ]] &&
+    declare -F cfip_observe_rejection >/dev/null || return 0
+  cfip_observe_rejection >&2
+  printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${byte_issue:-frame_lost}" "$byte_frames" >&2
+  if size=$(wc -c <"$tmp/body") && (( size >= 0 && size <= object_bytes )); then
+    printf 'CAL_ABORT=%d body_min=%d\n' "$attempted_legs" "$size" >&2
+  fi
+  die "calibration byte attribution rejected"
+}
+
 drill_byte_result() {
   local reply issue
   if (( !byte_valid )); then issue=${byte_issue:-frame_lost}
@@ -1265,7 +1279,10 @@ if [[ -n $measure ]]; then
       drill_require_time
       (( tick <= leg_end )) || die "download deadline exceeded"
       if (( account && byte_valid && port == 1070 )); then
-        drill_note_bytes || byte_valid=0
+        if ! drill_note_bytes; then
+          byte_valid=0
+          drill_abort_unattributed
+        fi
       fi
       if [[ $port != 1070 ]]; then
         drill_require_time 4

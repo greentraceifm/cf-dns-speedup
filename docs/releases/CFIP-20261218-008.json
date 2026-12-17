@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-008",
+  "reason": "Stop a production calibration transfer once its byte observation fails irreversibly. Record a conservative body lower bound while preserving the whole reservation.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the previous on-demand drill and parser together. Keep all receipts and charges. Verify the executor fingerprint before calibration.",
+  "pending": "No persistent installation. Independent attribution, live calibration and review remain required."
+}
