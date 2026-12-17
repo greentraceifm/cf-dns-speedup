@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-015",
+  "reason": "Compare Windows and prospective sidecar renewal timing before migration",
+  "scope": ["shadow", "tests"],
+  "risk": "low",
+  "tests": ["test_cfip_schedule.py"],
+  "deploy": [],
+  "rollback": "a2ae320380b0b0ed08864f3f9183c41c016aef90",
+  "pending": "No live scheduler or budget reservation"
+}

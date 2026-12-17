@@ -4,6 +4,7 @@ import json
 import time
 
 import cfip_rotation as rotation
+import cfip_schedule
 from cfip_health import validated_slots
 from cfip_v2_shadow import pool, replay
 
@@ -47,7 +48,13 @@ def audit() -> dict:
     if not history:
         raise ValueError("no delivery")
     manifests = [p["inventory"] for _, p in history]
-    data = snapshot(manifests, slots, now, rotation.previous_runs(rotation.HOME / "rotation", now))
+    attempts = rotation.previous_runs(rotation.HOME / "rotation", now)
+    data = snapshot(manifests, slots, now, attempts)
+    expiry = {r["ip"]: r["expires"] for r in data["retained"]}
+    isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]]
+    last = max((a["start"] for a in attempts), default=0)
+    data["timing_only_before_budget"] = [
+        cfip_schedule.plan(now, isolated, 0, last, mode) for mode in ("windows", "sidecar")]
     data["replay_current_slots"] = []
     for i, m in enumerate(manifests, 1):
         frame = pool(manifests[:i], slots, m["completed"], dynamic=True)

@@ -1,0 +1,55 @@
+"""Download-free renewal planning for the sidecar and Windows audit."""
+import json
+import sys
+from ipaddress import IPv4Address
+
+DAY = 86400
+GROUP = 80 * 1024**2
+LIMIT = 1024**3
+WINDOW = 3600
+FINISH = 300
+
+
+def plan(now: int, candidates: list[dict], reserved: int, last_start: int,
+         cadence: str) -> dict:
+    """Plan one renewal per currently valid isolated observation, never future wins."""
+    if (any(type(v) is not int for v in (now, reserved, last_start))
+            or not 0 <= reserved <= LIMIT or not 0 <= last_start <= now
+            or not isinstance(candidates, list) or len(candidates) > 25):
+        raise ValueError("invalid snapshot")
+    day = (now + 28800) // DAY * DAY - 28800
+    if cadence == "windows":
+        times = [day + h*3600 + 2400 for h in range(6, 22, 3)]
+    elif cadence == "sidecar":
+        times = list(range(day + 600, day + DAY, 1800))
+    else:
+        raise ValueError("unknown cadence")
+    times = [t for t in times if t >= max(now, last_start+1800)]
+    jobs, gaps, seen = [], [], set()
+    for row in sorted(candidates, key=lambda r: (r["expires"], r["ip"])):
+        ip, expiry, inventory = row["ip"], row["expires"], row["inventory_expires"]
+        if (str(IPv4Address(ip)) != ip or ip in seen or type(expiry) is not int
+                or type(inventory) is not int or not now < expiry <= now+21600
+                or not now < inventory <= now+2*DAY):
+            raise ValueError("invalid candidate")
+        seen.add(ip)
+        deadline = min(expiry, inventory)
+        start = next((t for t in times if expiry-WINDOW <= t and t+FINISH < deadline), None)
+        if start is None or reserved+GROUP > LIMIT:
+            reason = "budget" if start is not None else "no_slot"
+            if start is None and deadline > day+DAY+600+FINISH:
+                reason = "next_day"
+            gaps.append(dict(ip=ip, reason=reason, deadline=deadline))
+            continue
+        times.remove(start)
+        reserved += GROUP
+        jobs.append(dict(ip=ip, start=start, task_id=f"l2:{start//1800}:{ip}", deadline=deadline))
+    return dict(schema="cfip.renewal.v1", cadence=cadence, jobs=jobs, gaps=gaps,
+                planned_bytes=len(jobs)*GROUP, apply=False)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(plan(**json.load(sys.stdin)), sort_keys=True))
+    except (ValueError, KeyError, TypeError, OSError, OverflowError):
+        sys.exit("CFIP_SCHEDULE=BLOCKED invalid snapshot")

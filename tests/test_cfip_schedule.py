@@ -1,0 +1,33 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import cfip_schedule as schedule
+
+
+class Schedule(unittest.TestCase):
+    def test_renewal(self):
+        now = 20000*86400+2*3600  # 10:00 Beijing
+        row = dict(ip="104.17.1.1", expires=now+2*3600+2400, inventory_expires=now+86400)
+        self.assertFalse(schedule.plan(now, [row], 0, now, "windows")["jobs"])
+        plan = schedule.plan(now, [row], 0, now, "sidecar")
+        self.assertEqual(plan["jobs"][0]["start"], now+6000)
+        self.assertFalse(plan["apply"])
+        other = dict(row, ip="104.17.1.2")
+        third = dict(row, ip="104.17.1.3")
+        crowded = schedule.plan(now, [row, other, third], 0, now, "sidecar")
+        self.assertEqual([job["start"] for job in crowded["jobs"]], [now+6000, now+7800])
+        self.assertEqual(len(crowded["gaps"]), 1)
+        self.assertEqual(schedule.plan(now, [row], schedule.LIMIT, now, "sidecar")["gaps"][0]["reason"],
+                         "budget")
+        self.assertFalse(schedule.plan(now, [dict(row, inventory_expires=now+6000)],
+                                       0, now, "sidecar")["jobs"])
+        with self.assertRaises(ValueError):
+            schedule.plan(now, [row, row], 0, now, "sidecar")
+        with self.assertRaises(ValueError):
+            schedule.plan(now, [row], -1, now, "sidecar")
+        late = now+13*3600
+        tomorrow = dict(row, expires=late+7200)
+        self.assertEqual(schedule.plan(late, [tomorrow], 0, late, "sidecar")["gaps"][0]["reason"],
+                         "next_day")
