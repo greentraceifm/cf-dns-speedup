@@ -35,9 +35,12 @@ def plan(now: int, candidates: list[dict], reserved: int, last_start: int,
         times = list(range(day + 600, day + DAY, 1800))
     else:
         raise ValueError("unknown cadence")
-    times = [t for t in times if t >= max(now, last_start+1800)]
+    earliest = max(now, last_start+1800)
+    tomorrow = [t+DAY for t in times if t+DAY >= earliest]
+    times = [t for t in times if t >= earliest]
     jobs, gaps, seen = [], [], set()
-    for row in sorted(candidates, key=lambda r: (r["expires"], r["ip"])):
+    for row in sorted(candidates, key=lambda r: (min(r["expires"], r["inventory_expires"]),
+                                                  r["expires"], r["ip"])):
         ip, expiry, inventory = row["ip"], row["expires"], row["inventory_expires"]
         if (str(IPv4Address(ip)) != ip or ip in seen or type(expiry) is not int
                 or type(inventory) is not int or not now < expiry <= now+21600
@@ -48,7 +51,8 @@ def plan(now: int, candidates: list[dict], reserved: int, last_start: int,
         start = next((t for t in times if expiry-WINDOW <= t and t+FINISH < deadline), None)
         if start is None or reserved+GROUP > LIMIT:
             reason = "budget" if start is not None else "no_slot"
-            if start is None and deadline > day+DAY+600+FINISH:
+            # Never assume a new day's budget or count deferred jobs as scheduled.
+            if start is None and any(expiry-WINDOW <= t and t+FINISH < deadline for t in tomorrow):
                 reason = "next_day"
             gaps.append(dict(ip=ip, reason=reason, deadline=deadline))
             continue

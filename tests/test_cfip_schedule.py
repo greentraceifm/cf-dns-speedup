@@ -7,6 +7,23 @@ import cfip_schedule as schedule
 
 
 class Schedule(unittest.TestCase):
+    def test_earlier_inventory_deadline(self):
+        now = 20000*86400+2*3600
+        a = dict(ip="104.17.1.1", expires=now+3600, inventory_expires=now+86400)
+        b = dict(ip="104.17.1.2", expires=now+3900, inventory_expires=now+1200)
+        result = schedule.plan(now, [a, b], 0, 0, "sidecar")
+        self.assertEqual([(j["ip"], j["start"]-now) for j in result["jobs"]],
+                         [(b["ip"], 600), (a["ip"], 2400)])
+
+    def test_midnight_cooldown_and_cadence(self):
+        now = 20000*86400+16*3600-60
+        row = dict(ip="104.17.1.1", expires=now+1800, inventory_expires=now+86400)
+        for mode, last, reason in (("windows", 0, "no_slot"), ("sidecar", now, "no_slot"),
+                                   ("sidecar", 0, "next_day")):
+            result = schedule.plan(now, [row], schedule.LIMIT, last, mode)
+            self.assertEqual(result["gaps"][0]["reason"], reason)
+            self.assertEqual(result["planned_bytes"], 0)
+
     def test_read_budget(self):
         now = 1797473757
         self.assertEqual(schedule.ledger(b"1797473757 167772160\n", now), 167772160)
