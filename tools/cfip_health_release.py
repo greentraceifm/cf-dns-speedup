@@ -98,6 +98,16 @@ running() {
 running
 stage=$(mktemp -d /tmp/cfip-health-check.XXXXXXXX)
 armed=0
+changed=0
+phase=stage
+wait_lock() {
+    local n
+    for ((n=0;n<=$2;n++)); do
+        if flock -n "$1"; then return 0; fi
+        if (( n < $2 )); then sleep 1; fi
+    done
+    return 1
+}
 replace_loop() {
     local source=$1 name
     for name in health-loop.sh manifest; do
@@ -108,12 +118,22 @@ finish() {
     local rc=$?
     trap - EXIT
     trap '' HUP INT TERM
+    if (( rc )); then echo "HEALTH_FAILURE=$phase"; fi
     if (( armed )); then
         "$service" stop >/dev/null || true
+        if (( changed )); then
+            exec 9<&-
+            exec 9<health-loop.sh
+            if wait_lock 9 65 && (cd "$backup" && check "$before") &&
+               [[ -f health-loop.sh && ! -L health-loop.sh && -f manifest && ! -L manifest ]] &&
+               cmp -s health-loop.sh "$stage/health-loop.sh" &&
+               { cmp -s manifest "$stage/manifest" || cmp -s manifest "$backup/manifest"; }; then
+                replace_loop "$backup" || true
+            fi
+        fi
         exec 9<&-
         exec 8<&-
-        if (cd "$backup" && check "$before") && replace_loop "$backup" && check "$before" &&
-           "$service" start >/dev/null && running; then
+        if check "$before" && "$service" start >/dev/null && running; then
             echo HEALTH_ROLLBACK=restored
         else
             echo HEALTH_ROLLBACK=manual_review
@@ -146,8 +166,10 @@ cp -p audit-vm36-slots.sh vm36-health.sh health-loop.sh cfip-health.init manifes
 (cd "$stage/restore" && check "$before")
 echo HEALTH_REHEARSAL=PASS
 if (( !apply )); then exit 0; fi
+phase=sampler
 exec 8<vm36-health.sh
-flock -n 8
+wait_lock 8 20
+phase=backup
 check "$before"
 backup=$(mktemp -d /root/cfip-health-004.XXXXXXXX)
 cp -p audit-vm36-slots.sh vm36-health.sh health-loop.sh cfip-health.init manifest "$backup/"
@@ -156,16 +178,24 @@ echo "HEALTH_BACKUP=$backup"
 (cd "$stage" && check "$after")
 check "$before"
 armed=1
+phase=stop
 "$service" stop >/dev/null
+phase=drain
 exec 9<health-loop.sh
-flock -n 9
+# The old loop's children inherit FD 9, including its 60 second sleep.
+wait_lock 9 65
+check "$before"
+phase=replace
+changed=1
 replace_loop "$stage"
 check "$after"
 exec 9<&-
 exec 8<&-
 previous=$(<"$latest")
 start=$(date +%s)
+phase=start
 "$service" start >/dev/null
+phase=sample
 for ((n=0;n<56;n++)); do
     sleep 1
     row=$(<"$latest")
@@ -204,8 +234,16 @@ def main() -> None:
                 or audit.github_status(entry)["state"] != "MATCH"):
             raise ValueError("unverified commit")
     if args.upgrade or args.rehearse_upgrade:
+        # Relay only allowlisted failure phases, even on a nonzero remote exit.
+        script = upgrade_payload(blobs, manifest, args.upgrade)
         raw = source._read_bytes(source.VM36 + " --stdin",
-                                 payload=upgrade_payload(blobs, manifest, args.upgrade), timeout=100)
+                                 payload=b"(\n"+script+b") || echo HEALTH_EXIT=failed\n", timeout=240)
+        if raw.endswith(b"HEALTH_EXIT=failed\n"):
+            for line in raw.splitlines():
+                if re.fullmatch(rb"HEALTH_(FAILURE=(stage|sampler|backup|stop|drain|replace|start|sample)"
+                                rb"|ROLLBACK=(restored|manual_review))", line):
+                    print(line.decode("ascii"))
+            raise ValueError("upgrade failed")
         expected = rb"HEALTH_REHEARSAL=PASS\n"
         if args.upgrade:
             expected += rb"HEALTH_BACKUP=/root/cfip-health-004\.[a-zA-Z0-9]{8}\nHEALTH_UPGRADE=PASS\n"

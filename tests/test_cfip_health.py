@@ -18,7 +18,7 @@ class Health(unittest.TestCase):
     def test_upgrade_and_recovery(self):
         old, initial = release.package(release.BASELINE)
         blobs, manifest = release.package("e8d4c110388c848a9b69e2521214d66c673924db")
-        for failure in ("none", "start", "drift", "rehearse"):
+        for failure in ("none", "start", "drift", "rehearse", "drain", "partial"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 app = root / "cfip-health"
@@ -44,10 +44,19 @@ class Health(unittest.TestCase):
 }
 """
                 payload = payload.replace("umask 077", f"umask 077\nfail={failure}\n"+stub)
+                if failure == "drain":
+                    payload = payload.replace('phase=stop', '''phase=stop
+exec 6<health-loop.sh
+flock -n 6
+sleep 2 &
+exec 6<&-''')
+                if failure == "partial":
+                    payload = payload.replace('replace_loop "$stage"', 'cp -p "$stage/health-loop.sh" health-loop.sh\nexit 1')
                 result = subprocess.run(["sh"], input=payload, text=True, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode == 0, failure in ("none", "rehearse"), result.stderr)
-                self.assertEqual((app / "manifest").read_text(), manifest if failure == "none" else initial)
-                if failure == "start":
+                self.assertEqual(result.returncode == 0, failure in ("none", "drain", "rehearse"), result.stderr)
+                self.assertEqual((app / "manifest").read_text(), manifest if failure in ("none", "drain") else initial)
+                if failure in ("start", "partial"):
+                    self.assertIn("HEALTH_FAILURE=" + ("start" if failure == "start" else "replace"), result.stdout)
                     self.assertIn("HEALTH_ROLLBACK=restored", result.stdout)
                     self.assertEqual((app / "health-loop.sh").read_bytes(), old["health-loop.sh"])
                 if failure == "drift":
