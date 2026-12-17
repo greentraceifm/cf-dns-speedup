@@ -323,6 +323,23 @@ class Rotation(unittest.TestCase):
             self.assertTrue(report["reservation_seen"])
             self.assertEqual("samples" in report, not suffix)
 
+    def test_skip_reports_supply(self):
+        with (tempfile.TemporaryDirectory() as temp, patch.object(rot, "HOME", Path(temp)),
+              patch.object(rot, "production_status", return_value=dict(final=0)) as live,
+              patch.object(rot.source, "read_live_slots", return_value=(NOW, NOW, SLOTS)),
+              patch.object(rot, "candidates", return_value=("cycle", "inventory", [])) as stock,
+              patch.object(rot.source, "_read_bytes") as read,
+              patch.object(rot.time, "time", return_value=NOW)):
+            (rot.HOME / "inventory").mkdir()
+            report = rot.run(True)
+            self.assertEqual((report["reason"], report["minimum_gap"], report["target_gap"]),
+                             ("empty_inventory", 10, 20))
+            stock.return_value = ("cycle", "inventory", [dict(ip=IP, epoch=NOW-172799)])
+            self.assertEqual(rot.run(True)["reason"], "no_due_candidate")
+            live.return_value = dict(final=3)
+            self.assertEqual(rot.run(True)["reason"], "reserve_target_met")
+            read.assert_not_called()
+
     def test_record_once_even_on_failure(self):
         row = dict(ip=IP, epoch=NOW-3600, minimum=3.7, formal=False)
         with (tempfile.TemporaryDirectory() as temp, patch.object(rot, "HOME", Path(temp)),
@@ -335,7 +352,9 @@ class Rotation(unittest.TestCase):
             self.assertEqual(rot.run(False)["status"], "plan")
             with self.assertRaises(ValueError):
                 rot.run(True)
-            self.assertEqual(rot.run(True)["status"], "skip")
+            skipped = rot.run(True)
+            self.assertEqual((skipped["status"], skipped["reason"], skipped["target_gap"]),
+                             ("skip", "global_cooldown", 19))
             read.assert_called_once()
             record, = (rot.HOME / "rotation").glob("result-*.json")
             self.assertEqual(json.loads(record.read_bytes())["status"], "transport_unknown")

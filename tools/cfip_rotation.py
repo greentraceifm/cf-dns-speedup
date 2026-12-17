@@ -467,6 +467,7 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
         if a.get("floor", 0) >= 3.5:
             days.setdefault(a["ip"], set()).add((a["start"]+28800)//shadow.DAY)
     result = dict(cycle=cycle, source=origin, retained=len(rows), pending=len(pending), production=production,
+                  minimum_gap=max(0, 10-len(rows)), target_gap=max(0, 20-len(rows)),
                   shadow_before=shortlist(rows, slots, attempts, now),
                   isolated_multi_day=sum(len(dates) >= 2 for dates in days.values()),
                   production_samples=0, mode="isolated", status="plan" if pending else "skip")
@@ -477,14 +478,21 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
                           Path(__file__))])))
     if not pending or production["final"] >= 3:
         result["status"] = "skip"
+        if production["final"] >= 3:
+            result["reason"] = "reserve_target_met"
+        elif not rows:
+            result["reason"] = "empty_inventory"
+        elif any(now-a["start"] < 1800 for a in attempts):
+            result["reason"] = "global_cooldown"
+        else:
+            result["reason"] = "no_due_candidate"
         return result
     ip = pending[0]["ip"]
     result.update(ip=ip, incumbent=slots["auto"])
     if not calibration:
         prior = latest_attempts(attempts, now).get(ip, {})
         renew = prior.get("floor", 0) >= 2 and now-prior["start"] < shadow.replay.TTL
-        result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test",
-                      minimum_gap=max(0, 10-len(rows)), target_gap=max(0, 20-len(rows)))
+        result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test")
     if not execute:
         return result
     payload = wire(ip, calibration=calibration)
