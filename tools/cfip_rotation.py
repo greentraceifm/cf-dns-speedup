@@ -442,6 +442,10 @@ def record_response(result, raw, end):
                 result.update(byte_issue=match[1], byte_frames=int(match[2]))
             result.update(frame_counts(lines))
         if calibration and result["reason"] == "calibration_production_peer":
+            states = [s for s in lines if s.startswith("CAL_TRANSIENT=")]
+            if len(states) == 1 and states[0] in ("CAL_TRANSIENT=opening", "CAL_TRANSIENT=closing",
+                                                  "CAL_TRANSIENT=other"):
+                result["transient_state"] = states[0].split("=")[1]
             codes = [s for s in lines if s.startswith("CAL_PEER_REJECT=")]
             if len(codes) == 1 and codes[0].split("=", 1)[1] in {
                     "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts"}:

@@ -421,7 +421,7 @@ drill_delta_frame() {
   # endpoint to remain, and match both sides of the curl -> 1070 connection.
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
-        -v report="${4:-0}" '
+        -v report="${4:-0}" -v handshake="${5:-0}" '
     $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad=1; next}
     $1=="Proto" && /PID\/Program/ {header++; next}
     $1~/^tcp/ {
@@ -431,7 +431,11 @@ drill_delta_frame() {
       if(index($7,client)==1 && r=="127.0.0.1:1070" && $6=="ESTABLISHED"){c=l; nc++}
       if(index($7,owner)!=1)next
       key=l SUBSEP r
-      if($6!="ESTABLISHED")transient++
+      if($6!="ESTABLISHED") {
+        transient++
+        if($6=="SYN_SENT" && r==edge && !(key in old))opening++
+        else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)closing++
+      }
       if(seen[key]++)bad=1
       if(base){print "old",l,r; next}
       if(key in old)next
@@ -441,7 +445,13 @@ drill_delta_frame() {
     }
     END {
       for(l in old)if(!(l in seen))lost++
+      if(handshake && !base && header==1 && !bad && !unexpected && !lost &&
+         transient==1 && opening==1 && n==1 && nc==1 && ni==1 && ingress[c]==1) {
+        print "pending",c,dial
+        exit 0
+      }
       if(header!=1 || bad || transient || unexpected || lost || n>1 || nc>1 || ni>1) {
+        if(report && transient)printf "CAL_TRANSIENT=%s\n", (opening ? "opening" : (closing ? "closing" : "other")) > "/dev/stderr"
         if(report)printf "ordinary_frame invalid=%d transient=%d unexpected=%d lost=%d outbound=%d caller=%d inbound=%d\n",
           (header!=1 || bad),transient,unexpected,lost,n,nc,ni > "/dev/stderr"
         exit 1
@@ -928,7 +938,7 @@ if [[ -n $measure ]]; then
     fi
     attempted_legs=$((attempted_legs+1))
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
-    delta=0; linked=0; prior=""; observed=""; corroboration=""
+    delta=0; linked=0; prior=""; observed=""; corroboration=""; pending_pair=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
     byte_issue="" fast_polls=0
     if [[ $port != 1070 ]]; then
@@ -996,8 +1006,14 @@ if [[ -n $measure ]]; then
         fi
       elif (( delta )); then
         drill_require_time 4
-        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1); then
+        handshake=0
+        if [[ $measure == --calibrate-active && -z $observed && ! -s $tmp/body ]]; then handshake=1; fi
+        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1 "$handshake"); then
           delta=0
+        elif [[ -n $pending_pair && ${frame#pending } != "$pending_pair" ]]; then
+          delta=0
+        elif [[ $frame == "pending "* ]]; then
+          pending_pair=${frame#pending }
         else
           drill_note_frame "$frame"
         fi

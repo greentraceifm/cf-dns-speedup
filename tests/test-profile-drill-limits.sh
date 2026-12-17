@@ -346,6 +346,10 @@ ${new/1002/1003}"
   if drill_flow_pair; then fail old_byte_flow; fi
   table="${full/1002 192.0.2.1:443 ESTABLISHED/1002 192.0.2.1:443 SYN_SENT}"
   if drill_delta_frame "$before" 202 0; then fail unfinished_dial; fi
+  [[ $(drill_delta_frame "$before" 202 0 0 1) == "pending $frame" ]] || fail pending_dial
+  if drill_delta_frame "$before" 203 0 0 1; then fail wrong_pending_caller; fi
+  ( table="${table/SYN_SENT/CLOSE_WAIT}"; if drill_delta_frame "$before" 202 0 0 1; then fail closing; fi )
+  ( table="$table"$'\n'"${new/1002/1003}"; if drill_delta_frame "$before" 202 0 0 1; then fail competing; fi )
   drill_counter_match '30 10' '32 11' || fail expected_opens
   for counts in '32 12' '33 11' '31 11' '32 10' '' 'bad'; do
     if drill_counter_match '30 10' "$counts"; then fail unexpected_opens; fi
