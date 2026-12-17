@@ -537,20 +537,40 @@ drill_delta_frame() {
 }
 
 drill_baseline() {
-  local attempt before anchor snapshot
+  local attempt before anchor snapshot private=0 a b c d e f
+  if [[ ${measure:-} == --measure-retest || ${measure:-} == --measure-renew ]] &&
+     [[ ${port:-} == 19170 || ${port:-} == 19171 ]] &&
+     declare -F cfip_private_sockets >/dev/null && declare -F cfip_observe_frame >/dev/null; then
+    private=1
+  fi
   delta=0
   # Wait for two matching snapshots before spending bytes on a diagnostic.
   # Six-leg replays keep their original timing and total budget.
   for ((attempt=1; attempt<=10; attempt++)); do
     drill_require_time 4
     if opens=$(drill_opens) && prior=$(drill_delta_frame "" 0 1) &&
-       before=$(drill_opens) && [[ $before == "$opens" ]]; then
+       before=$(drill_opens) && [[ $before == "$opens" || $private == 1 ]]; then
       if (( !account )); then delta=1; return; fi
-      if [[ -n ${anchor+x} && $anchor == "$opens" && $snapshot == "$prior" ]]; then
-        delta=1
-        return
+      if (( private )); then
+        read -r c d <<<"$opens"
+        read -r e f <<<"$before"
+        if (( e < c || f < d )); then die "TCP counter reset"; fi
       fi
-      anchor=$opens
+      if [[ -n ${anchor+x} && $snapshot == "$prior" ]]; then
+        if (( private )); then
+          # The child has its own listeners and must prove exclusive ownership
+          # on every frame. Still veto production socket churn and counter resets.
+          read -r a b <<<"$anchor"
+          if (( c < a || d < b )); then die "TCP counter reset"; fi
+          printf 'PRIVATE_OPENS=%d %d %d\n' "$((attempted_legs+1))" "$((e-a))" "$((f-b))"
+          return 0
+        fi
+        if [[ $anchor == "$opens" ]]; then
+          delta=1
+          return
+        fi
+      fi
+      anchor=$before
       snapshot=$prior
     else
       unset anchor

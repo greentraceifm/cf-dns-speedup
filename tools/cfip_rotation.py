@@ -573,6 +573,16 @@ def record_response(result, raw, end):
                   complete_legs=sum(line.startswith("sample=") for line in lines))
     if result["reservation_seen"]:
         result.update(reserved_bytes=amount)
+    counters = [line for line in lines if line.startswith("PRIVATE_OPENS=")]
+    if counters and not calibration:
+        changes = []
+        for line in counters:
+            entry = re.fullmatch(r"PRIVATE_OPENS=([1-4]) ([0-9]{1,10}) ([0-9]{1,10})", line)
+            if not entry or int(entry[1]) != len(changes)+1 or len(changes) >= len(order):
+                break
+            changes.append(dict(active=int(entry[2]), passive=int(entry[3])))
+        if len(changes) == len(counters):
+            result["private_opens"] = changes
     if calibration and (rc == 0 or any(line.startswith("CAL_RETRY=") for line in lines)):
         try:
             retries, lines = calibration_prefix(lines)

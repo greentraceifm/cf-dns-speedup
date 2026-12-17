@@ -123,4 +123,43 @@ if cfip_check_edge "${pair#* }"; then fail idle_reply_active; fi
 observed_idle=$(idle_rows | sed 's/bytes=150/bytes=151/' | snapshot)
 if cfip_check_edge "${pair#* }"; then fail idle_request_active; fi
 if cfip_observe_finish; then fail active_at_finish; fi
+
+private_table() {
+  local extra=${1:-} changed=${2:-0}
+  printf 'sl local_address rem_address st\n'
+  printf '1: 0100007F:C352 4B221568:01BB 01 - - - - - 100\n'
+  printf '2: 0100007F:C353 4B221568:01BB 01 - - - - - 200\n'
+  printf '3: 0100007F:01BB 00000000:0000 0A - - - - - 300\n'
+  if [[ $extra == 1 ]]; then
+    printf '4: 0100007F:C354 4B221568:01BB 01 - - - - - 400\n'
+  fi
+  printf 'sl local_address remote_address st\nOWNERS\n'
+  printf 'pos: 0\nino: 100\npos: 0\nino: 200\n'
+  if [[ $extra == 1 ]]; then printf 'ino: 400\n'; fi
+  printf 'AFTER\n'
+  printf 'sl local_address rem_address st\n'
+  printf '1: 0100007F:C352 4B221568:01BB 01 - - - - - 100\n'
+  if (( changed )); then
+    printf '2: 0100007F:C353 4B221569:01BB 01 - - - - - 200\n'
+  else
+    printf '2: 0100007F:C353 4B221568:01BB 01 - - - - - 200\n'
+  fi
+  printf '3: 0100007F:01BB 00000000:0000 0A - - - - - 300\n'
+  if [[ $extra == 1 ]]; then
+    printf '4: 0100007F:C354 4B221568:01BB 01 - - - - - 400\n'
+  fi
+  printf 'sl local_address remote_address st\n'
+}
+drill_timeout() { private_table "${private_extra:-0}" "${private_changed:-0}" | sed "${private_filter:-}"; }
+if ! cfip_private_sockets 900 100 200; then fail private_owner; fi
+private_extra=1
+if cfip_private_sockets 900 100 200; then fail private_extra; fi
+private_extra=0 private_changed=1
+if cfip_private_sockets 900 100 200; then fail private_changed; fi
+private_changed=0 private_filter='/^ino: 200$/d'
+if cfip_private_sockets 900 100 200; then fail private_missing_owner; fi
+private_filter='/^ino: 400$/d' private_extra=1
+cfip_private_sockets 900 100 200 || fail private_unrelated
+private_filter='/^ino: 400$/d; /^2:/s/01 -/08 -/'
+if cfip_private_sockets 900 100 200; then fail private_closing; fi
 echo 'CFIP_OBSERVER_FIXTURES=PASS'

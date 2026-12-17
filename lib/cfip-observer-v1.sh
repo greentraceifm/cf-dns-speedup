@@ -169,6 +169,40 @@ cfip_owns_sockets() {
   [[ $n == 1 && ( -z $second || $m == 1 ) ]]
 }
 
+cfip_private_sockets() {
+  # Check both sides of the fd inventory. The two expected data sockets
+  # must be the only non-listening TCP sockets owned by this private child.
+  local process=$1 inlet=$2 dial=$3
+  drill_timeout 3 sh -es -- "$process" 2>/dev/null <<'CFIP_PRIVATE' | awk -v a="$inlet" -v b="$dial" '
+    BEGIN {section=0}
+    $1=="sl" && $2=="local_address" {headers++; next}
+    $1=="OWNERS" {if(headers!=2 || section)bad=1; section=1; next}
+    $1=="ino:" && section==1 {owner[$2]++; next}
+    $1=="AFTER" {if(section!=1)bad=1; section=2; next}
+    $1~/^[0-9]+:$/ && section!=1 {
+      if(headers<=section || headers>section+2 || NF<10 || $10!~/^[0-9]+$/)bad=1
+      if($10=="0" || $4=="0A")next
+      if($10==a || $10==b) {
+        if($4!="01" || seen[section,$10]++)bad=1
+        if(section==0)pair[$10]=$2 "/" $3
+        else if(pair[$10]!=($2 "/" $3))bad=1
+      } else extra[$10]=1
+      next
+    }
+    section!=1 {bad=1}
+    END {
+      for(i in extra)if(i in owner)bad=1
+      if(bad || section!=2 || headers!=4 || a==b || owner[a]!=1 || owner[b]!=1 ||
+         seen[0,a]!=1 || seen[0,b]!=1 || seen[2,a]!=1 || seen[2,b]!=1)exit 1
+    }'
+    cat /proc/net/tcp /proc/net/tcp6
+    echo OWNERS
+    cat /proc/"$1"/fdinfo/[0-9]*
+    echo AFTER
+    cat /proc/net/tcp /proc/net/tcp6
+CFIP_PRIVATE
+}
+
 cfip_loopback_rows() {
   # The SOCKS client and server share an address. Require the exact forward
   # and reverse ports and both counters, not just another connection to 1070.
@@ -209,12 +243,15 @@ cfip_observe_frame() {
     cfip_socket_ids "${pair% *}" "$port" "${pair#* }" "$byte_edge") || return 1
   read -r client inbound outbound <<<"$ids"
   observer_issue=owner
-  cfip_owns_sockets "$curl_pid" "$client" && cfip_owns_sockets "$owner" "$inbound" "$outbound" || return 1
+  cfip_owns_sockets "$curl_pid" "$client" || return 1
   if [[ $port == 1070 ]]; then
+    cfip_owns_sockets "$owner" "$inbound" "$outbound" || return 1
     observer_issue=loopback
     cfip_loopback_progress "${pair% *}" "$size" "$reply" || return 1
     observer_issue=edge_activity
     cfip_check_edge "${pair#* }" || return 1
+  else
+    cfip_private_sockets "$owner" "$inbound" "$outbound" || return 1
   fi
   observer_issue=process
   drill_stat "$owner" && [[ $proc_birth == "$generation" && $proc_state != Z ]] || return 1

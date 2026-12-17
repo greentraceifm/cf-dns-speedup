@@ -73,6 +73,28 @@ class Qualification(unittest.TestCase):
                 caller.close()
                 self.assertFalse(owns())
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_private_child_rejects_concurrent_socket(self):
+        with socket.socket() as listener, socket.socket() as caller:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            caller.connect(listener.getsockname())
+            with listener.accept()[0] as inlet:
+                ids = [str(os.fstat(s.fileno()).st_ino) for s in (inlet, caller)]
+
+                def private_pair() -> bool:
+                    return subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c",
+                         'source "$1"; drill_timeout() { timeout "$@"; }; cfip_private_sockets "$2" "$3" "$4"',
+                         "observer", str(rot.OBSERVER), str(os.getpid()), *ids], timeout=6).returncode == 0
+
+                self.assertTrue(private_pair())
+                with socket.create_connection(listener.getsockname(), timeout=2) as extra:
+                    self.assertFalse(private_pair())
+                    extra.sendall(b"test")
+                caller.close()
+                self.assertFalse(private_pair())
+
     def test_observation_wire(self):
         stamp = self.intent["start"]
         lines = ["RETEST_RESERVED=83886080"]
@@ -93,6 +115,13 @@ class Qualification(unittest.TestCase):
             rot.record_response(result, "\n".join(rows).encode(), stamp+40)
             return q.receipt(self.intent, result)
         self.assertEqual(parse(lines)["level"], "L2")
+        for diagnostic, expected in (("PRIVATE_OPENS=1 3 2", [dict(active=3, passive=2)]),
+                                     ("PRIVATE_OPENS=2 3 2", None),
+                                     ("PRIVATE_OPENS=1 3 2 private", None)):
+            result = dict(self.intent, incumbent=OLD, production_samples=0)
+            rot.record_response(result, "\n".join([diagnostic]+lines).encode(), stamp+40)
+            self.assertEqual(result.get("private_opens"), expected)
+            self.assertEqual(q.receipt(self.intent, result)["level"], "L2")
         for bad in (lines[:2]+lines[3:], lines[:1]+lines[2:], lines[:-3]+lines[-2:],
                     lines[:1]+[lines[1].replace("file_bytes=20971520", "file_bytes=1")]+lines[2:],
                     lines[:1]+[lines[1].replace("5.000000", "5.000001")]+lines[2:],

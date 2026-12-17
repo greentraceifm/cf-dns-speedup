@@ -608,6 +608,26 @@ ${new/1002/1003}"
   [[ $waited == 2 && $delta == 0 ]] || fail delayed_pair
 )
 
+(
+  measure=--measure-retest port=19171 waited=0
+  drill_limits "$measure"
+  drill_require_time() { :; }
+  sleep() { ((waited+=1)); }
+  cfip_observe_frame() { :; }
+  cfip_private_sockets() { :; }
+  drill_opens() { echo "$((30+waited)) 20"; }
+  drill_delta_frame() { echo "old client edge"; }
+  [[ $(drill_baseline) == 'PRIVATE_OPENS=1 1 0' ]] || fail private_background
+  if (port=1070; drill_baseline) 2>/dev/null; then fail shared_background; fi
+  if (measure=--calibrate-active; drill_baseline) 2>/dev/null; then fail calibration_background; fi
+  if (unset -f cfip_private_sockets; drill_baseline) 2>/dev/null; then fail private_unobserved; fi
+  drill_delta_frame() { echo "old client edge$waited"; }
+  if (drill_baseline) 2>/dev/null; then fail private_production_churn; fi
+  drill_delta_frame() { echo "old client edge"; }
+  drill_opens() { echo "$((30-waited)) 20"; }
+  if (drill_baseline) 2>/dev/null; then fail private_reset; fi
+)
+
 if [[ $OSTYPE != linux* ]]; then
   echo 'profile drill budget tests passed (Linux process and flock checks skipped)'
   exit 0

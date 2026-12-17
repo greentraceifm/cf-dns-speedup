@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-055",
+  "reason": "Bind private measurements to an exclusive TCP socket pair before separating unrelated host opens from the L2 preflight.",
+  "scope": ["lib", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore observer, drill and rotation together from 1f5c9d4a08d9fdcd3b3770627eaab9be2ee3bcbb. Recalibrate the resulting executor.",
+  "pending": "Shadow only. Validate the first current-executor receipt. Shared production legs retain the full TCP veto. No scheduling or DNS changes."
+}
