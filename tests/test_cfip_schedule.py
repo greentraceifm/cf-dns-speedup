@@ -7,6 +7,26 @@ import cfip_schedule as schedule
 
 
 class Schedule(unittest.TestCase):
+    def test_single_windows_owner(self):
+        day = 20000*schedule.DAY-28800
+        cost = 0
+        for hour in range(24):
+            tick = day+hour*3600+2400
+            due = [dict(ip="104.17.1.2", task_id=f"l2:{tick//1800}:104.17.1.2", reason="test", expires=0)]
+            result = schedule.queues(tick, "104.17.1.1", due, cost, 0)["choices"]["windows"]
+            self.assertIsNone(schedule.windows_task(tick-1))
+            self.assertIsNone(schedule.windows_task(tick+300))
+            if hour in (0, 2, 7, 10, 13, 16, 19):
+                self.assertEqual(result["proposed"]["calibration_layout"], schedule.PAIR)
+            elif hour in (6, 9, 12, 15, 18, 21):
+                self.assertEqual(result["proposed"]["reason"], "test")
+            else:
+                self.assertIsNone(result["proposed"])
+                continue
+            cost += result["proposed"]["cost"]
+        self.assertEqual(cost, 760*1024**2)
+        self.assertLess(cost, schedule.SHADOW_LIMIT)
+
     def test_pair_and_abba_share_task_but_not_cost(self):
         now = 20000*86400-28800+18*3600+600
         inputs = dict(now=now, active="104.17.1.1", due=[], last_start=0,

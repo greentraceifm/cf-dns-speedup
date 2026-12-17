@@ -86,6 +86,22 @@ class DispatchAudit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.outcome(dict(row, selection="same_task"), [], self.tick)
 
+    def test_calibration_is_distinct_from_candidate(self):
+        tick = self.tick + 3600
+        job = schedule.queues(tick, "104.17.1.1", [], 0, 0,
+                              calibration_layout=schedule.PAIR)["choices"]
+        report = dict(self.capture(), tick=tick, sampled=tick-30,
+                      windows=audit.choice(job["windows"]["proposed"]),
+                      sidecar=audit.choice(job["sidecar"]["proposed"]))
+        item = dict(self.item, start=tick+5, end=tick+65, mode="calibration",
+                    status="calibration_complete", level="CAL", calibration_layout=schedule.PAIR,
+                    task_id=job["windows"]["proposed"]["task_id"], reserved=schedule.GROUP,
+                    observed=schedule.GROUP)
+        for changes, expected in (({}, "matched_calibration"), ({"mode": "isolated"}, "different_task"),
+                                  ({"level": "L2"}, "drift"), ({"calibration_layout": schedule.ABBA}, "drift"),
+                                  ({"status": "busy"}, "incomplete")):
+            self.assertEqual(audit.outcome(report, [dict(item, **changes)], tick+120), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

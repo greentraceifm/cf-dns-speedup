@@ -14,6 +14,18 @@ DISCOVERY = 210*60  # 03:30 Beijing, earliest daily trigger
 SHADOW_LIMIT = LIMIT - (200 + 44) * 1024**2
 ABBA = "active_calibration_v1"
 PAIR = "active_pair_v1"
+CANDIDATE_HOURS = (6, 9, 12, 15, 18, 21)
+CALIBRATION_HOURS = (0, 2, 7, 10, 13, 16, 19)
+
+
+def windows_task(epoch: int) -> str | None:
+    """One Windows owner. A missed trigger cannot borrow a later slot."""
+    hour, second = divmod((epoch+28800) % DAY, 3600)
+    if not 2400 <= second < 2700 or protected_time(epoch):
+        return None
+    if hour in CALIBRATION_HOURS:
+        return "calibrate"
+    return "candidate" if hour in CANDIDATE_HOURS else None
 
 
 def protected_time(epoch: int) -> bool:
@@ -23,7 +35,7 @@ def protected_time(epoch: int) -> bool:
 
 def planning_limit(epoch: int, cadence: str) -> int:
     if cadence == "windows":
-        return LIMIT
+        return SHADOW_LIMIT
     # Leave room for a calibration and a retest in each later daytime period.
     hour = (epoch+28800) % DAY // 3600
     return SHADOW_LIMIT - 4*GROUP*sum(hour < start for start in (6, 12, 18))
@@ -58,9 +70,13 @@ def queues(now: int, active: str, due: list[dict], reserved: int, last_start: in
     # Alternate calibration and discovery; a due renewal takes priority.
     order = ("renew", "calibrate", "test") if now//1800 % 2 == 0 else ("renew", "test", "calibrate")
     choices = {}
-    for name, tick, allowed in (("windows", second//60 % 180 == 40 and 6 <= second//3600 <= 21,
-                                 ("renew", "test")), ("sidecar", second//60 % 30 == 10, order)):
+    task = windows_task(now)
+    windows = ("calibrate",) if task == "calibrate" else ("renew", "test")
+    for name, tick, allowed in (("windows", task is not None, windows),
+                                 ("sidecar", second//60 % 30 == 10, order)):
         job = next((groups[k][0] for k in allowed if groups[k]), None)
+        if name == "windows" and task == "calibrate":
+            job = dict(calibration, calibration_layout=PAIR, cost=GROUP)
         reason = stop or ("off_tick" if not tick else "empty" if not job else
                           "budget" if job["cost"]+reserved > planning_limit(now, name) else None)
         choices[name] = dict(skip=reason, proposed=None if reason else job)
@@ -122,7 +138,7 @@ def plan(now: int, candidates: list[dict], reserved: int, last_start: int,
         raise ValueError("invalid snapshot")
     day = (now + 28800) // DAY * DAY - 28800
     if cadence == "windows":
-        times = [day + h*3600 + 2400 for h in range(6, 22, 3)]
+        times = [day + h*3600 + 2400 for h in CANDIDATE_HOURS]
     elif cadence == "sidecar":
         times = list(range(day + 600, day + DAY, 1800))
     else:

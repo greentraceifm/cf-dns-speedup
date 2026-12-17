@@ -39,10 +39,11 @@ def validate(report: dict, now: int) -> None:
                 raise ValueError("missing skip")
         elif (skip is not None or not HASH.fullmatch(job["task"]) or job["layout"] not in costs
               or type(job["cost"]) is not int or job["cost"] != costs[job["layout"]]
-              or reserved+job["cost"] > schedule.planning_limit(tick, name)
+              or reserved+job["cost"] > (schedule.LIMIT if name == "windows" and job["layout"] != schedule.PAIR
+                                          else schedule.planning_limit(tick, name))
               or schedule.protected_time(tick)
-              or name == "windows" and (job["layout"] == schedule.PAIR or
-                  (tick+28800) % schedule.DAY not in range(24000, 79200, 10800))):
+              or name == "windows" and schedule.windows_task(tick) != (
+                  "calibrate" if job["layout"] == schedule.PAIR else "candidate")):
             raise ValueError("invalid proposal")
     old, new = report["windows"], report["sidecar"]
     if report["selection"] != ("both_idle" if old is None and new is None else
@@ -119,19 +120,21 @@ def outcome(report: dict, records: list[dict], now: int) -> str:
         raise ValueError("future receipt")
     if not tick <= item["start"] < tick+60:
         return "off_tick"
+    pair = expected["layout"] == schedule.PAIR
     if (inv.digest(item["task_id"].encode("ascii")) != expected["task"]
-            or item["mode"] != "isolated"):
+            or item["mode"] != ("calibration" if pair else "isolated")):
         return "different_task"
     if item["reserved"] is not None and item["reserved"] != expected["cost"]:
         return "drift"
-    if item["status"] not in ("renewed", "isolated_complete"):
+    if item["status"] != {"renew": "renewed", "test": "isolated_complete",
+                          schedule.PAIR: "calibration_complete"}[expected["layout"]]:
         return "incomplete"
-    if (item["level"] != "L2" or item["reserved"] != expected["cost"] or item["observed"] != expected["cost"]
-            or expected["layout"] != ("renew" if item["status"] == "renewed" else "test")
+    if (item["level"] != ("CAL" if pair else "L2") or item["reserved"] != expected["cost"]
+            or item["observed"] != expected["cost"] or pair and item.get("calibration_layout") != schedule.PAIR
             or item["environment"]["executor"] != report["executor"]
             or inv.digest(inv.encode(item["environment"])) != report["environment"]):
         return "drift"
-    return "matched_execution"
+    return "matched_calibration" if pair else "matched_execution"
 
 
 def summary(directory: Path, now: int) -> dict:

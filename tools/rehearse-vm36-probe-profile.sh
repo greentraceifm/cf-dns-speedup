@@ -1160,6 +1160,9 @@ cp -- "$RUNTIME_JSON" "$tmp/baseline"
 baseline_sha=$(sha256sum <"$tmp/baseline")
 if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
   initial_environment=$(calibration_environment) || die "calibration environment rejected"
+  if [[ ${cfip_scheduled_env+x} ]]; then
+    [[ $cfip_scheduled_env == "$initial_environment" ]] || die "calibration environment rejected"
+  fi
   if [[ $measure == --measure-renew ]]; then
     [[ ${cfip_renew_env:-} == "$initial_environment" ]] || die "calibration environment rejected"
   fi

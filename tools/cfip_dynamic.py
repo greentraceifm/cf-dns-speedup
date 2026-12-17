@@ -138,12 +138,7 @@ def audit(*, sidecar: bool = False, check_environment: bool = False,
     with audit_stage("environment_start"):
         current = rotation.current_environment(slots["auto"]) if check_environment or reviewed is not None else None
     with audit_stage("budget"):
-        raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", timeout=15,
-            payload=b"""set -eu
-f=/root/cf-dns-speedup/shadow-download.budget
-[ -f "$f" ] && [ ! -L "$f" ] && [ "$(wc -c <"$f")" -le 24 ] || exit 1
-cat "$f"
-""")
+        raw = rotation.read_budget()
         now = int(time.time())
         reserved = cfip_schedule.ledger(raw, now)
     if abs(now-stamp) > 90:

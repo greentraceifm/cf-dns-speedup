@@ -29,6 +29,38 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_scheduled_dispatch(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(rot, "HOME", home))
+        stamp = (NOW+28800)//86400*86400-28800+7*3600+2400
+        env = dict.fromkeys(("passwall", "xray", "binary", "profile", "dependencies"), "b"*64)
+        env["executor"] = rot.executor_digest()
+        pin = rot.inv.digest(rot.inv.encode(env))
+        clock = self.enterContext(patch.object(rot.time, "time", return_value=stamp-1))
+        live = self.enterContext(patch.object(rot, "preflight", return_value=({"final": 0}, stamp, SLOTS)))
+        self.enterContext(patch.object(rot, "current_environment", return_value=env))
+        budget = self.enterContext(patch.object(rot, "read_budget", return_value=f"{stamp} 0\n".encode()))
+        read = self.enterContext(patch.object(rot.source, "_read_bytes", side_effect=ValueError("timeout")))
+        self.assertEqual(rot.run(True, scheduled=pin)["reason"], "off_tick")
+        live.assert_not_called()
+        clock.return_value = stamp
+        with self.assertRaises(rot.PreflightError):
+            rot.run(True, scheduled="a"*64)
+        budget.assert_not_called()
+        budget.return_value = f"{stamp} {rot.schedule.SHADOW_LIMIT}\n".encode()
+        self.assertEqual(rot.run(True, scheduled=pin)["reason"], "budget")
+        budget.return_value = f"{stamp} 0\n".encode()
+        self.assertEqual(rot.run(False, scheduled=pin)["calibration_layout"], rot.schedule.PAIR)
+        read.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            rot.run(True, scheduled=pin)
+        self.assertIn(b"readonly cfip_scheduled_env=", read.call_args.kwargs["payload"])
+        self.assertIn(b"--calibrate-pair", read.call_args.kwargs["payload"])
+        self.assertEqual(rot.run(True, scheduled=pin)["reason"], "global_cooldown")
+        read.assert_called_once()
+        live.return_value = ({"final": 3}, stamp, SLOTS)
+        self.assertEqual(rot.run(True, scheduled=pin)["reason"], "reserve_target_met")
+
     def test_protected_discovery_and_sync(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (home / "inventory").mkdir()

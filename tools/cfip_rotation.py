@@ -242,7 +242,7 @@ def renewal_expiry(prior: dict, now: int) -> int:
 
 
 def wire(ip, *, calibration=False, window=False, renewal=False, environment=None, inspect_env=False,
-         single_pair=False):
+         single_pair=False, scheduled_env=None):
     ip = str(source.project_ip(ip))
     if (window or inspect_env) and (not calibration or (window and inspect_env)):
         raise ValueError("window requires calibration guard")
@@ -266,6 +266,13 @@ def wire(ip, *, calibration=False, window=False, renewal=False, environment=None
     guard = monitor_guard() if calibration and not (window or inspect_env) else ""
     if guard:
         binding = "readonly cfip_phase_wait=${CFIP_PHASE_WAIT:?}\n"
+    if scheduled_env is not None:
+        if (not qualification.calibration.valid_environment(scheduled_env)
+                or scheduled_env["executor"] != executor_digest()
+                or renewal and environment != scheduled_env):
+            raise ValueError("scheduled environment changed")
+        expected = " ".join(scheduled_env[k] for k in ("passwall", "xray", "dependencies", "binary", "profile"))
+        binding += f"readonly cfip_scheduled_env='{expected}'\n"
     observer = OBSERVER.read_text(encoding="ascii")
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
@@ -890,24 +897,53 @@ def preflight() -> tuple[dict, int, dict]:
     return production, stamp, {k: str(v) for k, v in occupied.items()}
 
 
-def run(execute: bool, *, calibration: bool = False, single_pair: bool = False) -> dict:
+def read_budget() -> bytes:
+    return source._read_bytes(source.VM36 + " --stdin", timeout=15,
+        payload=b"""set -eu
+f=/root/cf-dns-speedup/shadow-download.budget
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(wc -c <"$f")" -le 24 ] || exit 1
+cat "$f"
+""")
+
+
+def run(execute: bool, *, calibration: bool = False, single_pair: bool = False,
+        scheduled: str | None = None) -> dict:
+    scheduled_env = None
+    if scheduled is not None:
+        if calibration or single_pair or not qualification.HASH.fullmatch(scheduled):
+            raise ValueError("invalid scheduled invocation")
+        triggered = int(time.time())
+        task = schedule.windows_task(triggered)
+        if task is None:
+            return dict(status="skip", reason="off_tick", production_samples=0)
+        single_pair = calibration = task == "calibrate"
     if single_pair and not calibration:
         raise ValueError("pair requires calibration")
     archive, state = HOME / "inventory", HOME / "rotation"
     if state.is_symlink() or (not calibration and (not archive.is_dir() or archive.is_symlink())):
         raise ValueError("private archive unavailable")
     production, stamp, slots = preflight()
+    if scheduled is not None:
+        if production["final"] >= 3:
+            return dict(status="skip", reason="reserve_target_met", production=production, production_samples=0)
+        scheduled_env = current_environment(slots["auto"])
+        if inv.digest(inv.encode(scheduled_env)) != scheduled:
+            raise PreflightError("environment_changed")
     if schedule.protected_time(stamp):
         return dict(status="skip", reason="protected", production=production, production_samples=0)
     if calibration:
         cycle, origin, rows = f"active-{stamp//1800}", "live_slots", []
     else:
         cycle, origin, rows = candidates(archive, slots, stamp, collect_missing=execute)
+    if scheduled is not None:
+        balance = read_budget()
     now = int(time.time())
     if not -5 <= now-stamp <= 90:
         raise ValueError("stale VM36 clock")
     if schedule.protected_time(now):
         return dict(status="skip", reason="protected", production=production, production_samples=0)
+    if scheduled is not None and (triggered//1800 != now//1800 or schedule.windows_task(now) != task):
+        return dict(status="skip", reason="off_tick", production=production, production_samples=0)
     attempts = previous_runs(state, now)
     pending = queue(rows, attempts, now, dynamic=True)
     days = {}
@@ -949,10 +985,15 @@ def run(execute: bool, *, calibration: bool = False, single_pair: bool = False) 
         if renew:
             result["renewal_parent"] = prior["renewal_parent"]
         result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test", renewal=renew)
+    if scheduled is not None:
+        cost = schedule.GROUP if single_pair or renew else 2*schedule.GROUP
+        if schedule.ledger(balance, now)+cost > schedule.SHADOW_LIMIT:
+            result.update(status="skip", reason="budget")
+            return result
     if not execute:
         return result
     payload = wire(ip, calibration=calibration, renewal=renew, single_pair=single_pair,
-                   environment=prior["renewal_environment"] if renew else None)
+                   environment=prior["renewal_environment"] if renew else None, scheduled_env=scheduled_env)
     state.mkdir(mode=0o700, exist_ok=True)
     # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
     key = now // 1800
@@ -989,12 +1030,13 @@ if __name__ == "__main__":
     mode.add_argument("--calibrate-active", action="store_true", help="compare auto to its isolated copy")
     mode.add_argument("--calibrate-pair", action="store_true", help="one production and one isolated auto leg")
     mode.add_argument("--window", action="store_true", help="check passive calibration conditions only")
+    mode.add_argument("--scheduled", metavar="ENV_SHA256", help="select a fixed Beijing slot with a reviewed environment")
     try:
         args = parser.parse_args()
         if args.window and (args.once or args.calibrate_active):
             parser.error("--window is standalone")
         report = run(args.once, calibration=args.calibrate_active or args.window or args.calibrate_pair,
-                     single_pair=args.calibrate_pair)
+                     single_pair=args.calibrate_pair, scheduled=args.scheduled)
         if args.window and report["status"] == "plan":
             payload = wire(report["ip"], calibration=True, window=True)
             lines = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90).decode().splitlines()
