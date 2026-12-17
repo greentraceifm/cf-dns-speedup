@@ -29,6 +29,14 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_passive_diagnostics(self):
+        report = rot.window_result(["CAL_TRANSIENT=closing", "CAL_INVALID=owner_missing",
+                                    "production baseline busy before reservation reason=frame", "DRILL_RC=1"])
+        self.assertEqual(report["transient_state"], "closing")
+        self.assertEqual(report["invalid_frame"], "owner_missing")
+        self.assertEqual(rot.frame_counts(["CAL_INVALID=private", "CAL_TRANSIENT=other",
+                                           "CAL_TRANSIENT=closing"]), {})
+
     def test_calibration_byte_reason(self):
         for code in ("pair", "private", "pair frames=3\nCAL_BYTE_REJECT=pair"):
             report = dict(mode="calibration")

@@ -347,12 +347,20 @@ def fallback_evidence(lines: list[str], result: dict) -> dict:
 
 
 def frame_counts(lines: list[str]) -> dict:
+    details = {}
+    for prefix, key, allowed in (
+        ("CAL_TRANSIENT=", "transient_state", {"opening", "closing", "other"}),
+        ("CAL_INVALID=", "invalid_frame", {"header", "baseline", "format", "owner_missing", "duplicate"}),
+    ):
+        values = [s[len(prefix):] for s in lines if s.startswith(prefix)]
+        if len(values) == 1 and values[0] in allowed:
+            details[key] = values[0]
     frames = [s for s in lines if s.startswith("ordinary_frame ")]
     fields = ("invalid", "transient", "unexpected", "lost", "outbound", "caller", "inbound")
     pattern = "ordinary_frame " + " ".join(key + r"=([0-9]{1,6})" for key in fields)
     if len(frames) == 1 and (match := re.fullmatch(pattern, frames[0])):
-        return {"frame_counts": dict(zip(fields, map(int, match.groups())))}
-    return {}
+        details["frame_counts"] = dict(zip(fields, map(int, match.groups())))
+    return details
 
 
 def busy_reason(lines: list[str]) -> str:
@@ -447,10 +455,6 @@ def record_response(result, raw, end):
                 result.update(byte_issue=match[1], byte_frames=int(match[2]))
             result.update(frame_counts(lines))
         if calibration and result["reason"] == "calibration_production_peer":
-            states = [s for s in lines if s.startswith("CAL_TRANSIENT=")]
-            if len(states) == 1 and states[0] in ("CAL_TRANSIENT=opening", "CAL_TRANSIENT=closing",
-                                                  "CAL_TRANSIENT=other"):
-                result["transient_state"] = states[0].split("=")[1]
             codes = [s for s in lines if s.startswith("CAL_PEER_REJECT=")]
             if len(codes) == 1 and codes[0].split("=", 1)[1] in {
                     "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts"}:

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-025",
+  "reason": "Distinguish invalid socket observations and TCP transitions in passive calibration without exposing endpoints",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test_cfip_rotation.py", "test-profile-drill-limits.sh"],
+  "deploy": [],
+  "rollback": "b0fbd022bab665f65778357b833d2d95d8c5b145",
+  "pending": "Keep rejection on ambiguous ownership"
+}

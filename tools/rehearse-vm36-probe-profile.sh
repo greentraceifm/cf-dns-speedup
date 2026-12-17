@@ -422,12 +422,12 @@ drill_delta_frame() {
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
         -v report="${4:-0}" -v handshake="${5:-0}" '
-    $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad=1; next}
+    $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad="baseline"; next}
     $1=="Proto" && /PID\/Program/ {header++; next}
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
-      if(!header || NF!=7)bad=1
-      if(r==edge && $6!="TIME_WAIT" && $7=="-")bad=1
+      if(!header || NF!=7)bad="format"
+      if(r==edge && $6!="TIME_WAIT" && $7=="-")bad="owner_missing"
       if(index($7,client)==1 && r=="127.0.0.1:1070" && $6=="ESTABLISHED"){c=l; nc++}
       if(index($7,owner)!=1)next
       key=l SUBSEP r
@@ -436,7 +436,7 @@ drill_delta_frame() {
         if($6=="SYN_SENT" && r==edge && !(key in old))opening++
         else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)closing++
       }
-      if(seen[key]++)bad=1
+      if(seen[key]++)bad="duplicate"
       if(base){print "old",l,r; next}
       if(key in old)next
       if(l=="127.0.0.1:1070"){ingress[r]++; ni++; next}
@@ -451,6 +451,7 @@ drill_delta_frame() {
         exit 0
       }
       if(header!=1 || bad || transient || unexpected || lost || n>1 || nc>1 || ni>1) {
+        if(report && (header!=1 || bad))printf "CAL_INVALID=%s\n",(header!=1 ? "header" : bad) > "/dev/stderr"
         if(report && transient)printf "CAL_TRANSIENT=%s\n", (opening ? "opening" : (closing ? "closing" : "other")) > "/dev/stderr"
         if(report)printf "ordinary_frame invalid=%d transient=%d unexpected=%d lost=%d outbound=%d caller=%d inbound=%d\n",
           (header!=1 || bad),transient,unexpected,lost,n,nc,ni > "/dev/stderr"
