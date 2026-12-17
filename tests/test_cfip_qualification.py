@@ -521,8 +521,20 @@ class Qualification(unittest.TestCase):
             self.assertEqual((audit["current_pairs"], audit["reviewed_samples"]), (20, 1))
             self.assertFalse(audit["production_authorized"] or audit["apply"])
             env.side_effect = [ENV, dict(ENV, binary="b"*64)]
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(dynamic.AuditError, "^environment_changed$"):
                 dynamic.audit(review=path, review_pin=pin)
+
+    def test_audit_reports_only_fixed_stage_on_read_failure(self):
+        with patch.object(rot.source, "read_live_slots", side_effect=ValueError("sensitive input")):
+            with self.assertRaisesRegex(dynamic.AuditError, "^slots_start$"):
+                dynamic.audit()
+        with patch.object(rot.source, "read_live_slots", return_value=(None, NOW, SLOTS)), \
+                patch.object(rot.source, "_read_bytes", return_value=b"bad ledger"):
+            with self.assertRaisesRegex(dynamic.AuditError, "^budget$"):
+                dynamic.audit()
+            with patch.object(rot, "current_environment", side_effect=OSError("private path")):
+                with self.assertRaisesRegex(dynamic.AuditError, "^environment_start$"):
+                    dynamic.audit(check_environment=True)
 
     def test_calibration_requires_local_progress(self):
         for key, value in (("loop_frames", 1), ("loop_frames", 4), ("loop_progress_bytes", True),

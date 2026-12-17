@@ -2,6 +2,8 @@
 
 ## V3.3 跨机排队核对
 
+060 的 `CFIP_DYNAMIC=BLOCKED stage=...` 仅报告失败阶段。`slots_start/end` 和 `environment_start/end` 分别为前后读取，`environment_changed`、`slots_changed_or_stale` 表示复核不一致或超时。`budget`、`inventory`、`rotation`、`sidecar`、`sidecar_projection`、`legacy`、`qualification` 分别检查预算、库存、轮测历史、实时计划、预测、旧资格和新账本。失败时不产生审计结果，不消费测速预算，不自动重试。
+
 059 的 `qualification.candidates` 按有效库存顺序列出五日内最后一次非跳过的测量、库存截止和 L2 原始截止时间，时间均为 Unix 秒。`unmeasured` 仅表示新账本缺少该次测量，`test_failed` 表示未取得 L2。`gaps` 与各档 `replay[].gaps` 需合看。`reviewed_until` 是库存、成绩、评审及绑定校准样本中最早的截止时间，后续失败、环境漂移或换槽可提前失效。各档回放布尔值求和应与汇总一致。此报告不签发生产资格。
 
 056 的 `qualification.renewal_followup` 对照两段试验与其后首个实际复测。须有同环境、同现役、未过期的四段父记录，后续独立四段须在试验到期前完成。分别统计各档持续达标、跌破、改善和持续未达标，单列中断、过期、缺少父记录、环境变化和待验证。已确认的预扣前跳过不算实测。延时复核受时段影响，不能替代同时段独立验证或授予生产资格。传入 `--check-environment` 时，`qualification.isolated` 只保留最近一次环境变更后与当前环境一致的有效成绩。顶层 `isolated` 保留旧流程的历史对照口径。

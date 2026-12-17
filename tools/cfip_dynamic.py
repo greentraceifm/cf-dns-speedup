@@ -1,15 +1,31 @@
 """Read-only V3.3 inventory and budget replay. No measurement or DNS update."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import time
+from typing import Iterator
 
 import cfip_rotation as rotation
 import cfip_schedule
 import cfip_qualification
 from cfip_health import validated_slots
 from cfip_v2_shadow import pool
+
+INPUT_ERRORS = (ValueError, TypeError, KeyError, OSError, ArithmeticError, AttributeError, IndexError)
+
+
+class AuditError(ValueError):
+    """Only local stage names may cross the CLI boundary."""
+
+
+@contextmanager
+def audit_stage(name: str) -> Iterator[None]:
+    try:
+        yield
+    except INPUT_ERRORS:
+        raise AuditError(name) from None
 
 
 def budget(size: int, hot: int) -> dict:
@@ -97,25 +113,30 @@ def audit(*, sidecar: bool = False, check_environment: bool = False,
         reviewed = json.loads(rotation.inv.bounded(review))
         if not isinstance(reviewed, dict) or rotation.inv.digest(rotation.inv.encode(reviewed)) != review_pin:
             raise ValueError("unverified review")
-    _, stamp, occupied = rotation.source.read_live_slots()
-    slots = {name: str(ip) for name, ip in occupied.items()}
-    current = rotation.current_environment(slots["auto"]) if check_environment or reviewed is not None else None
-    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", timeout=15,
-        payload=b"""set -eu
+    with audit_stage("slots_start"):
+        _, stamp, occupied = rotation.source.read_live_slots()
+        slots = {name: str(ip) for name, ip in occupied.items()}
+    with audit_stage("environment_start"):
+        current = rotation.current_environment(slots["auto"]) if check_environment or reviewed is not None else None
+    with audit_stage("budget"):
+        raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", timeout=15,
+            payload=b"""set -eu
 f=/root/cf-dns-speedup/shadow-download.budget
 [ -f "$f" ] && [ ! -L "$f" ] && [ "$(wc -c <"$f")" -le 24 ] || exit 1
 cat "$f"
 """)
-    now = int(time.time())
-    reserved = cfip_schedule.ledger(raw, now)
+        now = int(time.time())
+        reserved = cfip_schedule.ledger(raw, now)
     if abs(now-stamp) > 90:
-        raise ValueError("clock")
-    history = rotation.collector.verified_history(rotation.HOME / "inventory", now)
-    if not history:
-        raise ValueError("no delivery")
-    manifests = [p["inventory"] for _, p in history]
-    attempts = rotation.previous_runs(rotation.HOME / "rotation", now)
-    data = snapshot(manifests, slots, now, attempts)
+        raise AuditError("clock")
+    with audit_stage("inventory"):
+        history = rotation.collector.verified_history(rotation.HOME / "inventory", now)
+        if not history:
+            raise ValueError("no delivery")
+        manifests = [p["inventory"] for _, p in history]
+    with audit_stage("rotation"):
+        attempts = rotation.previous_runs(rotation.HOME / "rotation", now)
+        data = snapshot(manifests, slots, now, attempts)
     expiry = {r["ip"]: r["expires"] for r in data["retained"]}
     latest = rotation.latest_attempts(attempts, now)
     isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]
@@ -125,26 +146,33 @@ cat "$f"
     inputs = dict(now=now, active=slots["auto"], due=data["queue"], reserved=reserved, last_start=last)
     data["dispatch"] = cfip_schedule.queues(**inputs)
     if sidecar:
-        data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
+        with audit_stage("sidecar"):
+            data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
         forecast = common_tick(manifests, slots, attempts, now, reserved)
         data["common_tick_projection"] = None
         if forecast is not None:
             planned = cfip_schedule.queues(**forecast)
-            comparison = compare_sidecar(forecast, planned, sampled_at=now)
+            with audit_stage("sidecar_projection"):
+                comparison = compare_sidecar(forecast, planned, sampled_at=now)
             data["common_tick_projection"] = dict(comparison, choices=planned["choices"],
                                                   sampled_at=now, reserved_bytes=reserved)
-    live = rotation.production_status()
+    with audit_stage("legacy"):
+        live = rotation.production_status()
     if current is not None:
-        if rotation.current_environment(slots["auto"]) != current:
-            raise ValueError("environment changed during audit")
-        _, end, after = rotation.source.read_live_slots()
+        with audit_stage("environment_end"):
+            checked = rotation.current_environment(slots["auto"])
+        if checked != current:
+            raise AuditError("environment_changed")
+        with audit_stage("slots_end"):
+            _, end, after = rotation.source.read_live_slots()
         if occupied != after or not stamp <= end <= stamp+180 or abs(end-time.time()) > 90:
-            raise ValueError("stale slot snapshot")
+            raise AuditError("slots_changed_or_stale")
         # Expire observations at readback, even when the review spans a TTL boundary.
         now = max(now, end, int(time.time()))
-    data["qualification"] = cfip_qualification.compare(
-        cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"],
-        reviewed=reviewed, current=current, review_pin=review_pin)
+    with audit_stage("qualification"):
+        data["qualification"] = cfip_qualification.compare(
+            cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"],
+            reviewed=reviewed, current=current, review_pin=review_pin)
     data["thresholds"] = [
         dict(minimum_MiBps=cut, inventory=sum(r["minimum"] >= cut for r in data["retained"]),
              isolated=sum(r["minimum_MiBps"] >= cut for r in data["isolated"]))
@@ -171,5 +199,7 @@ if __name__ == "__main__":
     try:
         print(json.dumps(audit(sidecar=args.compare_sidecar, check_environment=args.check_environment,
                                review=args.review, review_pin=args.review_pin), sort_keys=True, allow_nan=False))
-    except (ValueError, TypeError, KeyError, OSError, ArithmeticError, AttributeError):
+    except AuditError as exc:
+        raise SystemExit(f"CFIP_DYNAMIC=BLOCKED stage={exc}") from None
+    except INPUT_ERRORS:
         raise SystemExit("CFIP_DYNAMIC=BLOCKED unverified input") from None
