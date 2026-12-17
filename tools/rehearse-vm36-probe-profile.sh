@@ -478,23 +478,33 @@ drill_baseline() {
 # Require a quiet interval before charging an active group. This cannot
 # establish transfer attribution, which is checked separately on each leg.
 drill_quiet_window() {
-  local first snapshot final i
+  local first snapshot final i current stable=0 last_change=frame
   quiet_issue=counters
   first=$(drill_opens) || return 1
   quiet_issue=frame
   snapshot=$(drill_delta_frame "" 0 1 1) || return 1
-  for i in 1 2 3; do
+  for i in 1 2 3 4 5 6; do
     drill_require_time 5
     sleep 1 || return 1
     quiet_issue=frame
     final=$(drill_delta_frame "" 0 1 1) || return 1
-    quiet_issue=socket_change
-    [[ $snapshot == "$final" ]] || return 1
     quiet_issue=counters
-    final=$(drill_opens) || return 1
-    quiet_issue=tcp_change
-    [[ $first == "$final" ]] || return 1
+    current=$(drill_opens) || return 1
+    if [[ $snapshot != "$final" || $first != "$current" ]]; then
+      last_change=tcp_change
+      if [[ $snapshot != "$final" ]]; then last_change=socket_change; fi
+      stable=0
+      # Start a fresh bracket with counters read before the socket snapshot.
+      first=$current
+      quiet_issue=frame
+      snapshot=$(drill_delta_frame "" 0 1 1) || return 1
+    else
+      stable=$((stable+1))
+      if (( stable == 3 )); then return 0; fi
+    fi
   done
+  quiet_issue=$last_change
+  return 1
 }
 
 drill_note_frame() {

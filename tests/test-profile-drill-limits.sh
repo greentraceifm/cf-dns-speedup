@@ -36,6 +36,14 @@ drill_limits --measure-retest
   drill_opens() { echo "20 10"; }
   drill_delta_frame() { echo "old a $elapsed"; }
   if drill_quiet_window; then fail socket_churn; fi
+  [[ $elapsed == 15 && $quiet_issue == socket_change ]] || fail unbounded_churn
+  elapsed=0
+  drill_delta_frame() { echo "old a $((elapsed < 3 ? elapsed : 3))"; }
+  drill_quiet_window || fail transient_change
+  [[ $elapsed == 6 ]] || fail insufficient_stability
+  elapsed=0
+  drill_delta_frame() { echo "old a $((elapsed / 2))"; }
+  if drill_quiet_window; then fail nonconsecutive; fi
 )
 (
   measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1
