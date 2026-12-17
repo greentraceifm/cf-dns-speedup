@@ -597,10 +597,20 @@ drill_wait_quiet() {
   for ((attempt=1; attempt<=limit; attempt++)); do
     if (( attempt == limit )); then drill_quiet_window; return; fi
     if drill_quiet_window 2>/dev/null; then return 0; fi
-    [[ $quiet_issue == frame ]] || return 1
+    # A burst can change a complete frame as well as interrupt one. Retry
+    # only before reservation, with fresh counters, tuples and edge owners.
+    case "$quiet_issue" in
+      frame) ;;
+      tcp_change|socket_change|edge_change|edge_activity)
+        [[ -n ${deadline:-} ]] || return 1 ;;
+      *) return 1 ;;
+    esac
     drill_require_time 6
     # Limit retry starts. The final pass retains its own complete diagnostics.
-    if [[ -n ${deadline:-} ]] && (( tick+1 >= deadline )); then limit=$((attempt+1)); fi
+    if [[ -n ${deadline:-} ]]; then
+      if (( tick+1 >= deadline )); then return 1; fi
+      if (( tick+7 >= deadline )); then limit=$((attempt+1)); fi
+    fi
     sleep 1 || return 1
   done
 }

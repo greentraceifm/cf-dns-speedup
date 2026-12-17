@@ -104,6 +104,23 @@ drill_limits --measure-retest
     if drill_wait_quiet; then fail persistent_active; fi
     [[ $elapsed == 7 ]] || fail active_retry_bound
   )
+  (
+    measure=--calibration-window incumbent=192.0.2.1
+    drill_require_time() { tick=$elapsed; }
+    drill_delta_frame() { echo "old a b"; }
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$((elapsed < 6 ? elapsed : 6))"; }
+    elapsed=0
+    drill_wait_quiet || fail burst_recovery
+    [[ $elapsed == 10 ]] || fail stitched_burst
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
+    elapsed=0
+    if drill_wait_quiet; then fail ongoing_traffic; fi
+    [[ $quiet_issue == edge_activity && $elapsed == 20 ]] || fail burst_retry_bound
+    drill_opens() { return 1; }
+    elapsed=0
+    if drill_wait_quiet; then fail missing_counters; fi
+    [[ $quiet_issue == counters && $elapsed == 0 ]] || fail retried_missing_counters
+  )
   incumbent=192.0.2.1
   drill_delta_frame() { echo "old a b"; }
   cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
