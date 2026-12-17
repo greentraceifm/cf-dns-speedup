@@ -29,6 +29,26 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_protected_discovery_and_sync(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / "inventory").mkdir()
+        self.enterContext(patch.object(rot, "HOME", home))
+        day = (NOW+28800)//86400*86400-28800
+        cutoff = day+210*60-rot.schedule.FINISH
+        self.assertFalse(rot.schedule.protected_time(cutoff-1))
+        self.assertFalse(rot.schedule.protected_time(day+305*60))
+        for stamp in (cutoff, day+220*60, day+275*60, day+305*60-1, day+86400-1):
+            with (patch.object(rot, "preflight", return_value=({"final": 0}, stamp, SLOTS)),
+                  patch.object(rot, "candidates") as inventory, patch.object(rot.inv, "save") as save):
+                for calibration in (False, True):
+                    self.assertEqual(rot.run(True, calibration=calibration)["reason"], "protected")
+                inventory.assert_not_called()
+                save.assert_not_called()
+        with (patch.object(rot, "preflight", return_value=({"final": 0}, cutoff-1, SLOTS)),
+              patch.object(rot.time, "time", return_value=cutoff), patch.object(rot.inv, "save") as save):
+            self.assertEqual(rot.run(True, calibration=True)["reason"], "protected")
+            save.assert_not_called()
+
     def test_renewal_receipt(self):
         original = receipt()
         lines = ["RENEW_RESERVED=41943040"]

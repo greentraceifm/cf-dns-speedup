@@ -326,7 +326,18 @@ class TestV2(unittest.TestCase):
             _, origin, rows = rotation.candidates(self.path, SLOTS, now+30)
             self.assertEqual((origin, len(rows)), ("inventory", 1))
             self.assertFalse(rotation.candidates(self.path, dict(SLOTS, auto=rows[0]["ip"]), now+30)[2])
+            midnight = ((now+28800)//86400+1)*86400-28800
+            cutoff = midnight+rotation.schedule.DISCOVERY-rotation.schedule.FINISH
+            for check in (midnight, midnight+2*3600, cutoff-1):
+                cycle, origin, retained = rotation.candidates(self.path, SLOTS, check, collect_missing=True)
+                self.assertEqual((cycle, origin), (result["receipt"]["cycle"], "inventory"))
+                self.assertEqual([r["ip"] for r in retained], [rows[0]["ip"]])
+            for check in (cutoff, midnight+210*60, midnight+6*3600):
+                with self.assertRaisesRegex(rotation.PreflightError, "inventory_cycle_stale"):
+                    rotation.candidates(self.path, SLOTS, check)
             (self.path / f"receipt-{result['receipt']['cycle']}.json").unlink()
+            with self.assertRaisesRegex(ValueError, "missing current receipt"):
+                rotation.candidates(self.path, SLOTS, midnight, collect_missing=True)
             with self.assertRaisesRegex(ValueError, "missing current receipt"):
                 rotation.candidates(self.path, SLOTS, now+30)
 

@@ -75,12 +75,15 @@ def candidates(archive, slots, now, *, collect_missing=False):
     audit, journal = source.read_latest()
     cycle = collector.natural_cycle(trigger, audit, journal)
     day = datetime.fromtimestamp(now, shadow.LOCAL).date()
-    if (not 0 <= now - audit.exit < shadow.DAY
-            or datetime.fromtimestamp(trigger, shadow.LOCAL).date() != day):
-        raise ValueError("waiting for today's cycle")
+    # The latest scheduled cycle spans midnight. Never fall back to yesterday
+    # once a new discovery can start, even if its timer has not fired yet.
+    cycle_age = (day - datetime.fromtimestamp(trigger, shadow.LOCAL).date()).days
+    overnight = cycle_age == 1 and (now+28800) % shadow.DAY + schedule.FINISH < schedule.DISCOVERY
+    if not 0 <= now - audit.exit < shadow.DAY or (cycle_age != 0 and not overnight):
+        raise PreflightError("inventory_cycle_stale")
     history = collector.verified_history(archive, now)
     # The last pre-inventory invocation can seed diagnostics only, never a receipt.
-    if not history and cycle == "20261212-193224":
+    if not history and not overnight and cycle == "20261212-193224":
         reader = runpy.run_path(str(TOOLS / "replay-midrange-supply.py"))["read_journal"]
         _, samples = reader(journal, audit.report_rows, day, {day: set()}, audit=audit)
         rows = [dict(ip=str(source.project_ip(str(s.ip))), minimum=float(s.minimum),
@@ -88,7 +91,7 @@ def candidates(archive, slots, now, *, collect_missing=False):
                 for s in samples if s.transfer == "complete" and s.minimum >= 2
                 and str(s.ip) not in slots.values()]
         return cycle, "journal_only", rows
-    if (collect_missing and now-audit.exit < shadow.replay.TTL
+    if (collect_missing and not overnight and now-audit.exit < shadow.replay.TTL
             and (not history or history[-1][0]["receipt"]["cycle"] != cycle)):
         collector.collect(archive)
         history = collector.verified_history(archive, int(time.time()))
@@ -894,6 +897,8 @@ def run(execute: bool, *, calibration: bool = False, single_pair: bool = False) 
     if state.is_symlink() or (not calibration and (not archive.is_dir() or archive.is_symlink())):
         raise ValueError("private archive unavailable")
     production, stamp, slots = preflight()
+    if schedule.protected_time(stamp):
+        return dict(status="skip", reason="protected", production=production, production_samples=0)
     if calibration:
         cycle, origin, rows = f"active-{stamp//1800}", "live_slots", []
     else:
@@ -901,6 +906,8 @@ def run(execute: bool, *, calibration: bool = False, single_pair: bool = False) 
     now = int(time.time())
     if not -5 <= now-stamp <= 90:
         raise ValueError("stale VM36 clock")
+    if schedule.protected_time(now):
+        return dict(status="skip", reason="protected", production=production, production_samples=0)
     attempts = previous_runs(state, now)
     pending = queue(rows, attempts, now, dynamic=True)
     days = {}

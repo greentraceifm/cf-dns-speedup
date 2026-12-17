@@ -10,6 +10,7 @@ LIMIT = 1024**3
 WINDOW = 3600
 # Include the SSH round trip, monitor lock and cleanup, not just the drill.
 FINISH = 350
+DISCOVERY = 210*60  # 03:30 Beijing, earliest daily trigger
 SHADOW_LIMIT = LIMIT - (200 + 44) * 1024**2
 ABBA = "active_calibration_v1"
 PAIR = "active_pair_v1"
@@ -17,7 +18,7 @@ PAIR = "active_pair_v1"
 
 def protected_time(epoch: int) -> bool:
     second = (epoch+28800) % DAY
-    return second+FINISH >= DAY or (second+FINISH >= 255*60 and second < 305*60)
+    return second+FINISH >= DAY or (second+FINISH >= DISCOVERY and second < 305*60)
 
 
 def planning_limit(epoch: int, cadence: str) -> int:
