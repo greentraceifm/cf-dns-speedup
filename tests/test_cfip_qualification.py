@@ -309,6 +309,61 @@ class Qualification(unittest.TestCase):
         self.assertEqual(self.compare([entry])["pending_pairs"], 2)
         self.assertEqual(self.compare([entry])["isolated"], 0)
 
+    def test_environment_rollback_restarts_coverage(self):
+        records, review = self.reviewed_fixture()
+        changed = q.receipt(*fixture(records[-1]["start"]-3600))
+        changed["environment"]["profile"] = "a"*64
+        rows = records+[changed]
+        self.assertEqual(self.compare(rows)["current_pairs"], None)
+        self.assertEqual(self.compare(rows, current=ENV)["current_pairs"], 2)
+        with self.assertRaises(ValueError):
+            self.compare(rows, current=ENV, reviewed=review, review_pin=q.inv.digest(q.inv.encode(review)))
+
+    def test_readonly_fingerprint(self):
+        wire = rot.wire(OLD, calibration=True, inspect_env=True)
+        self.assertIn(f"bash -s -- {OLD} --calibration-environment ".encode(), wire)
+        self.assertNotIn(b"health monitor busy", wire)
+        with self.assertRaises(ValueError):
+            rot.wire(OLD, calibration=True, inspect_env=True, window=True)
+        line = "CAL_ENV="+" ".join(["e"*64]*5)
+        with patch.object(rot.source, "_read_bytes") as remote:
+            remote.return_value = (line+"\nDRILL_RC=0\n").encode()
+            self.assertEqual(rot.current_environment(OLD), dict(ENV, executor=rot.executor_digest()))
+            for bad in [line, line+"\nDRILL_RC=90", line+"\n"+line+"\nDRILL_RC=0",
+                        "CAL_ENV=missing\nDRILL_RC=0"]:
+                remote.return_value = bad.encode()
+                with self.assertRaises(ValueError):
+                    rot.current_environment(OLD)
+
+    def test_reviewed_dynamic_audit(self):
+        records, review = self.reviewed_fixture()
+        records.append(q.receipt(self.intent, self.result))
+        pin = q.inv.digest(q.inv.encode(review))
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(rot.source, "read_live_slots", return_value=(None, NOW, SLOTS)), \
+                patch.object(rot.source, "_read_bytes", return_value=f"{NOW} 0\n".encode()), \
+                patch.object(rot, "current_environment", return_value=ENV) as env, \
+                patch.object(rot, "production_status", return_value={"final": 0}), \
+                patch.object(rot.collector, "verified_history",
+                             return_value=[(0, {"inventory": {"completed": NOW, "cycle": "test"}})]), \
+                patch.object(rot, "previous_runs", return_value=[]), \
+                patch.object(q, "history", return_value=records), patch.object(dynamic.time, "time", return_value=NOW), \
+                patch.object(dynamic, "snapshot", return_value=dict(retained=self.retained, queue=[], isolated=[])), \
+                patch.object(dynamic, "pool", return_value=dict(retained=[], minimum_gap=10)):
+            path = Path(temp)/"review.json"
+            q.inv.save(path, review)
+            for args in (dict(review=path), dict(review_pin=pin), dict(review=path, review_pin="0"*64)):
+                with self.assertRaises(ValueError):
+                    dynamic.audit(**args)
+            env.assert_not_called()
+            audit = dynamic.audit(review=path, review_pin=pin)["qualification"]
+            self.assertTrue(audit["review_checked"])
+            self.assertEqual((audit["current_pairs"], audit["reviewed_samples"]), (20, 1))
+            self.assertFalse(audit["production_authorized"] or audit["apply"])
+            env.side_effect = [ENV, dict(ENV, binary="b"*64)]
+            with self.assertRaises(ValueError):
+                dynamic.audit(review=path, review_pin=pin)
+
     def test_calibration_requires_local_progress(self):
         for key, value in (("loop_frames", 1), ("loop_frames", 4), ("loop_progress_bytes", True),
                            ("loop_progress_bytes", 26214401), ("loop_progress_bytes", None)):

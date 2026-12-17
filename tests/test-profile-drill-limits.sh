@@ -40,6 +40,12 @@ drill_limits --measure-retest
   exec 9>"$sync"
   flock -sn 9
   drill_lock "$sync" || fail passive_vs_monitor
+  drill_close_locks
+  measure=--calibration-environment
+  drill_limits "$measure"
+  [[ ${#ports[@]} == 0 ]] || fail environment_ports
+  if drill_budgeted; then fail environment_charge; fi
+  drill_lock "$sync" || fail environment_vs_monitor
   flock -u 9
   if flock -n 9; then fail sync_overlapping_passive; fi
   drill_lock "$other" || fail observer_lock

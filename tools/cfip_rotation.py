@@ -215,9 +215,9 @@ def renewal_expiry(prior: dict, now: int) -> int:
     return expiry if expiry > now else 0
 
 
-def wire(ip, *, calibration=False, window=False, renewal=False, environment=None):
+def wire(ip, *, calibration=False, window=False, renewal=False, environment=None, inspect_env=False):
     ip = str(source.project_ip(ip))
-    if window and not calibration:
+    if (window or inspect_env) and (not calibration or (window and inspect_env)):
         raise ValueError("window requires calibration guard")
     mode = "--calibrate-active" if calibration else "--measure-retest"
     binding = ""
@@ -230,7 +230,9 @@ def wire(ip, *, calibration=False, window=False, renewal=False, environment=None
         mode = "--measure-renew"
     if window:
         mode = "--calibration-window"
-    guard = monitor_guard() if calibration and not window else ""
+    if inspect_env:
+        mode = "--calibration-environment"
+    guard = monitor_guard() if calibration and not (window or inspect_env) else ""
     observer = OBSERVER.read_text(encoding="ascii")
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
@@ -441,11 +443,33 @@ def busy_reason(lines: list[str]) -> str:
     return "busy"
 
 
-def window_result(lines: list[str]) -> dict:
+def without_notice(lines: list[str]) -> list[str]:
     if lines and re.fullmatch(
             r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} using PassWall runtime JSON fallback: global\.json",
             lines[0]):
-        lines = lines[1:]
+        return lines[1:]
+    return lines
+
+
+def parse_environment(lines: list[str], executor: str) -> dict:
+    if len(lines) != 1 or not re.fullmatch(r"CAL_ENV=[a-f0-9]{64}( [a-f0-9]{64}){4}", lines[0]):
+        raise ReceiptError("environment")
+    return dict(zip(("passwall", "xray", "dependencies", "binary", "profile"),
+                    lines[0][8:].split(), strict=True), executor=executor)
+
+
+def current_environment(ip: str) -> dict:
+    executor = executor_digest()
+    payload = wire(ip, calibration=True, inspect_env=True)
+    raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90)
+    lines = without_notice(raw.decode().splitlines())
+    if len(lines) != 2 or lines[-1] != "DRILL_RC=0" or executor_digest() != executor:
+        raise ValueError("unverified environment")
+    return parse_environment(lines[:-1], executor)
+
+
+def window_result(lines: list[str]) -> dict:
+    lines = without_notice(lines)
     if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
         return dict(status="plan", window="quiet", production_samples=0)
     if (lines and lines[-1] in ("DRILL_RC=1", "DRILL_RC=75")
@@ -588,10 +612,7 @@ def record_response(result, raw, end):
                 sample["flow_sha256"] = digest
         if calibration or result.get("observer_version") == 1:
             evidence = [line for line in lines if line.startswith("CAL_ENV=")]
-            if len(evidence) != 1 or not re.fullmatch(r"CAL_ENV=[a-f0-9]{64}( [a-f0-9]{64}){4}", evidence[0]):
-                raise ReceiptError("environment")
-            result["environment"] = dict(zip(("passwall", "xray", "dependencies", "binary", "profile"),
-                                             evidence[0][8:].split(), strict=True), executor=result["executor"])
+            result["environment"] = parse_environment(evidence, result["executor"])
         if renewal:
             result.update(status="renewed", samples=samples, apply=False)
             return

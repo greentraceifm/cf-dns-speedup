@@ -39,7 +39,7 @@ drill_limits() {
       account=1
       timing=" timing=contrast_v1"
       ;;
-    --calibration-window)
+    --calibration-window|--calibration-environment)
       account=1
       ;;
     --calibrate-active)
@@ -163,7 +163,8 @@ drill_lock() {
   [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || return 1
   # Passive observation and the health monitor only read the sync snapshot.
   # Keep the other three locks exclusive, including against another observer.
-  if [[ ${measure:-} == --calibration-window && ${lock##*/} == cfip-sidecar-auto-sync.lock ]]; then
+  if [[ ( ${measure:-} == --calibration-window || ${measure:-} == --calibration-environment ) &&
+        ${lock##*/} == cfip-sidecar-auto-sync.lock ]]; then
     [[ -f $lock ]] || return 1
     exec {fd}<"$lock" || return 1
     lock_fds+=("$fd")
@@ -890,7 +891,8 @@ for slot in auto auto1 auto2 auto3 auto4; do
   drill_lookup_slot "$name" 127.0.0.1 || die "local slot resolver failed"
   ip=$resolved_slot
   is_cloudflare_ipv4 "$ip" && [[ ! ${occupied[$ip]+x} ]] &&
-    [[ $ip != "$candidate" || ( $slot == auto && ( $measure == --calibrate-active || $measure == --calibration-window ) ) ]] ||
+    [[ $ip != "$candidate" || ( $slot == auto && ( $measure == --calibrate-active ||
+      $measure == --calibration-window || $measure == --calibration-environment ) ) ]] ||
     die "unexpected slot or candidate already occupied"
   for resolver in 192.168.1.1 1.1.1.1; do
     drill_lookup_slot "$name" "$resolver" || die "slot resolver failed"
@@ -902,10 +904,36 @@ for slot in auto auto1 auto2 auto3 auto4; do
 done
 
 compgen -G '/tmp/cfip-profile-drill.*' >/dev/null && die "previous drill still present"
-if drill_budgeted || [[ $measure == --calibration-window ]]; then
+if drill_budgeted || [[ $measure == --calibration-window || $measure == --calibration-environment ]]; then
   declare -F cfip_observe_frame >/dev/null && [[ $(uname -m) == x86_64 &&
     -r /proc/net/tcp6 && -r /proc/net/tcp && -r /proc/$pid/fdinfo ]] ||
     die "flow observer unavailable"
+fi
+calibration_environment() {
+  local pw xr deps binary
+  pw=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) || return 1
+  xr=$(drill_timeout 4 "$parser" version) || return 1
+  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == 'Xray 26.11.9 '* ]] || return 1
+  binary=$(sha256sum <"$parser") || return 1
+  deps=$(sha256sum "$(command -v curl)" "$(command -v bash)" "$(command -v jq)" \
+    "$(command -v flock)" "$(command -v awk)") || return 1
+  local value hash
+  for value in "$pw" "$xr" "$deps"; do
+    hash=$(printf '%s' "$value" | sha256sum) || return 1
+    printf '%s ' "${hash%% *}"
+  done
+  printf '%s %s' "${binary%% *}" "${baseline_sha%% *}"
+}
+if [[ $measure == --calibration-environment ]]; then
+  [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
+  baseline_sha=$(sha256sum <"$RUNTIME_JSON")
+  fingerprint=$(calibration_environment) || die "calibration environment rejected"
+  drill_require_time 5
+  drill_runtime_intact && [[ $(sha256sum <"$RUNTIME_JSON") == "$baseline_sha" ]] ||
+    die "production changed"
+  drill_close_locks || die "project lock release failed"
+  printf 'CAL_ENV=%s\n' "$fingerprint"
+  exit 0
 fi
 if [[ $measure == --calibration-window || $measure == --calibrate-active ]]; then
   [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
@@ -922,21 +950,6 @@ drill_arm_guard || die "private cleanup guard unavailable"
 drill_registered
 cp -- "$RUNTIME_JSON" "$tmp/baseline"
 baseline_sha=$(sha256sum <"$tmp/baseline")
-calibration_environment() {
-  local pw xr deps binary
-  pw=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) || return 1
-  xr=$(drill_timeout 4 "$parser" version) || return 1
-  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == 'Xray 26.11.9 '* ]] || return 1
-  binary=$(sha256sum <"$parser") || return 1
-  deps=$(sha256sum "$(command -v curl)" "$(command -v bash)" "$(command -v jq)" \
-    "$(command -v flock)" "$(command -v awk)") || return 1
-  local value hash
-  for value in "$pw" "$xr" "$deps"; do
-    hash=$(printf '%s' "$value" | sha256sum) || return 1
-    printf '%s ' "${hash%% *}"
-  done
-  printf '%s %s' "${binary%% *}" "${baseline_sha%% *}"
-}
 if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
   initial_environment=$(calibration_environment) || die "calibration environment rejected"
   if [[ $measure == --measure-renew ]]; then

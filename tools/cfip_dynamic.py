@@ -75,8 +75,18 @@ print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexd
                            "same_task" if old == new else "different"), apply=False)
 
 
-def audit(*, sidecar: bool = False) -> dict:
+def audit(*, sidecar: bool = False, check_environment: bool = False,
+          review: Path | None = None, review_pin: str | None = None) -> dict:
+    if (review is None) != (review_pin is None):
+        raise ValueError("incomplete review")
+    reviewed = None
+    if review is not None:
+        reviewed = json.loads(rotation.inv.bounded(review))
+        if not isinstance(reviewed, dict) or rotation.inv.digest(rotation.inv.encode(reviewed)) != review_pin:
+            raise ValueError("unverified review")
     _, stamp, occupied = rotation.source.read_live_slots()
+    slots = {name: str(ip) for name, ip in occupied.items()}
+    current = rotation.current_environment(slots["auto"]) if check_environment or reviewed is not None else None
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", timeout=15,
         payload=b"""set -eu
 f=/root/cf-dns-speedup/shadow-download.budget
@@ -87,7 +97,6 @@ cat "$f"
     reserved = cfip_schedule.ledger(raw, now)
     if abs(now-stamp) > 90:
         raise ValueError("clock")
-    slots = {name: str(ip) for name, ip in occupied.items()}
     history = rotation.collector.verified_history(rotation.HOME / "inventory", now)
     if not history:
         raise ValueError("no delivery")
@@ -105,8 +114,17 @@ cat "$f"
     if sidecar:
         data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
     live = rotation.production_status()
+    if current is not None:
+        if rotation.current_environment(slots["auto"]) != current:
+            raise ValueError("environment changed during audit")
+        _, end, after = rotation.source.read_live_slots()
+        if occupied != after or not stamp <= end <= stamp+180 or abs(end-time.time()) > 90:
+            raise ValueError("stale slot snapshot")
+        # Expire observations at readback, even when the review spans a TTL boundary.
+        now = max(now, end, int(time.time()))
     data["qualification"] = cfip_qualification.compare(
-        cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"])
+        cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"],
+        reviewed=reviewed, current=current, review_pin=review_pin)
     data["thresholds"] = [
         dict(minimum_MiBps=cut, inventory=sum(r["minimum"] >= cut for r in data["retained"]),
              isolated=sum(r["minimum_MiBps"] >= cut for r in data["isolated"]))
@@ -126,8 +144,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", action="store_true", required=True)
     parser.add_argument("--compare-sidecar", action="store_true", help="run the planner only on .110")
+    parser.add_argument("--check-environment", action="store_true", help="verify live VM36 fingerprints twice")
+    parser.add_argument("--review", type=Path, help="independent review JSON for read-only replay")
+    parser.add_argument("--review-pin", help="canonical digest obtained independently from the reviewer")
     args = parser.parse_args()
     try:
-        print(json.dumps(audit(sidecar=args.compare_sidecar), sort_keys=True, allow_nan=False))
-    except (ValueError, TypeError, KeyError, OSError, ArithmeticError):
+        print(json.dumps(audit(sidecar=args.compare_sidecar, check_environment=args.check_environment,
+                               review=args.review, review_pin=args.review_pin), sort_keys=True, allow_nan=False))
+    except (ValueError, TypeError, KeyError, OSError, ArithmeticError, AttributeError):
         raise SystemExit("CFIP_DYNAMIC=BLOCKED unverified input") from None
