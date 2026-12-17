@@ -37,6 +37,8 @@ class Schedule(unittest.TestCase):
         row = dict(ip="104.17.1.1", expires=now+2*3600+2400, inventory_expires=now+86400)
         self.assertFalse(schedule.plan(now, [row], 0, now, "windows")["jobs"])
         plan = schedule.plan(now, [row], 0, now, "sidecar")
+        self.assertEqual(plan["planned_bytes"], 41943040)
+        self.assertEqual(schedule.plan(now, [row], schedule.LIMIT-41943039, now, "sidecar")["jobs"], [])
         self.assertEqual(plan["jobs"][0]["start"], now+6000)
         self.assertFalse(plan["apply"])
         other = dict(row, ip="104.17.1.2")

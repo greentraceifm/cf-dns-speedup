@@ -111,7 +111,14 @@ def previous_runs(state, now):
                     and report.get("failed_leg") == 1 and report.get("role") == "incumbent"
                     and report.get("complete_legs") == 0 and report.get("observed_legs") == 1):
                 attempt["untested"] = True
-            if report["status"] in ("isolated_complete", "candidate_only"):
+            renewal = entry.get("renewal", False)
+            if renewal != report.get("renewal", False):
+                raise ValueError("rotation intent mismatch")
+            if report["status"] in ("isolated_complete", "candidate_only", "renewed"):
+                if renewal != (report["status"] == "renewed") or (renewal and (
+                        report.get("reserved_bytes") != schedule.GROUP or report.get("observed_bytes") != schedule.GROUP
+                        or report.get("observed_legs") != 2 or entry["ip"] in entry["slots"].values())):
+                    raise ValueError("invalid renewal evidence")
                 samples = report["samples"]
                 expected = ORDER if report["status"] == "isolated_complete" else ORDER[1:3]
                 if (mode != "isolated" or tuple(s["role"] for s in samples) != expected
@@ -181,11 +188,15 @@ def queue(rows, attempts, now, *, dynamic=False):
     return sorted(filter(due, rows), key=priority)
 
 
-def wire(ip, *, calibration=False, window=False):
+def wire(ip, *, calibration=False, window=False, renewal=False):
     ip = str(source.project_ip(ip))
     if window and not calibration:
         raise ValueError("window requires calibration guard")
     mode = "--calibrate-active" if calibration else "--measure-retest"
+    if renewal:
+        if calibration:
+            raise ValueError("invalid calibration mode")
+        mode = "--measure-renew"
     if window:
         mode = "--calibration-window"
     guard = monitor_guard() if calibration else ""
@@ -230,20 +241,25 @@ class ReceiptError(ValueError):
             self.details.update(failed_leg=leg, role=role)
 
 
-def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=0):
+def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=0, renewal=False):
     timing = "active_calibration_v1" if calibration else "retest_v1"
     if failed:
         if calibration or failed not in (1, 4):
             raise ReceiptError("fallback_mode")
         timing = "candidate_only_v1"
-    reserved = "CALIBRATION_RESERVED=" if calibration else "RETEST_RESERVED="
+    reserved = "CALIBRATION_RESERVED=83886080" if calibration else "RETEST_RESERVED=83886080"
+    if renewal:
+        if calibration or failed:
+            raise ReceiptError("renewal_mode")
+        timing = "renew_v1"
+        reserved = f"RENEW_RESERVED={schedule.GROUP}"
     receipt = (f"VM36_PROFILE_DRILL=PASS auto_A_record={incumbent} candidate={candidate} parsed=3 "
                "malformed_rejected=1 staged_copy_restored=byte_exact test_listeners_after=0 "
                f"live_pid_unchanged=1 production_candidate_samples=0 timing={timing}")
     terminals = [s for s in lines if s.startswith(("VM36_PROFILE_DRILL=", "DRILL_RC="))]
     if lines[-2:] != [receipt, "DRILL_RC=0"] or terminals != lines[-2:]:
         raise ReceiptError("terminal")
-    if [s for s in lines if s.startswith(("RETEST_RESERVED=", "CALIBRATION_RESERVED="))] != [reserved+"83886080"]:
+    if [s for s in lines if "_RESERVED=" in s] != [reserved]:
         raise ReceiptError("reservation")
     if incumbent == candidate:
         raise ReceiptError("occupied")
@@ -251,11 +267,19 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
         raise ReceiptError("group_window")
     rows = [s for s in lines if s.startswith("sample=")]
     order = CAL_ORDER if calibration else ORDER
+    if renewal:
+        order = ORDER[1:3]
+        events = [s for s in lines if s.startswith(("leg=", "sample=", "RENEW_RESERVED="))]
+        if (len(events) != 5 or events[0] != reserved or events[2::2] != rows
+                or any(not line.startswith(f"leg={i} mode=isolated_fixed_candidate transfer=complete "
+                                           "rc=0 http=200 bytes=20971520 file_bytes=20971520 ")
+                       for i, line in enumerate(events[1::2], 1))):
+            raise ReceiptError("renewal_transfers")
     if failed:
         order = ORDER[1:3] if failed == 1 else ORDER[:3]
     if len(rows) != len(order):
         raise ReceiptError("sample_count")
-    if lines.index(reserved+"83886080") > lines.index(rows[0]):
+    if lines.index(reserved) > lines.index(rows[0]):
         raise ReceiptError("reservation")
     samples = []
     last_end = start-5
@@ -289,7 +313,7 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
         samples.append(dict(epoch=epoch, role=role, peer=expected, seconds=elapsed, MiBps=speed,
                             http=200, received=20971520, sha256=shadow.BODY, frames=int(proof[1]),
                             reply_bytes=int(proof[2])))
-    windows = (len(samples)-2,) if failed else (0, 2)
+    windows = (len(samples)-2,) if failed or renewal else (0, 2)
     if any(samples[i+1]["epoch"]+samples[i+1]["seconds"]-samples[i]["epoch"] > 120 for i in windows):
         raise ReceiptError("pair_window")
     return samples[-2:] if failed else samples
@@ -297,7 +321,7 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
 
 def failed_transfer(lines, completed, order=ORDER):
     failures = [line for line in lines if "transfer=rejected" in line]
-    if len(failures) != 1 or completed >= len(ORDER):
+    if len(failures) != 1 or completed >= len(order):
         return {}
     match = TRANSFER_FAILURE.match(failures[0])
     role = order[completed]
@@ -404,12 +428,16 @@ def record_response(result, raw, end):
     calibration = result.get("mode") == "calibration"
     order = CAL_ORDER if calibration else ORDER
     label = "CALIBRATION_RESERVED" if calibration else "RETEST_RESERVED"
-    result.update(drill_rc=rc, reservation_seen=f"{label}=83886080" in lines,
+    renewal = result.get("renewal", False)
+    if renewal:
+        order, label = ORDER[1:3], "RENEW_RESERVED"
+    amount = len(order)*20971520
+    result.update(drill_rc=rc, reservation_seen=f"{label}={amount}" in lines,
                   complete_legs=sum(line.startswith("sample=") for line in lines))
     if result["reservation_seen"]:
         transfers = [line for line in lines if line.startswith("leg=")]
         sizes = []
-        for index, line in enumerate(transfers[:4]):
+        for index, line in enumerate(transfers[:len(order)]):
             role = order[index]
             mode = "production_socks_1070" if role == "production" else "isolated_fixed_"+role
             counter = re.match(rf"leg={index+1} mode={mode} transfer=(?:complete|rejected) "
@@ -417,7 +445,7 @@ def record_response(result, raw, end):
             if not counter or int(counter[1]) > 20971520:
                 break
             sizes.append(int(counter[1]))
-        result.update(reserved_bytes=83886080, observed_bytes=sum(sizes), observed_legs=len(sizes))
+        result.update(reserved_bytes=amount, observed_bytes=sum(sizes), observed_legs=len(sizes))
     fallback = any(s.startswith("INCUMBENT_FAILED=") for s in lines)
     for message, status in (("cleanup incomplete", "cleanup_failed"), ("budget unavailable", "budget"),
                             ("busy", "busy"), ("transfer=rejected", "transfer_failed")):
@@ -464,7 +492,10 @@ def record_response(result, raw, end):
     try:
         failure = fallback_evidence(lines, result) if fallback else {}
         samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
-                        calibration=calibration, failed=failure.get("failed_leg", 0))
+                        calibration=calibration, failed=failure.get("failed_leg", 0), renewal=renewal)
+        if renewal:
+            result.update(status="renewed", samples=samples, apply=False)
+            return
         if fallback:
             result.update(status="candidate_only", samples=samples, incumbent_failure=failure,
                           candidate_floor=min(s["MiBps"] for s in samples), apply=False)
@@ -523,18 +554,19 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
         return result
     ip = pending[0]["ip"]
     result.update(ip=ip, incumbent=slots["auto"])
+    renew = False
     if not calibration:
         prior = latest_attempts(attempts, now).get(ip, {})
         renew = prior.get("floor", 0) >= 2 and now-prior["start"] < shadow.replay.TTL
-        result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test")
+        result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test", renewal=renew)
     if not execute:
         return result
-    payload = wire(ip, calibration=calibration)
+    payload = wire(ip, calibration=calibration, renewal=renew)
     state.mkdir(mode=0o700, exist_ok=True)
     # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
     key = now // 1800
     intent = dict(start=now, ip=ip, cycle=cycle, source=origin, script=inv.digest(payload), slots=slots,
-                  mode=result["mode"])
+                  mode=result["mode"], renewal=renew)
     inv.save(state / f"attempt-{key}.json", intent)
     result.update(start=now, status="transport_unknown")
     try:
@@ -550,7 +582,7 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true", help="execute at most one isolated ABBA group")
+    parser.add_argument("--once", action="store_true", help="execute at most one budgeted group")
     parser.add_argument("--calibrate-active", action="store_true", help="compare auto to its isolated copy")
     parser.add_argument("--window", action="store_true", help="check passive calibration conditions only")
     try:
@@ -566,5 +598,5 @@ if __name__ == "__main__":
         raise SystemExit(f"CFIP_ROTATION=BLOCKED ({type(exc).__name__})") from None
     print(json.dumps(report, sort_keys=True))
     if report["status"] not in {"plan", "skip", "busy", "budget", "isolated_complete", "calibration_complete",
-                                "candidate_only"}:
+                                "candidate_only", "renewed"}:
         raise SystemExit(1)

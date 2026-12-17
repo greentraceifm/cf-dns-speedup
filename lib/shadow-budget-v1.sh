@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Four legs, no refunds. Keep the embedded VM36 release copy byte-identical.
+# Four legs by default. Only isolated renewals use two full objects. No refunds.
 reserve_pair_budget() (
   local now="$1" size="$2" file="$APP_DIR/shadow-download.budget" previous=0 spent=0 day temp
   umask 077
@@ -17,7 +17,11 @@ reserve_pair_budget() (
     (( previous <= now && spent <= 1073741824 )) || return 1
     if (( (previous+28800)/86400 < day )); then spent=0; fi
   fi
-  spent=$((spent+4*size))
+  case "$#:${3-}:$size" in
+    2::*) spent=$((spent+4*size)) ;;
+    3:renew:20971520) spent=$((spent+2*size)) ;;
+    *) return 1 ;;
+  esac
   (( spent <= 1073741824 )) || return 1
   temp="$(mktemp "$file.XXXXXX")" || return 1
   trap 'rm -f "$temp"' EXIT

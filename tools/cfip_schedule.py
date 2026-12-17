@@ -5,7 +5,7 @@ import sys
 from ipaddress import IPv4Address
 
 DAY = 86400
-GROUP = 80 * 1024**2
+GROUP = 40 * 1024**2
 LIMIT = 1024**3
 WINDOW = 3600
 FINISH = 300

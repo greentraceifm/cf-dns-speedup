@@ -47,6 +47,12 @@ drill_limits() {
       account=1
       timing=" timing=active_calibration_v1"
       ;;
+    --measure-renew)
+      ports=(19171 19171)
+      account=1
+      extra_dns_retry=1
+      timing=" timing=renew_v1"
+      ;;
     --measure-retest)
       ports=(19170 19171 19171 19170)
       account=1
@@ -74,6 +80,30 @@ drill_limits() {
     *) return 64 ;;
   esac
 }
+
+drill_budgeted() {
+  [[ ${measure:-} == --measure-retest || ${measure:-} == --calibrate-active || ${measure:-} == --measure-renew ]]
+}
+
+drill_reserve() (
+  APP_DIR=/root/cf-dns-speedup
+  local stamp
+  stamp=$(date +%s) || return 1
+  [[ $object_bytes == 20971520 ]] || return 1
+  if [[ $measure == --measure-renew ]]; then
+    [[ ${ports[*]} == '19171 19171' ]] || return 1
+    reserve_pair_budget "$stamp" "$object_bytes" renew || return 1
+    echo RENEW_RESERVED=41943040
+  else
+    [[ ${#ports[@]} == 4 ]] && drill_budgeted || return 1
+    reserve_pair_budget "$stamp" "$object_bytes" || return 1
+    if [[ $measure == --calibrate-active ]]; then
+      echo CALIBRATION_RESERVED=83886080
+    else
+      echo RETEST_RESERVED=83886080
+    fi
+  fi
+)
 
 drill_time_allowed() {
   # Reserve the entire run before locking. Beijing 04:15-05:05 is off limits.
@@ -572,7 +602,7 @@ drill_reset_body() {
 
 drill_private_complete() {
   local size
-  [[ $measure == --measure-retest || $measure == --calibrate-active ]] || return 1
+  drill_budgeted || return 1
   (( byte_valid && byte_frames >= 2 )) && [[ -n $byte_pair ]] || return 1
   size=$(wc -c <"$tmp/body") || return 1
   (( size == object_bytes ))
@@ -608,7 +638,7 @@ drill_byte_result() {
     return 0
   fi
   printf ' byte_check=unknown byte_frames=%d' "$byte_frames"
-  if [[ ${measure:-} == --measure-retest || ${measure:-} == --calibrate-active ]]; then
+  if drill_budgeted; then
     printf ' byte_issue=%s' "$issue"
   fi
 }
@@ -623,7 +653,7 @@ drill_poll_init() {
 
 drill_poll_wait() {
   local unused
-  if [[ $measure == --measure-retest || $measure == --calibrate-active ]] && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
+  if drill_budgeted && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
     fast_polls=$((fast_polls+1))
     if read -r -t 0.25 -u "$poll_fd" unused; then return 1; else [[ $? == 142 ]]; fi
   else
@@ -927,22 +957,16 @@ if [[ -n $measure ]]; then
       $4~/:(19170|19171)$/ {if(index($7,owner)!=1 || $4!~/^127[.]0[.]0[.]1:/) bad=1; n++}
       END{exit (bad || n!=2)}' || die "unexpected private listeners"
   }
-  if [[ $measure == --measure-retest || $measure == --calibrate-active ]]; then
+  if drill_budgeted; then
     drill_poll_init || die "poll timer unavailable"
   fi
   for port in "${ports[@]}"; do
     if (( incumbent_failed )) && [[ $port == 19170 ]]; then break; fi
-    if [[ $measure == --measure-retest || $measure == --calibrate-active ]]; then
+    if drill_budgeted; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
       drill_baseline
       if (( !attempted_legs )); then
-        ( APP_DIR=/root/cf-dns-speedup; reserve_pair_budget "$(date +%s)" "$object_bytes" ) ||
-          die "shadow budget unavailable"
-        if [[ $measure == --calibrate-active ]]; then
-          echo CALIBRATION_RESERVED=83886080
-        else
-          echo RETEST_RESERVED=83886080
-        fi
+        drill_reserve || die "shadow budget unavailable"
       fi
     fi
     attempted_legs=$((attempted_legs+1))

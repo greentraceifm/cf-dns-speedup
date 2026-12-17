@@ -29,6 +29,31 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_renewal_receipt(self):
+        original = receipt()
+        lines = ["RENEW_RESERVED=41943040"]
+        for i, sample in enumerate(original[2:4], 1):
+            lines.extend([f"leg={i} mode=isolated_fixed_candidate transfer=complete rc=0 http=200 "
+                          "bytes=20971520 file_bytes=20971520 elapsed=5.000000 ok", sample])
+        lines.extend([original[-2].replace("retest_v1", "renew_v1"), original[-1]])
+
+        def check(rows, renewal=True):
+            report = dict(mode="isolated", ip=IP, incumbent=OLD, start=NOW, renewal=renewal)
+            rot.record_response(report, "\n".join(rows).encode(), NOW+40)
+            return report
+
+        result = check(lines)
+        self.assertEqual((result["status"], result["reserved_bytes"], result["observed_bytes"],
+                          result["observed_legs"], result["apply"]), ("renewed", 41943040, 41943040, 2, False))
+        for bad in (original, lines[:3]+lines[5:], lines+lines[-1:], lines[:1]+lines,
+                    [original[0]]+lines[1:], [s.replace(IP, OLD) for s in lines],
+                    [s.replace("frames=3", "frames=1") for s in lines], lines[:4]+lines[5:]):
+            self.assertEqual(check(bad)["status"], "rejected")
+        self.assertEqual(check(lines, False)["status"], "rejected")
+        self.assertIn(b" --measure-renew <<", rot.wire(IP, renewal=True))
+        with self.assertRaises(ValueError):
+            rot.wire(IP, renewal=True, calibration=True)
+
     def test_passive_diagnostics(self):
         report = rot.window_result(["CAL_TRANSIENT=closing", "CAL_INVALID=owner_missing",
                                     "production baseline busy before reservation reason=frame", "DRILL_RC=1"])

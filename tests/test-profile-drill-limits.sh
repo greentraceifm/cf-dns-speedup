@@ -18,6 +18,16 @@ drill_limits --measure-contrast
 drill_limits --calibrate-active
 [[ ${ports[*]} == '1070 19170 19170 1070' && $account == 1 && $timing == ' timing=active_calibration_v1' &&
    $object_bytes == 20971520 ]] || fail calibration_order
+(
+  measure=--measure-renew
+  drill_limits "$measure"
+  [[ ${ports[*]} == '19171 19171' && $timing == ' timing=renew_v1' && $account == 1 ]]
+  object_bytes=20971520
+  reserve_pair_budget() { [[ $2 == 20971520 && $3 == renew ]]; }
+  [[ $(drill_reserve) == RENEW_RESERVED=41943040 ]]
+  ports+=(19170)
+  if drill_reserve; then exit 1; fi
+)
 drill_limits --measure-retest
 [[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
    $object_bytes == 20971520 ]] || fail retest_order
