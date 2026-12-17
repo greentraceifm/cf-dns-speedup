@@ -16,33 +16,56 @@ cfip_edge_snapshot() {
   local edge skip=""
   edge=$(cfip_endpoint "$1:443") || return 1
   if [[ -n ${2:-} ]]; then skip=$(cfip_endpoint "$2") || return 1; fi
-  drill_timeout 3 cat /proc/net/tcp /proc/net/tcp6 /proc/net/nf_conntrack \
-    /proc/"$pid"/fdinfo/[0-9]* 2>/dev/null |
+  # Bracket two complete accounting reads with the same TCP identities.
+  # The preliminary read can miss rows, but cannot contradict later evidence.
+  drill_timeout 3 sh -ec '
+    cat /proc/net/tcp /proc/net/tcp6
+    for pass in 1 2 3; do
+      echo TRACK
+      cat /proc/net/nf_conntrack
+    done
+    echo AFTER
+    cat /proc/net/tcp /proc/net/tcp6 /proc/"$1"/fdinfo/[0-9]*
+  ' observer "$pid" 2>/dev/null |
     cfip_edge_rows "$edge" "$1" "$skip"
 }
 
 cfip_edge_rows() {
   awk -v e="$1" -v host="$2" -v skip="$3" '
+    $1=="TRACK" {if(headers!=2 || after)bad=1; pass++; next}
+    $1=="AFTER" {if(pass!=3 || after++)bad=1; next}
     $1=="sl" && $2=="local_address" {headers++; next}
     $1=="ino:" {owners[$2]++; next}
-    $1=="ipv4" && $3=="tcp" && $8=="dst="host && $10=="dport=443" && $6=="ESTABLISHED" {
-      if (split(substr($7,5),ip,".")!=4 || $9!~/^sport=[0-9]+$/ ||
-          $13!="src="host || $14!="dst="substr($7,5) || $15!="sport=443" ||
-          $16!="dport="substr($9,7) || $12!~/^bytes=[0-9]+$/ || $18!~/^bytes=[0-9]+$/) next
+    $1=="ipv4" && $3=="tcp" && $8=="dst="host && $10=="dport=443" {
+      if (split(substr($7,5),ip,".")!=4 || $9!~/^sport=[0-9]+$/) {bad=1;next}
       l=sprintf("%02X%02X%02X%02X:%04X",ip[4],ip[3],ip[2],ip[1],substr($9,7))
-      hits[l]++; totals[l]=$12 "/" $18; next
+      if(!(l in id))next
+      if($6!="ESTABLISHED" || $13!="src="host || $14!="dst="substr($7,5) || $15!="sport=443" ||
+         $16!="dport="substr($9,7) || $12!~/^bytes=[0-9]+$/ || $18!~/^bytes=[0-9]+$/) invalid=1
+      if(++hits[l,pass]!=1)duplicate=1
+      if(l in totals && totals[l]!=($12 "/" $18))changed=1
+      totals[l]=$12 "/" $18; next
     }
     $1~/^[0-9]+:$/ {
       l=$2; r=$3
       sub(/^0000000000000000FFFF0000/,"",l)
       sub(/^0000000000000000FFFF0000/,"",r)
       if(r!=e || $4=="06" || l==skip)next
+      if(after) {
+        if($4!="01" || !(l in id) || id[l]!=$10 || checked[l]++)bad=1
+        next
+      }
       if($4!="01" || $10!~/^[1-9][0-9]*$/ || seen[$10]++ || id[l] || ++n>512)bad=1
       id[l]=$10
     }
     END {
-      if(headers!=2 || bad) {
+      for(l in id)if(checked[l]!=1)bad=1
+      if(headers!=4 || pass!=3 || after!=1 || bad) {
         print "EDGE_REJECT=state" >"/dev/stderr"
+        exit 1
+      }
+      if(duplicate || invalid || changed) {
+        print "EDGE_REJECT=" (duplicate ? "duplicate" : (invalid ? "invalid" : "activity")) >"/dev/stderr"
         exit 1
       }
       for(l in id) {
@@ -50,12 +73,12 @@ cfip_edge_rows() {
           print "EDGE_REJECT=owner" >"/dev/stderr"
           exit 1
         }
-        if(hits[l]!=1) {
+        if(hits[l,2]!=1 || hits[l,3]!=1) {
           print "EDGE_REJECT=counter" >"/dev/stderr"
           exit 1
         }
-        print "idle",l,id[l],totals[l]
       }
+      for(l in id)print "idle",l,id[l],totals[l]
     }' | LC_ALL=C sort
 }
 

@@ -49,10 +49,19 @@ with_idle() {
   printf '5: 010200C0:C353 4B221568:01BB 01 - - - - - 74\n'
 }
 if with_idle | check; then fail competing_established; fi
+counter_row() {
+  printf 'ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=104.21.34.75 sport=50003 dport=443 packets=2 bytes=150 src=104.21.34.75 dst=192.0.2.1 sport=443 dport=50003 packets=2 bytes=180\n'
+}
 idle_rows() {
+  local pass
+  with_idle
+  for pass in 1 2 3; do
+    echo TRACK
+    if [[ $pass != "${1:-}" ]]; then counter_row; fi
+  done
+  echo AFTER
   with_idle
   printf 'ino: 74\n'
-  printf 'ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=104.21.34.75 sport=50003 dport=443 packets=2 bytes=150 src=104.21.34.75 dst=192.0.2.1 sport=443 dport=50003 packets=2 bytes=180\n'
 }
 snapshot() { cfip_edge_rows 4B221568:01BB 104.21.34.75 010200C0:C351; }
 edge_baseline=$(idle_rows | snapshot) || fail baseline
@@ -69,7 +78,15 @@ reject_snapshot() {
 }
 idle_rows | sed '/^ino:/d' | reject_snapshot owner
 idle_rows | sed '/^ipv4/d' | reject_snapshot counter
-idle_rows | sed '/^ipv4/p' | reject_snapshot counter
+[[ $(idle_rows 1 | snapshot) == "$edge_baseline" ]] || fail warmup
+idle_rows 2 | reject_snapshot counter
+idle_rows 3 | reject_snapshot counter
+idle_rows | sed '/^ipv4/p' | reject_snapshot duplicate
+idle_rows | sed 's/bytes=150/bytes=x/' | reject_snapshot invalid
+idle_rows | awk '/^ipv4/ && ++n==1{sub(/bytes=150/,"bytes=149")}1' | reject_snapshot activity
+idle_rows | awk '/^ipv4/ && ++n==3{sub(/bytes=180/,"bytes=181")}1' | reject_snapshot activity
+idle_rows | sed '/^AFTER/,$s/ 74$/ 75/' | reject_snapshot state
+idle_rows | sed '/^AFTER/,$d' | reject_snapshot state
 idle_rows | sed 's/ 01 - - - - - 74/ 08 - - - - - 74/' | reject_snapshot state
 observed_idle=$edge_baseline
 cfip_check_edge "${pair#* }" || fail consistent

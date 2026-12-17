@@ -110,6 +110,12 @@ class Qualification(unittest.TestCase):
         self.assertEqual(rot.frame_counts(["EDGE_REJECT=owner", "EDGE_REJECT=counter",
                                            "EDGE_REJECT=owner"])["edge_issues"], ["counter", "owner"])
         self.assertEqual(rot.frame_counts(["EDGE_REJECT=private"]), {})
+        for code in ("duplicate", "invalid", "activity"):
+            result = dict(self.intent)
+            rot.record_response(result, (f"EDGE_REJECT={code}\nERROR: calibration flow identity rejected\n"
+                                         "DRILL_RC=1").encode(), NOW)
+            self.assertEqual(result["edge_issues"], [code])
+            self.assertEqual(result["status"], "rejected")
 
     def test_isolated_not_real(self):
         item = q.receipt(self.intent, self.result)

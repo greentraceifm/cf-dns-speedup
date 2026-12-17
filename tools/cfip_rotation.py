@@ -379,7 +379,7 @@ def fallback_evidence(lines: list[str], result: dict) -> dict:
 def frame_counts(lines: list[str]) -> dict:
     details = {}
     edge = {s.removeprefix("EDGE_REJECT=") for s in lines if s.startswith("EDGE_REJECT=")}
-    if edge and edge <= {"state", "owner", "counter"}:
+    if edge and edge <= {"state", "owner", "counter", "duplicate", "invalid", "activity"}:
         details["edge_issues"] = sorted(edge)
     for prefix, key, allowed in (
         ("CAL_TRANSIENT=", "transient_state", {"opening", "closing", "other"}),
@@ -484,6 +484,8 @@ def record_response(result, raw, end):
         for issue in ("production peer", "isolated peer", "byte attribution", "environment", "flow identity"):
             if any(line.endswith(f"calibration {issue} rejected") for line in lines):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")
+        if result["reason"] == "calibration_flow_identity":
+            result.update(frame_counts(lines))
         if result["reason"] == "calibration_byte_attribution":
             codes = [s for s in lines if s.startswith("CAL_BYTE_REJECT=")]
             if len(codes) == 1 and (match := re.fullmatch(
