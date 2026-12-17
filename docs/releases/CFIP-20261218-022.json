@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-022",
+  "reason": "Exercise a pre-GET gate after end-to-end TLS under same-target competition. Verify denial at the offline origin and compare the approved socket before, during and after download.",
+  "scope": ["isolated Xray fixture"],
+  "risk": "low",
+  "tests": ["tests/test-xray-client-route.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the TLS fixture only. No production runner, dependency or interface changed.",
+  "pending": "This experiment uses a lab TLS client. Native production transport equivalence and review are outstanding."
+}
