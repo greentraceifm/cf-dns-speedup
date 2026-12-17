@@ -10,6 +10,7 @@ import runpy
 import time
 
 import collect_cfip_inventory as collector
+import cfip_schedule as schedule
 from collect_cfip_inventory import inv, shadow, source
 
 HOME = Path.home() / "CFIP-110"
@@ -156,8 +157,11 @@ def queue(rows, attempts, now, *, dynamic=False):
         prior = last.get(row["ip"], {})
         delay = 1800 if prior.get("status") in ("busy", "budget") else 6*3600
         if dynamic and prior.get("floor", 0) >= 2:
-            delay = shadow.replay.TTL - 3600
-        return 0 <= now-row["epoch"] <= 2*shadow.DAY-300 and now-prior.get("start", 0) >= delay
+            delay = shadow.replay.TTL - schedule.WINDOW
+            remaining = prior["start"] + shadow.replay.TTL - now
+            if 0 < remaining <= schedule.FINISH:
+                return False
+        return 0 <= now-row["epoch"] < 2*shadow.DAY-schedule.FINISH and now-prior.get("start", 0) >= delay
 
     def priority(row):
         prior = last.get(row["ip"], {})
@@ -169,7 +173,8 @@ def queue(rows, attempts, now, *, dynamic=False):
         if dynamic:
             expiry = previous + shadow.replay.TTL
             renew = prior.get("floor", 0) >= 2 and now < expiry
-            return (not renew, expiry if renew else 0, not (revisit and carry),
+            deadline = min(expiry, row["epoch"]+2*shadow.DAY)
+            return (not renew, deadline if renew else 0, expiry if renew else 0, not (revisit and carry),
                     bool(previous), row.get("rank", 26), previous, row["ip"])
         return (not (revisit and carry), bool(previous), -prior.get("floor", 0),
                 row["minimum"] < 3.5, row["formal"], -row["minimum"], previous, row["ip"])

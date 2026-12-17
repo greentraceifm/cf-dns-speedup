@@ -276,6 +276,16 @@ echo ready=$waited
         self.assertEqual(rot.queue(rows, [dict(prior, floor=3.499)], now), rows)
         self.assertFalse(rot.shortlist(rows, SLOTS, [prior], now)["candidates"])
 
+    def test_dynamic_completion_margin(self):
+        row = dict(ip=IP, epoch=NOW)
+        urgent = dict(ip=OLD, epoch=NOW-172800+600)
+        prior = dict(ip=IP, start=NOW-20000, floor=4)
+        second = dict(ip=OLD, start=NOW-19000, floor=4)
+        self.assertEqual(rot.queue([row, urgent], [prior, second], NOW, dynamic=True), [urgent, row])
+        for remaining, expected in [(301, [row]), (300, []), (50, []), (0, [row])]:
+            last = dict(prior, start=NOW-21600+remaining)
+            self.assertEqual(rot.queue([row], [last], NOW, dynamic=True), expected)
+
     def test_cross_day_rotation(self):
         row = dict(ip=IP, epoch=NOW-86400, minimum=3.7, formal=False)
         rows = [dict(row, epoch=NOW, ip=OLD, minimum=4, formal=True), row]
