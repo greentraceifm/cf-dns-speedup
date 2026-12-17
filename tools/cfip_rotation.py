@@ -279,7 +279,8 @@ echo DRILL_RC=$rc
 
 
 def monitor_guard() -> str:
-    # Let an in-progress health sample publish before contending for its lock.
+    # Leave half the minute to prepare a calibration. A late start can
+    # suppress the next health tick even if the drill never downloads.
     # This is only a scheduling hint. Never trust the file to grant a lock.
     return """monitor=/root/cfip-health/vm36-health.sh
 latest=/tmp/cfip-health/latest
@@ -294,10 +295,16 @@ if [ -e "$monitor" ] || [ -L "$monitor" ]; then
         case "$stamp" in *[!0-9]*) break ;; esac
         now=$(date +%s) || exit 1
         age=$((now-stamp))
-        [ "$age" -ge 60 ] && [ "$age" -le 112 ] || break
+        [ "$age" -ge 30 ] && [ "$age" -le 112 ] || break
         sleep 1 || exit 1
         phase=$((phase+1))
     done
+    if [ "$phase" -eq 52 ]; then
+        echo "CAL_WAIT=$phase 0"
+        echo 'health monitor busy'
+        echo DRILL_RC=75
+        exit 0
+    fi
     exec 8<"$monitor"
     while ! flock -n 8; do
         if [ "$waited" -ge 20 ] || [ "$((phase+waited))" -ge 52 ]; then

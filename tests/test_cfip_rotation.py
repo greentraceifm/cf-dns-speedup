@@ -369,14 +369,15 @@ echo ready=$waited
             "/tmp/cfip-health/latest", '"$2"')
         with tempfile.TemporaryDirectory() as tmp:
             latest = Path(tmp) / "latest"
-            for age, after, expected in ((55, 10, 0), (63, 27, 27), (60, 53, 52), (115, 20, 0)):
+            for age, after, expected in ((29, 10, 0), (30, 40, 40), (34, 36, 36), (55, 10, 10),
+                                         (63, 26, 26), (63, 27, 52), (60, 53, 52), (115, 20, 0)):
                 latest.write_text(f"schema=cfip.health.v1 epoch={NOW-age} path=direct_head\n")
                 script = f"""set -eu
 date() {{ echo $(({NOW}+phase)); }}
 sleep() {{
   [ "$1" = 1 ]
   if [ "$phase" = {after-1} ]; then
-      echo 'schema=cfip.health.v1 epoch={NOW} path=direct_head' >"$latest"
+      echo 'schema=cfip.health.v1 epoch={NOW-age+60} path=direct_head' >"$latest"
   fi
 }}
 {guard}
@@ -384,7 +385,8 @@ echo ready=$CFIP_PHASE_WAIT
 """
                 out = subprocess.run(["sh", "-s", "--", __file__, latest], input=script,
                                      capture_output=True, text=True, check=True, timeout=5)
-                self.assertEqual(out.stdout, f"CAL_WAIT={expected} 0\nready={expected}\n")
+                terminal = "health monitor busy\nDRILL_RC=75\n" if expected == 52 else f"ready={expected}\n"
+                self.assertEqual(out.stdout, f"CAL_WAIT={expected} 0\n"+terminal)
 
     def test_window_receipt(self):
         notice = "2026-12-17 09:35:00 using PassWall runtime JSON fallback: global.json"
