@@ -1,5 +1,15 @@
 # V3 运行及对账
 
+## V3.4 只读路径复核
+
+在具备现有受限读取权限的维护机运行 `python -B tools/cfip_path_review.py --environment-pin ENV_SHA256`。使用独立核准的环境摘要，禁止从本次输出自动更新。工具读取原有生产审计、库存、资格和预算。前后快照不一致时丢弃本轮。命令不调用下载、修改仓库外账本或签发资格。
+
+`BLOCKED` 且有 `coverage` 表示样本不足，`deviation` 表示偏差或趋势超限。`PENDING_REVIEW` 仅表示统计条件已满足。`session_pairs=null` 表示当前来源无会话级观察能力。`other_reserved_bytes` 是总预扣减去本机可核对预扣。`forecast` 仅模拟当天剩余时段，不承诺待测任务已经执行。
+
+评审人从独立来源取得原始材料，检查[八项条件](cfip-v34-path-review.zh-CN.md)，按 `cfip.path.review.v1` 提供 `schema`、`evidence_sha256`、`checks` 和 `review`。内层 `cfip.review.v2` 绑定批准时间、有效期、环境、校准回执和配对。使用 `--review PRIVATE_JSON --review-pin APPROVED_SHA256` 同时传入文件和独立渠道已核准的规范摘要。`REVIEW_ONLY` 只确认材料一致。`newer_evidence=true` 时核对新增样本，不把历史审批扩大到新材料。
+
+回退时停止使用新报告与离线规划工具，保留原始回执。无需修改 VM36、`.110`、PassWall、Xray 或 DNS。登记文件位于 `docs/releases/`，每次登记触发两套 CI，记录实际提交和 PR 两种事件的结果。失败记录不得用后续通过的编号替换。
+
 ## V3.3 跨机排队核对
 
 CFIP-20261218-012 的 `cfip_dynamic.py --audit --compare-sidecar --check-environment` 从资格账本的当前 L2 明细重建隔离分档和续测回放。只有匹配当前环境、父回执及有效期的四段成绩能进入两段试验计划。未复核环境时 `isolated_environment_checked=false`，顶层隔离分档不计数。历史查询和调度输入保留，队列中的提议不代表资格。实际续测仍须通过 VM36 预扣前环境核验。

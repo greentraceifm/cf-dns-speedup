@@ -3,6 +3,7 @@ name: Linux lock tests
 on:
   push:
     paths:
+      - 'docs/releases/*.json'
       - 'cf-dns-speedup.sh'
       - 'router-candidate-gate.sh'
       - 'sidecar-auto-sync.sh'
@@ -14,6 +15,7 @@ on:
       - '.github/workflows/lock-tests-linux.yml'
   pull_request:
     paths:
+      - 'docs/releases/*.json'
       - 'cf-dns-speedup.sh'
       - 'router-candidate-gate.sh'
       - 'sidecar-auto-sync.sh'
