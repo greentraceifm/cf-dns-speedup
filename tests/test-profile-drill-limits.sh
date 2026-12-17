@@ -519,6 +519,12 @@ $new"
   table="$full
 tcp 0 0 192.0.2.9:1003 192.0.2.2:443 ESTABLISHED 101/xray"
   if drill_delta_frame "$before" 202 0; then fail unrelated_new_dial; fi
+  (
+    table="$table"$'\n'"${new/1002/1004}"
+    if details=$(drill_delta_frame "$before" 202 0 1 2>&1); then fail mixed_competition; fi
+    [[ $details == *'CAL_DIALS=target:2 other:1'* && $details == *'EDGE_REJECT=competing'* &&
+       $details == *'unexpected=1 lost=0 outbound=3 caller=1 inbound=1'* ]] || fail dial_counts
+  )
   busy=$(drill_delta_frame "" 0 1)
   table=$full
   if drill_delta_frame "$busy" 202 0; then fail other_edge_lost; fi
@@ -588,6 +594,17 @@ ${new/1002/1003}"
   drill_opens() { printf '%s\n' "$counts"; }
   evidence=' corroborated_peer=192.0.2.1:443 socket_delta=1'
   [[ $(drill_current_result) == "$evidence active_delta=2 passive_delta=1 matching_frames=2 continuous=1" ]] || fail current_result
+  (
+    port=1070 measure=--calibrate-active
+    cfip_scope_verify() { return 1; }
+    [[ $(drill_current_result) == ' scope=unverified '* ]] || fail unverifiable_scope
+    cfip_scope_verify() { return 0; }
+    [[ $(drill_current_result) == "$evidence "* ]] || fail exact_counts
+    # A competing dial may have disappeared before both final reads.
+    for counts in '33 11' '32 12' '33 12' '31 12' '32 10' '29 12'; do
+      [[ $(drill_current_result) != *corroborated* ]] || fail unexplained_counters
+    done
+  )
   account=0
   [[ $(drill_current_result) == "$evidence" ]] || fail paired_result
   for change in 'linked=1' 'local_port=4001' 'delta=0' 'counts=33 11'; do

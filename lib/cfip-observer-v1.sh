@@ -10,6 +10,62 @@ cfip_endpoint() {
   printf '%02X%02X%02X%02X:%04X' "$d" "$c" "$b" "$a" "$port"
 }
 
+# A retained closing tuple can disprove uniqueness. A matching snapshot
+# cannot rule out a short-lived flow that disappeared between samples.
+cfip_scope_rows() {
+  awk -v host="$1" '
+    $1=="ipv4" && $3=="tcp" &&
+    (($8=="dst="host && $10=="dport=443") ||
+     ($8=="dst=127.0.0.1" && $10=="dport=1070")) {
+      if ($7!~/^src=[0-9.]+$/ || $9!~/^sport=[1-9][0-9]*$/ || substr($9,7)+0>65535 ||
+          $13!="src="substr($8,5) || $14!="dst="substr($7,5) ||
+          $15!="sport="substr($10,7) || $16!="dport="substr($9,7) ||
+          $12!~/^bytes=[0-9]+$/ || $18!~/^bytes=[0-9]+$/)bad=1
+      key=($10=="dport=443" ? "edge " : "local ") substr($7,5) ":" substr($9,7)
+      if(seen[key]++ || ++n>1024)exit 1
+      print ($6=="TIME_WAIT" ? "retired " : "") key
+    }
+    END {if(bad)exit 1}' | LC_ALL=C sort
+}
+
+cfip_scope_snapshot() {
+  drill_timeout 2 cat /proc/net/nf_conntrack | cfip_scope_rows "$incumbent"
+}
+
+# Only a TIME_WAIT row already present before this task may expire.
+# A new TIME_WAIT row still counts as a new dial, including port reuse.
+cfip_scope_compare() {
+  { printf '%s\n' "$1" NEXT "$2"; } | awk -v incoming="${3:-}" -v outgoing="${4:-}" '
+    /^$/ {next}
+    /^NEXT$/ {second=1;next}
+    !second {
+      key=$0; sub(/^retired /,"",key)
+      if(++identities[key]!=1)bad=1
+      seen[$0]=1
+      if($1!="retired" || key==incoming || key==outgoing)required[$0]=1
+      next
+    }
+    ($0=="retired "incoming || $0=="retired "outgoing) && !($0 in seen) {sub(/^retired /,"")}
+    {if(seen[$0]!=1)bad=1; delete seen[$0]; delete required[$0]}
+    END {for(k in required)bad=1; exit bad}'
+}
+
+cfip_scope_verify() {
+  local expected current pass
+  [[ ${scope_before+x} && -n ${observer_id:-} && $byte_pair == "$observed" &&
+     $byte_pair == "127.0.0.1:$local_port "* && ${port:-} == 1070 &&
+     ${measure:-} == --calibrate-active && $byte_edge == "$incumbent" ]] || return 1
+  (( byte_valid && delta && linked >= 2 && observer_frames == byte_frames &&
+     loop_frames >= 2 && observer_frames >= loop_frames )) || return 1
+  # Only the two measured flows may transition to TIME_WAIT after curl exits.
+  expected=$(printf '%s\n' "$scope_before" "local ${byte_pair% *}" "edge ${byte_pair#* }") || return 1
+  for pass in 1 2; do
+    current=$(cfip_scope_snapshot) || return 1
+    cfip_scope_compare "$expected" "$current" "local ${byte_pair% *}" "edge ${byte_pair#* }" || return 1
+    expected=$current
+  done
+}
+
 cfip_edge_snapshot() {
   # Only idle, already-owned dials may coexist with the measured dial.
   # Keep tuple, inode and both counters in memory, never in the receipt.

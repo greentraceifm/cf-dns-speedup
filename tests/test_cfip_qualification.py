@@ -55,6 +55,17 @@ class Qualification(unittest.TestCase):
     def compare(self, entries, **kwargs):
         return q.compare(entries, self.retained, SLOTS, NOW, 0, **kwargs)
 
+    def test_unknown_scope_and_coerced_terminal_cannot_qualify(self):
+        for active in (True, False):
+            intent, result = fixture(calibration=active)
+            for name, value in (("observer_version", True), ("drill_rc", False),
+                                ("production_samples", False), ("observed_legs", 4.0)):
+                with self.assertRaises(ValueError):
+                    q.receipt(intent, dict(result, **{name: value}))
+            result["samples"][0]["tcp_scope"] = dict(method="conntrack_v1", active=3, passive=1)
+            with self.assertRaises(ValueError):
+                q.receipt(intent, result)
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
     def test_kernel_ownership(self):
         with socket.socket() as listener, socket.socket() as caller:

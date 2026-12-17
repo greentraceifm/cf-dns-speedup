@@ -27,6 +27,8 @@ def receipt(intent: dict, result: dict) -> dict:
             or any(intent[k] != result[k] for k in ("task_id", "mode", "start", "ip", "source",
                                                      "cycle", "executor", "observer_version"))
             or intent["task_id"] != f"{tag}:{start//1800}:{ip}" or result["incumbent"] != live
+            or type(result["observer_version"]) is not int or type(result["start"]) is not int
+            or type(result["production_samples"]) is not int
             or result.get("renewal", False) is not renewal or result["production_samples"] != 0
             or str(source.project_ip(ip)) != ip or (cal and (renewal or ip != live))
             or (not cal and ip in intent["slots"].values())):
@@ -59,7 +61,9 @@ def receipt(intent: dict, result: dict) -> dict:
             raise ValueError("invalid partial transfer")
         legs = 3 if failure["failed_leg"] == 1 else 4
         body = (legs-1)*20971520 + failure["received"]
-    if (not calibration.valid_environment(env) or env["executor"] != intent["executor"]
+    if (any(type(result[k]) is not int for k in ("observed_legs", "observed_bytes", "complete_legs",
+                                                 "drill_rc", "reserved_bytes"))
+            or not calibration.valid_environment(env) or env["executor"] != intent["executor"]
             or result["observed_legs"] != legs or result["observed_bytes"] != body
             or result["complete_legs"] != legs-int(status == "candidate_only")
             or cal and result["equivalence_reviewed"] is not False
@@ -73,6 +77,12 @@ def receipt(intent: dict, result: dict) -> dict:
     seen = set()
     for i, s in enumerate(samples):
         elapsed = s["seconds"]
+        fields = {"role", "peer", "epoch", "seconds", "MiBps", "frames", "reply_bytes",
+                  "http", "received", "sha256", "flow_sha256"}
+        if s["role"] == "production":
+            fields.update(("loop_frames", "loop_progress_bytes"))
+        if set(s) != fields:
+            raise ValueError("unrecognized observation evidence")
         if s["role"] == "production" and (
                 type(s.get("loop_frames")) is not int or type(s.get("loop_progress_bytes")) is not int
                 or not 2 <= s["loop_frames"] <= s["frames"]

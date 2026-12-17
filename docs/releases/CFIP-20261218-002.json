@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-002",
+  "reason": "Detect extra retained dials during calibration without treating snapshots as proof of exclusive ownership. Reject unsupported qualification evidence and report 4 MiB/s shadow supply.",
+  "scope": ["observer", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_rotation.py", "tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "After the active group exits restore observer, drill, rotation and qualification modules together from 6b0c2ae5a0eeabd44a8d07ff3b12150d22acc18f. Keep all attempts, receipts and reservations.",
+  "pending": "Verify live attribution and independent equivalence review. No persistent deployment, DNS update or scheduler migration."
+}

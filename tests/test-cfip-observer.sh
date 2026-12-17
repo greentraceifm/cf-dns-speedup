@@ -48,6 +48,34 @@ proof=$(cfip_observe_finish) || fail summary
 observed='127.0.0.1:50000 192.0.2.1:50002'
 if cfip_observe_finish; then fail wrong_outbound; fi
 observed=$pair
+(
+  incumbent=$byte_edge measure=--calibrate-active delta=1 linked=2
+  scope_before="edge 192.0.2.1:50003"
+  tracked() { counter_row; counter_row | sed 's/50003/50001/g'; loop_row; }
+  counter_row() {
+    printf 'ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=104.21.34.75 sport=50003 dport=443 packets=2 bytes=5 src=104.21.34.75 dst=192.0.2.1 sport=443 dport=50003 packets=2 bytes=180\n'
+  }
+  drill_timeout() { tracked | sed "${filter:-}"; }
+  cfip_scope_verify || fail tracked
+  for filter in '1d' '2d' '3d' '2p' '3p' '2s/50001/50002/g' '3s/1070/1071/g' \
+    '2s/bytes=5/bytes=x/' '2s/dport=50001/dport=50002/'; do
+    if cfip_scope_verify; then fail "scope $filter"; fi
+  done
+  filter=""
+  if (observer_id=""; cfip_scope_verify); then fail unobserved; fi
+  if (loop_frames=1; cfip_scope_verify); then fail insufficient_loop; fi
+  if (unset scope_before; cfip_scope_verify); then fail missing_baseline; fi
+  (scope_before=""; filter='1d'; cfip_scope_verify) || fail empty_baseline
+  (scope_before="retired $scope_before"; filter='1d;2,3s/ESTABLISHED/TIME_WAIT/'; cfip_scope_verify) ||
+    fail previous_time_wait_expired
+  if (scope_before="retired $scope_before"; cfip_scope_verify); then fail retired_reused; fi
+  if (scope_before+=$'\nretired edge 192.0.2.1:50001'; cfip_scope_verify); then fail dial_reused; fi
+  if (cfip_scope_snapshot() { tracked | cfip_scope_rows "$incumbent"; return 1; }; cfip_scope_verify); then
+    fail partial_snapshot
+  fi
+  drill_timeout() { tracked; counter_row | sed 's/50003/50004/g;s/ESTABLISHED/TIME_WAIT/'; }
+  if cfip_scope_verify; then fail competing_closed; fi
+)
 local_port=50001
 if cfip_observe_finish; then fail caller; fi
 inode=97

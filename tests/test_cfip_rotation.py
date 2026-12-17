@@ -110,7 +110,7 @@ class Rotation(unittest.TestCase):
         rows[-2]["epoch"] = NOW-172800
         attempts.append(dict(ip=addresses[-3], start=NOW-1, status="transfer_failed"))
         result = rot.shortlist(rows, SLOTS, attempts, NOW)
-        self.assertEqual(result["counts"], {"2": 3, "3.5": 2, "6.5": 1})
+        self.assertEqual(result["counts"], {"2": 3, "3.5": 2, "4.0": 1, "6.5": 1})
         self.assertFalse(result["apply"])
         self.assertEqual([r["minimum_MiBps"] for r in result["candidates"]], [6.5, 3.5, 2])
 
@@ -190,6 +190,17 @@ class Rotation(unittest.TestCase):
                 wire.append(f"CFIP_LOOP_V1={leg} 2 1000000")
             wire.extend([f"CFIP_FLOW_V1={leg} {OLD} {samples[leg-1]['frames']} {leg:064x}", line])
         raw = "\n".join(wire + [env] + lines[-2:])
+        scoped = raw.replace("active_delta=2", "active_delta=4").replace(
+            "continuous=1 ", "continuous=1 scope=conntrack_v1 ")
+        for invalid in (scoped, scoped.replace("active_delta=4", "active_delta=2"),
+                        raw.replace("active_delta=2", "active_delta=3"),
+                        raw.replace("passive_delta=1", "passive_delta=2")):
+            broken = dict(report, observer_version=1)
+            rot.record_response(broken, invalid.encode(), NOW+40)
+            self.assertEqual(broken["status"], "rejected")
+        no_observer = dict(report)
+        rot.record_response(no_observer, scoped.encode(), NOW+40)
+        self.assertEqual(no_observer["status"], "rejected")
         for change in ("", "CFIP_LOOP_V1=1 1 1000000", "CFIP_LOOP_V1=2 2 1000000",
                        "CFIP_LOOP_V1=1 2 1000000\nCFIP_LOOP_V1=1 2 1000000", None):
             current = dict(report, observer_version=1)
@@ -235,9 +246,16 @@ class Rotation(unittest.TestCase):
             with self.assertRaises(rot.ReceiptError):
                 rot.parse(bad, OLD, IP, NOW, NOW+40, calibration=True)
 
+    def test_competing_and_unrelated_dials(self):
+        frame = "ordinary_frame invalid=0 transient=0 unexpected=1 lost=0 outbound=3 caller=1 inbound=1"
+        diag = "CAL_DIALS=target:2 other:1"
+        self.assertEqual(rot.frame_counts([diag, frame])["dial_counts"], dict(target=2, other=1))
+        for bad in ([], [diag, diag], [diag+" private"], ["CAL_DIALS=target:1 other:2"]):
+            self.assertNotIn("dial_counts", rot.frame_counts(bad+[frame]))
+
     def test_calibration_peer_rejection(self):
         for code in ("tcp_counts", "few_frames", "frame_ambiguous", "caller_mismatch",
-                     "counters_unavailable", "private"):
+                     "counters_unavailable", "scope_unverified", "private"):
             report = dict(mode="calibration")
             raw = f"CAL_PEER_REJECT={code}\nERROR: calibration production peer rejected\nDRILL_RC=1"
             rot.record_response(report, raw.encode(), NOW)

@@ -190,7 +190,7 @@ def shortlist(rows: list[dict], slots: dict, attempts: list[dict], now: int) -> 
     ranked = sorted((a for ip, a in latest.items() if ip in free and now-a["start"] < shadow.replay.TTL
                      and a.get("floor", 0) >= 2), key=lambda a: (-a["floor"], -a["start"], a["ip"]))
     return dict(apply=False, source="isolated", counts={str(limit): sum(a["floor"] >= limit for a in ranked)
-                for limit in (2, 3.5, 6.5)}, candidates=[
+                for limit in (2, 3.5, 4.0, 6.5)}, candidates=[
                     dict(ip=a["ip"], minimum_MiBps=a["floor"], expires=a["start"]+shadow.replay.TTL)
                     for a in ranked])
 
@@ -501,6 +501,12 @@ def frame_counts(lines: list[str]) -> dict:
     pattern = "ordinary_frame " + " ".join(key + r"=([0-9]{1,6})" for key in fields)
     if len(frames) == 1 and (match := re.fullmatch(pattern, frames[0])):
         details["frame_counts"] = dict(zip(fields, map(int, match.groups())))
+        dials = [s for s in lines if s.startswith("CAL_DIALS=")]
+        if len(dials) == 1 and (parts := re.fullmatch(r"CAL_DIALS=target:([0-9]{1,6}) other:([0-9]{1,6})", dials[0])):
+            target, other = map(int, parts.groups())
+            if (target+other == details["frame_counts"]["outbound"]
+                    and other == details["frame_counts"]["unexpected"]):
+                details["dial_counts"] = dict(target=target, other=other)
         scope = [s for s in lines if s.startswith("CAL_SCOPE=")]
         if len(scope) == 1 and (parts := re.fullmatch(
                 r"CAL_SCOPE=edge:([0-9]{1,6}) inlet:([0-9]{1,6}) other:([0-9]{1,6})", scope[0])):
@@ -522,7 +528,7 @@ def quiet_history(lines: list[str]) -> tuple[list[dict], list[str]]:
         details = frame_counts(block)
         fields = {"EDGE_REJECT=": "edge_issues", "EDGE_GAPS=": "edge_gaps", "CAL_INVALID=": "invalid_frame",
                   "CAL_TRANSIENT=": "transient_state", "CAL_SCOPE=": "transient_scope",
-                  "ordinary_frame ": "frame_counts"}
+                  "CAL_DIALS=": "dial_counts", "ordinary_frame ": "frame_counts"}
         if (not match or int(match[1]) != len(history)+1 or len(block) > 10
                 or any(not any(row.startswith(p) and k in details for p, k in fields.items()) for row in block)):
             raise ReceiptError("window_history")
@@ -745,7 +751,8 @@ def record_response(result, raw, end):
         if calibration and result["reason"] == "calibration_production_peer":
             codes = [s for s in lines if s.startswith("CAL_PEER_REJECT=")]
             if len(codes) == 1 and codes[0].split("=", 1)[1] in {
-                    "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts"}:
+                    "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts",
+                    "scope_unverified"}:
                 result["peer_issue"] = codes[0].split("=", 1)[1]
             result.update(frame_counts(lines))
         return

@@ -535,6 +535,7 @@ drill_delta_frame() {
       if(key in old)next
       if(l=="127.0.0.1:1070"){ingress[r]++; ni++; next}
       if(r!=edge || l!~/^[0-9.]+:[0-9]+$/)unexpected++
+      else target++
       dial=l; n++
     }
     END {
@@ -547,7 +548,8 @@ drill_delta_frame() {
       if(header!=1 || bad || transient || unexpected || lost || n>1 || nc>1 || ni>1) {
         if(report && edge_open)print "EDGE_REJECT=opening" > "/dev/stderr"
         if(report && edge_close)print "EDGE_REJECT=closing" > "/dev/stderr"
-        if(report && (n>1 || ni>1 || nc>1 || bad=="other_owner"))print "EDGE_REJECT=competing" > "/dev/stderr"
+        if(report && (target>1 || ni>1 || nc>1 || bad=="other_owner"))print "EDGE_REJECT=competing" > "/dev/stderr"
+        if(report && n)printf "CAL_DIALS=target:%d other:%d\n",target,unexpected > "/dev/stderr"
         if(report && (header!=1 || bad))printf "CAL_INVALID=%s\n",(header!=1 ? "header" : bad) > "/dev/stderr"
         if(report && transient)printf "CAL_TRANSIENT=%s\n", (opening ? "opening" : (closing ? "closing" : "other")) > "/dev/stderr"
         if(report && transient)printf "CAL_SCOPE=edge:%d inlet:%d other:%d\n",edge_transition,inlet_transition,other_transition > "/dev/stderr"
@@ -739,7 +741,7 @@ drill_production_complete() {
 
 # Independent byte check for the ordinary leg. Ignore unrelated traffic
 # outside the measured edge, but reject a second new dial to the same edge.
-# Keep the aggregate TCP-open veto in drill_current_result independent.
+# The aggregate TCP counters remain an independent veto at completion.
 drill_flow_pair() {
   { printf '%s\n' "$prior"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$curl_pid/" -v edge="$incumbent:443" '
@@ -852,9 +854,13 @@ drill_current_result() {
   fi
   read -r active passive <<<"$opens"
   read -r current accepted <<<"$after"
-  if (( delta && linked >= 2 )) && [[ $observed == "127.0.0.1:$local_port "* ]] &&
-     drill_counter_match "$opens" "$after"; then
-    printf ' corroborated_peer=%s:443 socket_delta=1' "$incumbent"
+  if (( delta && linked >= 2 )) && [[ $observed == "127.0.0.1:$local_port "* ]]; then
+    if (( account )) && [[ ${port:-} == 1070 && ${measure:-} == --calibrate-active ]] &&
+       declare -F cfip_scope_verify >/dev/null && ! cfip_scope_verify; then
+      printf ' scope=unverified'
+    elif drill_counter_match "$opens" "$after"; then
+      printf ' corroborated_peer=%s:443 socket_delta=1' "$incumbent"
+    fi
   fi
   if (( account )); then
     printf ' active_delta=%d passive_delta=%d matching_frames=%d continuous=%d' \
@@ -1169,10 +1175,19 @@ if [[ -n $measure ]]; then
     if (( incumbent_failed )) && [[ $port == 19170 ]]; then break; fi
     if drill_budgeted; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
+      unset scope_before
+      if [[ $port == 1070 ]] && declare -F cfip_scope_snapshot >/dev/null; then
+        scope_before=$(cfip_scope_snapshot) || unset scope_before
+      fi
       drill_baseline
       if [[ $port == 1070 ]]; then
         edge_baseline=$(cfip_edge_snapshot "$incumbent") ||
           die "production edge busy before transfer reason=frame"
+        if declare -F cfip_scope_snapshot >/dev/null; then
+          [[ ${scope_before+x} ]] && scope_check=$(cfip_scope_snapshot) && cfip_scope_compare "$scope_before" "$scope_check" ||
+            die "production edge busy before transfer reason=frame"
+          scope_before=$scope_check
+        fi
         saved_prior=$prior
       fi
       if (( !attempted_legs )); then
@@ -1312,6 +1327,7 @@ if [[ -n $measure ]]; then
         if [[ $port == 1070 ]]; then
           if [[ $corroboration != *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]]; then
             if [[ $corroboration == *" opens=unavailable"* ]]; then issue=counters_unavailable
+            elif [[ $corroboration == *" scope=unverified"* ]]; then issue=scope_unverified
             elif (( !delta )); then issue=frame_ambiguous
             elif (( linked < 2 )); then issue=few_frames
             elif [[ $observed != "127.0.0.1:$local_port "* ]]; then issue=caller_mismatch
