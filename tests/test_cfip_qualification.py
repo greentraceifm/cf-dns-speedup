@@ -238,6 +238,44 @@ class Qualification(unittest.TestCase):
         self.assertEqual(item["level"], "L2")
         self.assertEqual(self.compare([item])["reviewed_samples"], 0)
 
+    def test_current_l2_restarts_after_observed_drift(self):
+        first = q.receipt(*fixture(NOW-4500))
+        changed = q.receipt(*fixture(NOW-2200, calibration=True))
+        changed["environment"]["binary"] = "c"*64
+        self.assertEqual(self.compare([first], current=ENV)["isolated"], 1)
+        self.assertEqual(self.compare([first, changed], current=ENV)["isolated"], 0)
+        self.assertEqual(self.compare([first], current=changed["environment"])["isolated"], 0)
+        latest = q.receipt(*fixture())
+        self.assertEqual(self.compare([first, changed, latest], current=ENV)["isolated"], 1)
+
+    def test_renewal_followup_requires_a_separate_later_full_test(self):
+        parent = q.receipt(*fixture(NOW-38000))
+        intent, result = fixture(NOW-19000, renewal=True)
+        intent["renewal_parent"] = result["renewal_parent"] = parent["source_sha256"]
+        result["response_sha256"] = "c"*64
+        trial = q.receipt(intent, result)
+        self.result["response_sha256"] = "d"*64
+        self.result["samples"][1].update(seconds=5.5, MiBps=3.636)
+        follow = q.receipt(self.intent, self.result)
+        def audit(*rows):
+            return self.compare(list(rows), current=ENV)["renewal_followup"]
+        self.assertEqual(audit(parent, trial)["pending"], 1)
+        self.assertEqual(audit(trial, follow)["unbound"], 1)
+        report = audit(follow, trial, parent)
+        self.assertEqual((report["trials"], report["compared"]), (1, 1))
+        self.assertEqual(report["thresholds"][1]["dropped"], 1)
+        self.assertEqual(report["thresholds"][2]["confirmed"], 1)
+        self.assertFalse(report["apply"] or report["production_authorized"] or report["simultaneous"])
+        repeated = dict(follow, response_sha256=trial["response_sha256"])
+        self.assertEqual(audit(parent, trial, repeated)["interrupted"], 1)
+        failure = dict(follow, start=NOW-4500, expires=NOW-4500+q.TTL,
+                       status="rejected", level="NONE", samples=[])
+        self.assertEqual(audit(parent, trial, failure, follow)["interrupted"], 1)
+        self.assertEqual(audit(parent, trial, dict(failure, untested=True), follow)["compared"], 1)
+        drift = dict(follow, environment=dict(ENV, profile="a"*64))
+        self.assertEqual(audit(parent, trial, drift)["changed"], 1)
+        self.assertEqual(q.renewal_followup([parent, trial], trial["expires"], ENV)["expired"], 1)
+
     def test_only_current_reconciled_full_group_seeds_renewal(self):
         def store(path, intent, result):
             key = intent["start"]//1800

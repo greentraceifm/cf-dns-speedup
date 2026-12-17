@@ -182,6 +182,61 @@ def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, 
     return approved
 
 
+def renewal_followup(records: list[dict], now: int, current: dict | None) -> dict:
+    """Compare actual two-leg trials to the next independent full retest, never to their seed."""
+    floors = [dict(minimum_MiBps=cut, confirmed=0, dropped=0, improved=0, below=0)
+              for cut in (6.5, 4.0, 3.5, 2.0)]
+    report = dict(schema="cfip.renewal.followup.v1", trials=0, compared=0, pending=0,
+                  expired=0, interrupted=0, unbound=0, changed=0, thresholds=floors,
+                  simultaneous=False, production_authorized=False, apply=False)
+    last, waiting = {}, {}
+    for row in sorted(records, key=lambda r: r["start"]):
+        if not 0 <= now-row["start"] < 7*shadow.DAY:
+            continue
+        if "environment" in row and current is not None and row["environment"] != current:
+            report["changed"] += len(waiting)
+            waiting.clear()
+            last.clear()
+            continue
+        if row["mode"] == "calibration" or row.get("untested"):
+            continue
+        ip = row["ip"]
+        prior = last.get(ip)
+        last[ip] = row
+        trial = waiting.pop(ip, None)
+        if trial:
+            if row["start"] >= trial["expires"] or row.get("end", 0) >= trial["expires"]:
+                report["expired"] += 1
+            elif (row["status"] != "isolated_complete" or row["start"] < trial["end"]
+                  or row["response_sha256"] in (trial["response_sha256"], trial["parent_response"])):
+                report["interrupted"] += 1
+            elif (row["environment"] != trial["environment"]
+                  or row["samples"][0]["peer"] != trial["incumbent"]):
+                report["changed"] += 1
+            else:
+                report["compared"] += 1
+                for bucket in floors:
+                    cut = bucket["minimum_MiBps"]
+                    before, after = trial["floor"] >= cut, row["floor"] >= cut
+                    key = ("confirmed" if after else "dropped") if before else ("improved" if after else "below")
+                    bucket[key] += 1
+        if row["status"] != "renewed":
+            continue
+        report["trials"] += 1
+        if (not prior or prior["status"] != "isolated_complete" or prior["floor"] < 2
+                or prior["source_sha256"] != row.get("renewal_parent")
+                or prior["response_sha256"] == row["response_sha256"]
+                or prior["environment"] != row["environment"]
+                or not row["start"] < prior["expires"] <= row["start"]+3600
+                or row["end"] >= prior["expires"]):
+            report["unbound"] += 1
+            continue
+        waiting[ip] = dict(row, incumbent=prior["samples"][0]["peer"], parent_response=prior["response_sha256"])
+    for trial in waiting.values():
+        report["pending" if now < trial["expires"] else "expired"] += 1
+    return report
+
+
 def compare(records: list[dict], retained: list[dict], slots: dict, now: int, legacy: int,
             *, reviewed: dict | None = None, current: dict | None = None, review_pin: str | None = None) -> dict:
     """Replay only. Reviewed hashes must come from an independent review, never the executor."""
@@ -210,6 +265,8 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
             flows.add(s["flow_sha256"])
         if current is not None and "environment" in item and item["environment"] != current:
             current_pairs = 0
+            latest.clear()
+            full_tests.clear()
         if item["mode"] == "calibration":
             if item["level"] == "CAL" and now-item["start"] < 7*shadow.DAY:
                 pairs += 2
@@ -218,7 +275,8 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
                 key = inv.digest(inv.encode(item["environment"]))
                 environments.setdefault(key, []).append(item)
             continue
-        if now-item["start"] >= 5*shadow.DAY or item["ip"] not in free:
+        if (now-item["start"] >= 5*shadow.DAY or item["ip"] not in free
+                or current is not None and "environment" in item and item["environment"] != current):
             continue
         if item.get("untested"):
             continue
@@ -262,6 +320,7 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
     return dict(schema=SCHEMA, legacy=legacy, isolated=len(l2), pending_pairs=pairs,
                 current_pairs=current_pairs if current is not None else None,
                 review_checked=approved is not None,
+                renewal_followup=renewal_followup(records, now, current),
                 calibration=[calibration_metrics(key, group) for key, group in environments.items()],
                 reviewed_samples=len(l3), production_authorized=False, apply=False,
                 replay=[threshold(f) for f in (6.5, 4.0, 3.5, 2.0)])
