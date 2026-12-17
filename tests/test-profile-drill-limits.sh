@@ -459,6 +459,30 @@ ${new/1002/1003}"
     [[ $details == *"CAL_SCOPE=edge:0 inlet:1 other:1"* ]] || fail unrelated_scope
   )
   ( table="$table"$'\n'"${new/1002/1003}"; if drill_delta_frame "$before" 202 0 0 1; then fail competing; fi )
+  (
+    measure=--calibration-window
+    idle='tcp 0 0 192.0.2.9:1003 192.0.2.2:443 CLOSE_WAIT 101/xray'
+    table="$base"$'\n'"$idle"
+    if drill_delta_frame "" 0 1; then fail missing_observer; fi
+    cfip_observe_frame() { :; }
+    cfip_edge_snapshot() { :; }
+    pinned_before=$(drill_delta_frame "" 0 1) || fail retiring_baseline
+    [[ $pinned_before == *'retiring 192.0.2.9:1003 192.0.2.2:443 CLOSE_WAIT' ]] || fail pin
+    measure=--calibrate-active
+    table="$full"$'\n'"$idle"
+    [[ $(drill_delta_frame "$pinned_before" 202 0) == "$frame" ]] || fail stable_retiring
+    if drill_delta_frame "$before" 202 0; then fail new_close; fi
+    for row in "" "${idle/CLOSE_WAIT/ESTABLISHED}" "${idle/CLOSE_WAIT/FIN_WAIT1}" \
+      "${idle/101/303}" "${idle/0 0/1 0}" "${idle/0 0/0 1}" "${idle/1003/1004}"; do
+      table="$full"$'\n'"$row"
+      if drill_delta_frame "$pinned_before" 202 0; then fail changed_retiring; fi
+    done
+    for row in "${idle/192.0.2.2/192.0.2.1}" "${idle/1003/1070}" "${idle/443/1070}" \
+      "${idle/0 0/0 1}" "${idle/CLOSE_WAIT/SYN_SENT}"; do
+      table="$base"$'\n'"$row"
+      if drill_delta_frame "" 0 1; then fail unsafe_close; fi
+    done
+  )
   drill_counter_match '30 10' '32 11' || fail expected_opens
   for counts in '32 12' '33 11' '31 11' '32 10' '' 'bad'; do
     if drill_counter_match '30 10' "$counts"; then fail unexpected_opens; fi

@@ -459,10 +459,21 @@ drill_counter_match() {
 drill_delta_frame() {
   # A disappearing old dial can look like a replacement. Require every old
   # endpoint to remain, and match both sides of the curl -> 1070 connection.
+  local pinned=0
+  if [[ ${measure:-} == --calibration-window || ${measure:-} == --calibrate-active ]] &&
+     declare -F cfip_observe_frame >/dev/null && declare -F cfip_edge_snapshot >/dev/null; then
+    pinned=1
+  fi
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
-        -v report="${4:-0}" -v handshake="${5:-0}" '
+        -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" '
     $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad="baseline"; next}
+    $1=="retiring" && !header {
+      key=$2 SUBSEP $3
+      if(!pinned || NF!=4 || old[key]++)bad="baseline"
+      retiring[key]=$4
+      next
+    }
     $1=="Proto" && /PID\/Program/ {header++; next}
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
@@ -476,6 +487,18 @@ drill_delta_frame() {
       if(index($7,client)==1 && r=="127.0.0.1:1070" && $6=="ESTABLISHED"){c=l; nc++}
       if(index($7,owner)!=1)next
       key=l SUBSEP r
+      # A quiescent half-close on another IPv4 tuple can persist for minutes.
+      # Pin its exact state across the entire baseline and transfer. No new,
+      # missing, reactivated or queued tuple can match this exception.
+      if(pinned && $2=="0" && $3=="0" && l~/^[0-9.]+:[0-9]+$/ && r~/^[0-9.]+:[0-9]+$/ &&
+         l!~/:1070$/ && r!~/:1070$/ && r!=edge && l!=edge &&
+         $6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/ &&
+         (base || ((key in retiring) && retiring[key]==$6))) {
+        if(seen[key]++)bad="duplicate"
+        if(base)print "retiring",l,r,$6
+        next
+      }
+      if(key in retiring)bad="baseline"
       if($6!="ESTABLISHED") {
         transient++
         if(r==edge)edge_transition++
