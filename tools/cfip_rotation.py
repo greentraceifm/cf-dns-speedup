@@ -183,17 +183,7 @@ def wire(ip, *, calibration=False, window=False):
     mode = "--calibrate-active" if calibration else "--measure-retest"
     if window:
         mode = "--calibration-window"
-    guard = """monitor=/root/cfip-health/vm36-health.sh
-if [ -e "$monitor" ] || [ -L "$monitor" ]; then
-    [ -f "$monitor" ] && [ ! -L "$monitor" ] || exit 1
-    exec 8<"$monitor"
-    if ! flock -n 8; then
-        echo 'health monitor busy'
-        echo DRILL_RC=75
-        exit 0
-    fi
-fi
-""" if calibration else ""
+    guard = monitor_guard() if calibration else ""
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
     return (f"""set -eu
@@ -205,6 +195,25 @@ bash -s -- {ip} {mode} <<'CFIP_RETEST' 2>&1 || rc=$?
 CFIP_RETEST
 echo DRILL_RC=$rc
 """).encode()
+
+
+def monitor_guard() -> str:
+    return """monitor=/root/cfip-health/vm36-health.sh
+if [ -e "$monitor" ] || [ -L "$monitor" ]; then
+    [ -f "$monitor" ] && [ ! -L "$monitor" ] || exit 1
+    exec 8<"$monitor"
+    waited=0
+    while ! flock -n 8; do
+        if [ "$waited" -ge 20 ]; then
+            echo 'health monitor busy'
+            echo DRILL_RC=75
+            exit 0
+        fi
+        sleep 1 || exit 1
+        waited=$((waited+1))
+    done
+fi
+"""
 
 
 class ReceiptError(ValueError):

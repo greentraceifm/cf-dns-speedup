@@ -168,6 +168,20 @@ class Rotation(unittest.TestCase):
         with self.assertRaises(ValueError):
             rot.wire(IP, window=True)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux shell")
+    def test_bounded_monitor_wait(self):
+        for release in (0, 12, 20, 21):
+            script = f"""set -eu
+flock() {{ [ "$waited" -ge {release} ]; }}
+sleep() {{ [ "$1" = 1 ]; }}
+{rot.monitor_guard().replace('/root/cfip-health/vm36-health.sh', '"$1"')}
+echo ready=$waited
+"""
+            output = subprocess.run(["sh", "-s", "--", __file__], input=script, text=True, capture_output=True,
+                                    check=True, timeout=3).stdout
+            self.assertEqual(output, f"ready={release}\n" if release <= 20 else
+                             "health monitor busy\nDRILL_RC=75\n")
+
     def test_window_receipt(self):
         notice = "2026-12-17 09:35:00 using PassWall runtime JSON fallback: global.json"
         good = ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]
