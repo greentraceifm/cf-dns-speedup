@@ -31,6 +31,8 @@ int main(int argc, char **argv)
     if (!c) return 2;
     struct curl_slist *fields = curl_slist_append(NULL, "Host: object.route.test");
     if (!fields) return 2;
+    fields = curl_slist_append(fields, "Accept-Encoding: identity");
+    if (!fields) return 2;
     SET(CURLOPT_URL, url);
     SET(CURLOPT_PROXY, proxy);
     SET(CURLOPT_NOPROXY, "");
@@ -40,7 +42,9 @@ int main(int argc, char **argv)
     }
     SET(CURLOPT_CAINFO, argv[3]);
     SET(CURLOPT_HTTPHEADER, fields);
-    SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_0);
+    SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    SET(CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)(12 * 1024 * 1024));
+    SET(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)(20 * 1024 * 1024));
     SET(CURLOPT_HEADER, 1L);
     SET(CURLOPT_TIMEOUT, 40L);
     SET(CURLOPT_CONNECTTIMEOUT, 8L);

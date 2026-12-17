@@ -80,6 +80,7 @@ class LabOrigin(http.server.ThreadingHTTPServer):
         self.midpoint = None
         self.tls_context = None
         self.tls_outcomes = []
+        self.curl_expected = False
         self.handler_failed = threading.Event()
 
     def received(self, request):
@@ -120,6 +121,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
         super().handle()
 
     def do_GET(self):
+        if self.server.curl_expected and (self.request_version != "HTTP/1.1" or
+                                          self.headers.get_all("Accept-Encoding") != ["identity"]):
+            self.send_error(400)
+            return
         if self.path != "/20MiB":
             self.send_error(404)
             return
@@ -780,8 +785,10 @@ def assert_closed(port):
 
 
 def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False,
-                 split=False, observer=None, direct=False, tls_context=None, curl_cert=None):
+                 split=False, observer=None, direct=False, tls_context=None, curl_cert=None, sibling=None):
     lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
+    if sibling is not None and (sibling == pid or not direct or not curl_cert or ports != [TEST_PORT, ORDINARY_PORT]):
+        raise EvidenceError("invalid independent direct control")
     if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
         raise AssertionError("fixed-target window started with a busy lane")
     paths = (directory / "access", directory / "info")
@@ -845,7 +852,7 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 if any("proxy/freedom: connection opened" in line or
                        "transport/internet: redirecting request" in line for line in info):
                     raise EvidenceError("direct control used instrumented dialer")
-                if len(window_ports) != 1:
+                if sibling is None and len(window_ports) != 1:
                     try:
                         observer.private_dial(ingress[index], edges[index], sockets)
                     except ValueError:
@@ -859,6 +866,7 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 results[index] = fixed_peer_evidence(*args)
         return results
 
+    origin.curl_expected = bool(curl_cert)
     with concurrent.futures.ThreadPoolExecutor(len(ports)) as pool:
         futures = [pool.submit(download, port, origin.server_port, None, None,
                                lambda connection, i=i: first_block(i, connection), passwords.get(port),
@@ -872,6 +880,11 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 initial = proofs(*read_window(), ports)
                 pre = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in initial.items()}
                 permit = len(initial) == 1 and 0 in initial
+                if sibling is not None:
+                    background = owned_tcp(sibling)
+                    background_dial = observer.private_dial(ingress[1], edges[1], background)
+                    if not permit or background & sockets or background_dial == initial[0].dial:
+                        raise EvidenceError("direct children not independent")
                 decision.set()
                 if not permit:
                     if not direct or len(ports) != 2 or initial:
@@ -879,9 +892,12 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                     return 0, 1
             ready.wait()
             sockets = owned_tcp(pid)
+            if sibling is not None and owned_tcp(sibling) != background:
+                raise EvidenceError("background control changed")
+            combined = sockets | background if sibling is not None else sockets
             oracle_sockets = owned_tcp(upstream_pid)
             for edge in set(edges):
-                if sum(remote == edge for _, remote in sockets) != edges.count(edge):
+                if sum(remote == edge for _, remote in combined) != edges.count(edge):
                     raise AssertionError("wrong simultaneous fixed-target dial count")
             access, info = read_window()
             live = proofs(access, info, ports)
@@ -932,6 +948,7 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
             if tls_context and not permit and any(r is not None for r in receipts):
                 raise EvidenceError("refused request received HTTP data")
             origin.fixed_gate = None
+            origin.curl_expected = False
     all_ports = list(ports)
     if late_port is not None:
         # This connection never appears in the live snapshot. Its later access
@@ -959,13 +976,15 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
         if arrival.origin_source[0] != edge[0]:
             raise AssertionError("wrong edge observed at origin")
         dial = (arrival.upstream_source, edge)
-        if (edge, arrival.upstream_source) not in oracle_sockets or dial not in sockets:
+        if (edge, arrival.upstream_source) not in oracle_sockets or dial not in combined:
             raise AssertionError("oracle transport socket absent")
         if (arrival.origin_source, (LOOPBACK, origin.server_port)) not in oracle_sockets:
             raise AssertionError("oracle origin socket absent")
         oracle.append(dial)
     if len(set(oracle)) != len(ports) or any(proof.dial != oracle[i] for i, proof in live.items()):
         raise AssertionError("local attribution disagrees with independent receipt")
+    if sibling is not None and oracle[1] != background_dial:
+        raise EvidenceError("concurrent direct control disagrees with origin")
     return len(final), len(ports) - ports.count(ORDINARY_PORT) - len(final)
 
 
@@ -1118,31 +1137,52 @@ def exercise_transport(transport):
             origin.tls_context.load_cert_chain(cert, key)
             client_tls = ssl.create_default_context(cafile=str(cert))
             try:
-                for direct, curl_cert in ((True, None), (False, None), (True, cert), (False, cert)):
+                for direct, curl_cert, separate in ((True, None, False), (False, None, False),
+                                                    (True, cert, False), (False, cert, False),
+                                                    (True, cert, True)):
                     settings = lane_settings(FIXED_LANES[0], NORMAL, secrets[a])
                     if direct:
                         del settings[1]["streamSettings"]["sockopt"]
-                    pid, stop_control = activate_lanes([settings])
+                    sibling = None
+                    if separate:
+                        # One fresh, authenticated direct child without access or
+                        # session logs. Ordinary traffic runs in another PID.
+                        silent = {"loglevel": "none", "access": "none", "error": "none"}
+                        peer_path = d / "ordinary.json"
+                        peer_path.write_text(json.dumps(dict(baseline, log=silent)))
+                        sibling, stop_sibling = start_xray(stack, peer_path, LOOPBACK, ORDINARY_PORT)
+                        path.write_text(json.dumps(dict(baseline, log=silent, inbounds=[settings[0]],
+                                                        outbounds=[normal])))
+                        pid, stop_control = start_xray(stack, path, LOOPBACK, a)
+                    else:
+                        pid, stop_control = activate_lanes([settings])
                     try:
                         result = fixed_window(pid, server_pids[NORMAL], d, origin, secrets, [a, ORDINARY_PORT],
                                               observer=cfip_flow_v2, direct=direct, tls_context=client_tls,
-                                              curl_cert=curl_cert)
+                                              curl_cert=curl_cert, sibling=sibling)
                         until = time.monotonic()+5
                         while len(origin.tls_outcomes) < 2 and time.monotonic() < until:
                             time.sleep(.01)
                         outcomes = list(origin.tls_outcomes)
-                        if (result != ((0, 1) if direct else (1, 0)) or len(outcomes) != 2
+                        denied = direct and not separate
+                        if (result != ((0, 1) if denied else (1, 0)) or len(outcomes) != 2
                                 or len({src for src, _ in outcomes}) != 2
-                                or any((count == 0) != direct for _, count in outcomes)):
+                                or any((count == 0) != denied for _, count in outcomes)):
                             raise EvidenceError("TLS pre-request decision disagrees with origin")
                         origin.tls_outcomes.clear()
                     finally:
                         stop_control()
+                        if separate:
+                            stop_sibling()
+                            assert_closed(a)
+                            assert_closed(ORDINARY_PORT)
             finally:
                 origin.tls_context = None
             print("LAB_OK tls_before_get direct_shared_http_bytes=0 freedom_shared_verified=1 production_pairs=0")
             print("LAB_OK libcurl_socks_tls direct_shared_http_bytes=0 freedom_shared_verified=1 "
                   "body_bytes=20971520 digest_match=1 production_pairs=0")
+            print("LAB_OK libcurl_direct_child same_target_other_pid=1 http11_identity=1 "
+                  "native_session_logs=0 dialer_proxy=0 oracle_mismatches=0 production_pairs=0")
             pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
                                               for lane in FIXED_LANES])
             check_test_auth(a, secrets[b])
