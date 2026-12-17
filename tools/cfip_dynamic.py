@@ -56,10 +56,13 @@ def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
     return data
 
 
-def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved: int) -> dict | None:
-    """Project today's next shared tick from frozen inputs. Never assume a budget reset."""
+def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved: int,
+                *, half_hour: bool = False) -> dict | None:
+    """Project the next shared or half-hour tick. Never assume a budget reset."""
     day = (now+28800)//cfip_schedule.DAY*cfip_schedule.DAY-28800
-    tick = next((day+h*3600+2400 for h in range(6, 22, 3) if day+h*3600+2400 > now), None)
+    ticks = (range(day+600, day+cfip_schedule.DAY, 1800) if half_hour else
+             range(day+6*3600+2400, day+22*3600, 3*3600))
+    tick = next((t for t in ticks if t > now), None)
     if tick is None:
         return None
     # Rebuild from manifests: expiry, task IDs and renewal priority can all change.
@@ -109,7 +112,8 @@ print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexd
 
 
 def audit(*, sidecar: bool = False, check_environment: bool = False,
-          review: Path | None = None, review_pin: str | None = None) -> dict:
+          review: Path | None = None, review_pin: str | None = None,
+          half_hour: bool = False) -> dict:
     if (review is None) != (review_pin is None):
         raise ValueError("incomplete review")
     reviewed = None
@@ -153,14 +157,17 @@ cat "$f"
     if sidecar:
         with audit_stage("sidecar"):
             data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
-        forecast = common_tick(manifests, slots, attempts, now, reserved)
+        forecast = common_tick(manifests, slots, attempts, now, reserved, half_hour=half_hour)
         data["common_tick_projection"] = None
         if forecast is not None:
             planned = cfip_schedule.queues(**forecast)
             with audit_stage("sidecar_projection"):
                 comparison = compare_sidecar(forecast, planned, sampled_at=now)
             data["common_tick_projection"] = dict(comparison, choices=planned["choices"],
-                                                  sampled_at=now, reserved_bytes=reserved)
+                                                  sampled_at=now, reserved_bytes=reserved,
+                                                  input_sha256=rotation.inv.digest(rotation.inv.encode(forecast)))
+        if half_hour:
+            data["half_hour_projection"] = data.pop("common_tick_projection")
     with audit_stage("legacy"):
         live = rotation.production_status()
     if current is not None:
