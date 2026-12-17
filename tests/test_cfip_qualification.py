@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_calibration as cal
+import cfip_dynamic as dynamic
 import cfip_qualification as q
 import cfip_rotation as rot
 import cfip_schedule as schedule
@@ -189,6 +190,24 @@ class Qualification(unittest.TestCase):
                          ["choices"]["sidecar"]["skip"], "busy")
         self.assertEqual(schedule.queues(now, OLD, [], 0, now-1)
                          ["choices"]["sidecar"]["skip"], "cooldown")
+
+    def test_sidecar_readonly_comparison(self):
+        import time
+        now = int(time.time())//86400*86400+7*3600+2400
+        due = [dict(ip=IP, reason="test", expires=0, task_id=f"l2:{now//1800}:{IP}")]
+        params = dict(now=now, active=OLD, due=due, reserved=0, last_start=0)
+        local = schedule.queues(**params)
+        def simulate(command, *, payload, timeout):
+            self.assertEqual(command, rot.source.SIDECAR+"python3 -I -B -")
+            response = subprocess.check_output([sys.executable, "-I", "-B", "-"],
+                                               input=payload, timeout=timeout)
+            return json.dumps(dict(json.loads(response), epoch=now)).encode("ascii")
+        with patch.object(rot.source, "_read_bytes", side_effect=simulate):
+            self.assertEqual(dynamic.compare_sidecar(params, local)["selection"], "same_task")
+            with self.assertRaises(ValueError):
+                dynamic.compare_sidecar(params, dict(local, apply=True))
+            with self.assertRaises(ValueError):
+                dynamic.compare_sidecar(dict(params, busy=True), local)
 
     def test_renewal_priority_and_duplicate(self):
         now = NOW-NOW % 86400+4*3600+600

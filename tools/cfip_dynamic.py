@@ -1,6 +1,8 @@
-"""Read-only V3.2 inventory and budget replay. No transfer or DNS update."""
+"""Read-only V3.3 inventory and budget replay. No measurement or DNS update."""
 import argparse
+import hashlib
 import json
+from pathlib import Path
 import time
 
 import cfip_rotation as rotation
@@ -39,7 +41,35 @@ def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
     return data
 
 
-def audit() -> dict:
+def compare_sidecar(inputs: dict, local: dict) -> dict:
+    """Ask .110 to evaluate the same frozen input in memory, without installing a scheduler."""
+    code = Path(cfip_schedule.__file__).read_bytes()
+    encoded = json.dumps(inputs, allow_nan=False, sort_keys=True).encode("ascii")
+    if len(encoded) > 16384 or len(code) > 32768:
+        raise ValueError("oversized dispatch")
+    digest = hashlib.sha256(code).hexdigest()
+    # Keep data separate from executable bytes, including when a candidate has unusual fields.
+    payload = (b"import hashlib,json,time\nmodule=" + repr(code).encode("ascii")
+               + b"\ndata=" + repr(encoded).encode("ascii") + b"""
+scope = {"__name__": "cfip_schedule"}
+exec(compile(module, "cfip_schedule.py", "exec"), scope)
+print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexdigest(),
+                      dispatch=scope["queues"](**json.loads(data)))))
+""")
+    remote = json.loads(rotation.source._read_bytes(
+        rotation.source.SIDECAR+"python3 -I -B -", payload=payload, timeout=30))
+    if (remote["sha256"] != digest or remote["dispatch"] != local or local["apply"] is not False
+            or type(remote["epoch"]) is not int or abs(remote["epoch"]-inputs["now"]) > 90):
+        raise ValueError("sidecar dispatch drift")
+    proposals = local["choices"]
+    old = proposals["windows"]["proposed"]
+    new = proposals["sidecar"]["proposed"]
+    return dict(schema="cfip.dispatch.audit.v1", runtime="MATCH", sha256=digest, epoch=remote["epoch"],
+                selection=("both_idle" if old is None and new is None else
+                           "same_task" if old == new else "different"), apply=False)
+
+
+def audit(*, sidecar: bool = False) -> dict:
     _, stamp, occupied = rotation.source.read_live_slots()
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", timeout=15,
         payload=b"""set -eu
@@ -62,7 +92,10 @@ cat "$f"
     isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]]
     last = max((a["start"] for a in attempts), default=0)
     data["reserved_bytes"] = reserved
-    data["dispatch"] = cfip_schedule.queues(now, slots["auto"], data["queue"], reserved, last)
+    inputs = dict(now=now, active=slots["auto"], due=data["queue"], reserved=reserved, last_start=last)
+    data["dispatch"] = cfip_schedule.queues(**inputs)
+    if sidecar:
+        data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
     live = rotation.production_status()
     data["qualification"] = cfip_qualification.compare(
         cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"])
@@ -84,8 +117,9 @@ cat "$f"
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", action="store_true", required=True)
-    parser.parse_args()
+    parser.add_argument("--compare-sidecar", action="store_true", help="run the planner only on .110")
+    args = parser.parse_args()
     try:
-        print(json.dumps(audit(), sort_keys=True, allow_nan=False))
+        print(json.dumps(audit(sidecar=args.compare_sidecar), sort_keys=True, allow_nan=False))
     except (ValueError, TypeError, KeyError, OSError, ArithmeticError):
         raise SystemExit("CFIP_DYNAMIC=BLOCKED unverified input") from None
