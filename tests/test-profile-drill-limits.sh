@@ -173,6 +173,32 @@ drill_limits --measure-retest
     drill_opens() { echo "$((20+elapsed)) $((10+2*elapsed))"; }
     [[ $(drill_quiet_window) == 'CAL_PRE_OPENS=3 6' ]] || fail background_opens
     (
+      port=1070 attempted_legs=0 tick=0
+      cfip_scope_snapshot() { echo "scope $elapsed"; }
+      drill_baseline() { prior=fallback; }
+      drill_opens() { echo "20 10"; }
+      drill_transfer_baseline
+      [[ $prior == 'old a b' && $opens == '20 10' && $scope_before == 'scope 2' &&
+         $elapsed == 3 && $delta == 1 ]] || fail quiet_baseline
+      elapsed=0
+      drill_delta_frame() { echo "old a $((elapsed>=3))"; }
+      drill_transfer_baseline
+      [[ $prior == 'old a 1' && $scope_before == 'scope 5' && $elapsed == 6 ]] || fail stale_anchor
+      drill_opens() { echo "$((20+elapsed)) 10"; }
+      drill_transfer_baseline >/dev/null
+      [[ $prior == fallback && $scope_before == "scope $elapsed" ]] || fail anchor_churn
+      drill_opens() { echo '20 10'; }
+      cfip_scope_snapshot() { return 1; }
+      if drill_quiet_window baseline || [[ ${quiet_prior+x} ]]; then fail missing_anchor; fi
+      cfip_scope_snapshot() { :; }
+      drill_delta_frame() { :; }
+      drill_transfer_baseline
+      [[ $scope_before == "" && $prior == "" ]] || fail empty_anchor
+      attempted_legs=3
+      drill_transfer_baseline
+      [[ $prior == fallback ]] || fail stale_first_leg
+    )
+    (
       cfip_compare_edge() { [[ $1 == "$2" ]]; }
       drill_quiet_window >/dev/null || fail missing_window
       edge_baseline='idle local 74 bytes=1/bytes=1'

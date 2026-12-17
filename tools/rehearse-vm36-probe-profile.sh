@@ -634,7 +634,8 @@ drill_baseline() {
 drill_quiet_window() {
   local first snapshot final i current stable=0 last_change=frame edge_before edge_after changed
   local a b c d prev total_active=0 total_passive=0 scoped=0
-  unset quiet_edge
+  local anchor_opens anchor_scope
+  unset quiet_edge quiet_prior quiet_opens quiet_scope
   quiet_issue=counters
   first=$(drill_opens) || return 1
   prev=$first
@@ -650,6 +651,18 @@ drill_quiet_window() {
   for i in 1 2 3 4 5 6; do
     drill_require_time 5
     sleep 1 || return 1
+    # For the first production leg, bracket the last two matching frames
+    # with the same counters and scope required for a separate baseline.
+    if (( scoped && stable == 1 )) && [[ ${1:-} == baseline ]]; then
+      quiet_issue=frame
+      anchor_scope=$(cfip_scope_snapshot) || return 1
+      quiet_issue=counters
+      anchor_opens=$(drill_opens) || return 1
+      [[ $anchor_opens =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+      read -r a b <<<"$prev"
+      read -r c d <<<"$anchor_opens"
+      (( c >= a && d >= b )) || return 1
+    fi
     quiet_issue=frame
     final=$(drill_delta_frame "" 0 1 1) || return 1
     changed=0
@@ -672,6 +685,11 @@ drill_quiet_window() {
       read -r a b <<<"$prev"
       read -r c d <<<"$current"
       (( c >= a && d >= b )) || return 1
+      if (( stable == 1 )) && [[ ${anchor_opens+x} ]]; then
+        local x y
+        read -r x y <<<"$anchor_opens"
+        (( c >= x && d >= y )) || return 1
+      fi
       prev=$current
     fi
     if (( changed )) || [[ $snapshot != "$final" || ( $scoped == 0 && $first != "$current" ) ]]; then
@@ -696,6 +714,9 @@ drill_quiet_window() {
       stable=$((stable+1))
       if (( stable == 3 )); then
         if (( scoped )); then quiet_edge=$edge_after; fi
+        if [[ ${anchor_opens:-} == "$current" && ${anchor_scope+x} ]]; then
+          quiet_prior=$final quiet_opens=$current quiet_scope=$anchor_scope
+        fi
         if (( total_active || total_passive )); then
           printf 'CAL_PRE_OPENS=%d %d\n' "$total_active" "$total_passive"
         fi
@@ -724,7 +745,7 @@ drill_wait_quiet() {
     limit=8
   fi
   for ((attempt=1; attempt<=limit; attempt++)); do
-    if drill_quiet_window; then return 0; fi
+    if drill_quiet_window "$@"; then return 0; fi
     # Delimit rejected observations even when the deadline prevents a last pass.
     printf 'CAL_RETRY=%d %s\n' "$attempt" "$quiet_issue" >&2
     if (( attempt == limit )); then return 1; fi
@@ -744,6 +765,21 @@ drill_wait_quiet() {
     fi
     sleep 1 || return 1
   done
+}
+
+drill_transfer_baseline() {
+  unset scope_before
+  if [[ $port == 1070 ]] && (( !attempted_legs )); then
+    drill_wait_quiet baseline || die "production baseline busy before reservation reason=$quiet_issue"
+    if [[ ${quiet_prior+x} && ${quiet_scope+x} && -n ${quiet_opens:-} ]]; then
+      prior=$quiet_prior opens=$quiet_opens scope_before=$quiet_scope delta=1
+      return 0
+    fi
+  fi
+  if [[ $port == 1070 ]] && declare -F cfip_scope_snapshot >/dev/null; then
+    scope_before=$(cfip_scope_snapshot) || unset scope_before
+  fi
+  drill_baseline
 }
 
 drill_note_frame() {
@@ -1218,14 +1254,7 @@ if [[ -n $measure ]]; then
     if (( incumbent_failed )) && [[ $port == 19170 ]]; then break; fi
     if drill_budgeted; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
-      if [[ $port == 1070 ]] && (( !attempted_legs )); then
-        drill_wait_quiet || die "production baseline busy before reservation reason=$quiet_issue"
-      fi
-      unset scope_before
-      if [[ $port == 1070 ]] && declare -F cfip_scope_snapshot >/dev/null; then
-        scope_before=$(cfip_scope_snapshot) || unset scope_before
-      fi
-      drill_baseline
+      drill_transfer_baseline
       if [[ $port == 1070 ]]; then
         edge_baseline=$(cfip_edge_snapshot "$incumbent") ||
           die "production edge busy before transfer reason=frame"
