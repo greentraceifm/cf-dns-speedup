@@ -170,6 +170,26 @@ class Rotation(unittest.TestCase):
         rot.record_response(missing, "\n".join(lines).encode(), NOW+40)
         self.assertEqual(missing["receipt_error"], "environment")
         env = "CAL_ENV=" + " ".join(c*64 for c in "abcdf")
+        wire = [lines[0]]
+        for leg, line in enumerate(lines[1:5], 1):
+            mode = line.split("mode=")[1].split()[0]
+            elapsed = line.split("elapsed=")[1].split()[0]
+            wire.append(f"leg={leg} mode={mode} transfer=complete rc=0 http=200 bytes=20971520 "
+                        f"file_bytes=20971520 elapsed={elapsed} phases=unknown")
+            if leg in (1, 4):
+                wire.append(f"CFIP_LOOP_V1={leg} 2 1000000")
+            wire.extend([f"CFIP_FLOW_V1={leg} {OLD} {samples[leg-1]['frames']} {leg:064x}", line])
+        raw = "\n".join(wire + [env] + lines[-2:])
+        for change in ("", "CFIP_LOOP_V1=1 1 1000000", "CFIP_LOOP_V1=2 2 1000000",
+                       "CFIP_LOOP_V1=1 2 1000000\nCFIP_LOOP_V1=1 2 1000000", None):
+            current = dict(report, observer_version=1)
+            data = raw if change is None else raw.replace("CFIP_LOOP_V1=1 2 1000000", change)
+            rot.record_response(current, data.encode(), NOW+40)
+            if change is None:
+                self.assertEqual(current["status"], "calibration_complete", current)
+                self.assertEqual(current["samples"][-1]["loop_frames"], 2)
+            else:
+                self.assertEqual(current["status"], "rejected")
         success = report.copy()
         rot.record_response(success, "\n".join([env]+lines).encode(), NOW+40)
         self.assertEqual(success["status"], "calibration_complete")

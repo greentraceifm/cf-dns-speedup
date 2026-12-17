@@ -138,6 +138,34 @@ cfip_owns_sockets() {
   [[ $n == 1 && ( -z $second || $m == 1 ) ]]
 }
 
+cfip_loopback_rows() {
+  # The SOCKS client and server share an address. Require the exact forward
+  # and reverse ports and both counters, not just another connection to 1070.
+  [[ $1 =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] && (( ${1##*:} <= 65535 )) || return 1
+  awk -v sport="${1##*:}" '
+    $1=="ipv4" && $3=="tcp" && $7=="src=127.0.0.1" && $8=="dst=127.0.0.1" &&
+    $9=="sport="sport && $10=="dport=1070" {
+      if(++n!=1 || $6!="ESTABLISHED" || $13!="src=127.0.0.1" || $14!="dst=127.0.0.1" ||
+         $15!="sport=1070" || $16!="dport="sport || $12!~/^bytes=[1-9][0-9]*$/ ||
+         $18!~/^bytes=[1-9][0-9]*$/ || length($12)>14 || length($18)>14)bad=1
+      sent=substr($12,7); received=substr($18,7)
+    }
+    END {if(n!=1 || bad)exit 1; print sent,received}'
+}
+
+cfip_loopback_progress() {
+  local counters sent received
+  counters=$(drill_timeout 2 cat /proc/net/nf_conntrack | cfip_loopback_rows "$1") || return 1
+  read -r sent received <<<"$counters"
+  (( sent >= loop_sent && received >= loop_received && received >= $2 && received <= 26214400 )) ||
+    return 1
+  if (( $2 > last_size && $3 > last_reply && received > loop_received )); then
+    loop_frames=$((loop_frames+1))
+  fi
+  loop_sent=$sent loop_received=$received
+  observer_trace+=" local=$sent/$received"
+}
+
 cfip_observe_frame() {
   local pair=$1 size=$2 reply=$3 owner=$pid generation=$birth ids identity
   local client inbound outbound
@@ -152,6 +180,8 @@ cfip_observe_frame() {
   observer_issue=owner
   cfip_owns_sockets "$curl_pid" "$client" && cfip_owns_sockets "$owner" "$inbound" "$outbound" || return 1
   if [[ $port == 1070 ]]; then
+    observer_issue=loopback
+    cfip_loopback_progress "${pair% *}" "$size" "$reply" || return 1
     observer_issue=edge_activity
     cfip_check_edge "${pair#* }" || return 1
   fi
@@ -177,7 +207,9 @@ cfip_observe_finish() {
     ( $port != 1070 || $byte_pair == "$observed" ) ]] &&
     (( byte_valid && observer_frames >= 2 && observer_frames == byte_frames )) || return 1
   if [[ $port == 1070 ]]; then
+    (( loop_frames >= 2 && loop_frames <= observer_frames )) || return 1
     cfip_check_edge "${byte_pair#* }" || return 1
+    printf 'CFIP_LOOP_V1=%d %d %d\n' "$attempted_legs" "$loop_frames" "$loop_received"
   fi
   checksum=$(printf '%s\n' "$started $attempted_legs $port $byte_edge $observer_id $observer_trace" |
     sha256sum) || return 1

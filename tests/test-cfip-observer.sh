@@ -13,7 +13,19 @@ table() {
   printf 'sl local_address remote_address st\n'
   printf '4: 010200C0:C352 010200C0:01BB 08 - - - - - 98\n'
 }
-drill_timeout() { table; }
+loop_row() {
+  printf 'ipv4 2 tcp 6 120 ESTABLISHED src=127.0.0.1 dst=127.0.0.1 sport=50000 dport=1070 packets=2 bytes=%s src=127.0.0.1 dst=127.0.0.1 sport=1070 dport=50000 packets=2 bytes=%s\n' "$loop_up" "$loop_down"
+}
+drill_timeout() {
+  if [[ ${!#} == /proc/net/nf_conntrack ]]; then loop_row; else table; fi
+}
+loop_up=5 loop_down=7 loop_sent=0 loop_received=0 loop_frames=0
+loop_check() { cfip_loopback_rows 127.0.0.1:50000 >/dev/null; }
+if loop_row | sed 's/dport=50000/dport=50001/' | loop_check; then fail wrong_reverse; fi
+if loop_row | sed 's/ESTABLISHED/CLOSE_WAIT/' | loop_check; then fail closed_loop; fi
+if loop_row | sed 's/bytes=7/bytes=bad/' | loop_check; then fail invalid_loop; fi
+if loop_row | sed 'p' | loop_check; then fail duplicate_loop; fi
+if loop_check </dev/null; then fail missing_loop; fi
 edge_baseline=""
 cfip_edge_snapshot() { printf '%s' "${observed_idle:-}"; }
 drill_stat() { proc_birth=$generation_seen proc_state=S; }
@@ -22,10 +34,17 @@ inode=73 pid=100 curl_pid=200 generation_seen=42 birth=42 curl_birth=42
 observer_id="" observer_trace="" observer_frames=0 last_size=0 last_reply=0
 cfip_observe_frame "$pair" 5 6 || fail first
 last_size=5 last_reply=6
+if (loop_down=6; cfip_observe_frame "$pair" 5 6); then fail loop_regression; fi
+if (loop_up=4; cfip_observe_frame "$pair" 5 6); then fail request_regression; fi
+if cfip_observe_frame "$pair" 10 12; then fail behind_body; fi
+loop_down=11
 cfip_observe_frame "$pair" 10 12 || fail second
-[[ $observer_frames == 2 ]] || fail progress
+[[ $observer_frames == 2 && $loop_frames == 2 ]] || fail progress
 byte_pair=$pair observed=$pair byte_frames=2 byte_valid=1 started=1800000000 attempted_legs=1 local_port=50000
-[[ $(cfip_observe_finish) =~ ^CFIP_FLOW_V1=1\ 104.21.34.75\ 2\ [a-f0-9]{64}$ ]] || fail summary
+if loop_frames=1 cfip_observe_finish; then fail loop_gap; fi
+proof=$(cfip_observe_finish) || fail summary
+[[ ${proof%%$'\n'*} == 'CFIP_LOOP_V1=1 2 11' &&
+   ${proof#*$'\n'} =~ ^CFIP_FLOW_V1=1\ 104.21.34.75\ 2\ [a-f0-9]{64}$ ]] || fail summary
 observed='127.0.0.1:50000 192.0.2.1:50002'
 if cfip_observe_finish; then fail wrong_outbound; fi
 observed=$pair

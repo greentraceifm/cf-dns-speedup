@@ -41,6 +41,9 @@ def fixture(stamp=NOW-50, *, renewal=False, calibration=False):
         dict(epoch=stamp+10*i, role=role, peer=IP if role == "candidate" else OLD,
              seconds=5, MiBps=4, frames=3, reply_bytes=21500000, http=200, received=20971520,
              sha256=cal.BODY, flow_sha256=f"{stamp+i:064x}") for i, role in enumerate(roles)]
+    for sample in result["samples"]:
+        if sample["role"] == "production":
+            sample.update(loop_frames=2, loop_progress_bytes=1000000)
     return intent, result
 
 
@@ -100,7 +103,7 @@ class Qualification(unittest.TestCase):
             self.assertEqual(parse(bad)["level"], "NONE")
 
     def test_redacted_identity_failure(self):
-        for cause in ("owner", "reuse", "edge_activity", "socket", "process", "counter", "unexpected"):
+        for cause in ("owner", "reuse", "edge_activity", "socket", "process", "counter", "loopback", "unexpected"):
             raw = (f"FLOW_REJECT={cause}\nCAL_BYTE_REJECT=identity frames=1\n"
                    "ERROR: calibration byte attribution rejected\nDRILL_RC=1")
             result = dict(self.intent)
@@ -245,6 +248,14 @@ class Qualification(unittest.TestCase):
         entry = q.receipt(*fixture(calibration=True))
         self.assertEqual(self.compare([entry])["pending_pairs"], 2)
         self.assertEqual(self.compare([entry])["isolated"], 0)
+
+    def test_calibration_requires_local_progress(self):
+        for key, value in (("loop_frames", 1), ("loop_frames", 4), ("loop_progress_bytes", True),
+                           ("loop_progress_bytes", 26214401), ("loop_progress_bytes", None)):
+            intent, result = fixture(calibration=True)
+            result["samples"][-1][key] = value
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                q.receipt(intent, result)
 
     def test_legacy_not_backfilled(self):
         with tempfile.TemporaryDirectory() as tmp:

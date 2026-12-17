@@ -495,7 +495,7 @@ def record_response(result, raw, end):
                 result.update(byte_issue=match[1], byte_frames=int(match[2]))
                 causes = [s for s in lines if s.startswith("FLOW_REJECT=")]
                 if (match[1] == "identity" and len(causes) == 1 and
-                        re.fullmatch(r"FLOW_REJECT=(process|socket|owner|edge_activity|reuse|counter)", causes[0])):
+                        re.fullmatch(r"FLOW_REJECT=(process|socket|owner|edge_activity|reuse|counter|loopback)", causes[0])):
                     result["identity_issue"] = causes[0].split("=")[1]
             result.update(frame_counts(lines))
         if calibration and result["reason"] == "calibration_production_peer":
@@ -510,7 +510,8 @@ def record_response(result, raw, end):
         samples = parse(lines, result["incumbent"], result["ip"], result["start"], end,
                         calibration=calibration, failed=failure.get("failed_leg", 0), renewal=renewal)
         if result.get("observer_version") == 1:
-            events = [s for s in lines if s.startswith(("leg=", "sample=", "CFIP_FLOW_V1=", "INCUMBENT_FAILED="))]
+            events = [s for s in lines if s.startswith(("leg=", "sample=", "CFIP_FLOW_V1=", "CFIP_LOOP_V1=",
+                                                        "INCUMBENT_FAILED="))]
             count = 3 if failure.get("failed_leg") == 1 else len(order)
             for leg in range(1, count+1):
                 if not events:
@@ -520,10 +521,17 @@ def record_response(result, raw, end):
                     if not events or events.pop(0) != f"INCUMBENT_FAILED={leg}":
                         raise ReceiptError("fallback_order")
                     continue
+                role = order[leg-1]
+                if role == "production":
+                    loop = re.fullmatch(rf"CFIP_LOOP_V1={leg} ([1-9][0-9]{{0,4}}) ([1-9][0-9]{{0,7}})",
+                                        events.pop(0) if events else "")
+                    if (not loop or not 2 <= int(loop[1]) <= samples[leg-1]["frames"]
+                            or not int(loop[1]) <= int(loop[2]) <= 26214400):
+                        raise ReceiptError("loopback_evidence", leg, role)
+                    samples[leg-1].update(loop_frames=int(loop[1]), loop_progress_bytes=int(loop[2]))
                 if (len(events) < 2 or not events[0].startswith(f"CFIP_FLOW_V1={leg} ")
                         or not events[1].startswith("sample=")):
                     raise ReceiptError("transfer_order")
-                role = order[leg-1]
                 mode = "production_socks_1070" if role == "production" else "isolated_fixed_"+role
                 timing = re.match(rf"leg={leg} mode={mode} transfer=complete rc=0 http=200 "
                                   r"bytes=20971520 file_bytes=20971520 elapsed=(\d{1,2}\.\d{6}) ", transfer)

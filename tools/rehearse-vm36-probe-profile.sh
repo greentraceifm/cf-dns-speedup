@@ -1018,6 +1018,7 @@ if [[ -n $measure ]]; then
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
     byte_issue="" fast_polls=0
     observer_id="" observer_trace="" observer_frames=0 observer_issue=""
+    loop_sent=0 loop_received=0 loop_frames=0
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent

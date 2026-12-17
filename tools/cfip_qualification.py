@@ -68,6 +68,11 @@ def receipt(intent: dict, result: dict) -> dict:
     seen = set()
     for i, s in enumerate(samples):
         elapsed = s["seconds"]
+        if s["role"] == "production" and (
+                type(s.get("loop_frames")) is not int or type(s.get("loop_progress_bytes")) is not int
+                or not 2 <= s["loop_frames"] <= s["frames"]
+                or not s["loop_frames"] <= s["loop_progress_bytes"] <= 26214400):
+            raise ValueError("missing loopback progress")
         if (not HASH.fullmatch(s["flow_sha256"]) or s["flow_sha256"] in seen
                 or any(type(s[k]) is not int for k in ("frames", "epoch", "reply_bytes", "http", "received"))
                 or s["frames"] < 2 or not 20971520 <= s["reply_bytes"] <= 26214400
