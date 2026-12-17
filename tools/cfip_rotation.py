@@ -167,11 +167,22 @@ def queue(rows, attempts, now):
 def wire(ip, *, calibration=False):
     ip = str(source.project_ip(ip))
     mode = "--calibrate-active" if calibration else "--measure-retest"
+    guard = """monitor=/root/cfip-health/vm36-health.sh
+if [ -e "$monitor" ] || [ -L "$monitor" ]; then
+    [ -f "$monitor" ] && [ ! -L "$monitor" ] || exit 1
+    exec 8<"$monitor"
+    if ! flock -n 8; then
+        echo 'health monitor busy'
+        echo DRILL_RC=75
+        exit 0
+    fi
+fi
+""" if calibration else ""
     budget = (TOOLS.parent / "lib/shadow-budget-v1.sh").read_text(encoding="ascii")
     drill = (TOOLS / "rehearse-vm36-probe-profile.sh").read_text(encoding="utf8")
     return (f"""set -eu
 [ "$(sha256sum </root/cf-dns-speedup/router-candidate-gate.sh | cut -d' ' -f1)" = {GATE} ] || exit 1
-rc=0
+{guard}rc=0
 bash -s -- {ip} {mode} <<'CFIP_RETEST' 2>&1 || rc=$?
 {budget}
 {drill}
@@ -363,6 +374,11 @@ def record_response(result, raw, end):
             if len(codes) == 1 and codes[0].split("=", 1)[1] in {
                     "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts"}:
                 result["peer_issue"] = codes[0].split("=", 1)[1]
+            frames = [s for s in lines if s.startswith("ordinary_frame ")]
+            fields = ("invalid", "transient", "unexpected", "lost", "outbound", "caller", "inbound")
+            pattern = "ordinary_frame " + " ".join(key + r"=([0-9]{1,6})" for key in fields)
+            if len(frames) == 1 and (match := re.fullmatch(pattern, frames[0])):
+                result["frame_counts"] = dict(zip(fields, map(int, match.groups())))
         return
     try:
         failure = fallback_evidence(lines, result) if fallback else {}

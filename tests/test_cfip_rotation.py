@@ -135,6 +135,24 @@ class Rotation(unittest.TestCase):
             self.assertNotIn("samples", report)
             self.assertNotIn("private", json.dumps(report))
 
+    def test_calibration_monitor_contention(self):
+        script = rot.wire(IP, calibration=True)
+        self.assertLess(script.index(b"flock -n 8"), script.index(b"bash -s --"))
+        self.assertNotIn(b"health monitor busy", rot.wire(IP))
+        report = dict(mode="calibration")
+        rot.record_response(report, b"health monitor busy\nDRILL_RC=75\n", NOW)
+        self.assertEqual(report["status"], "busy")
+        self.assertFalse(report["reservation_seen"])
+
+    def test_frame_diagnostic_redaction(self):
+        frame = "ordinary_frame invalid=0 transient=1 unexpected=0 lost=0 outbound=1 caller=1 inbound=1"
+        for suffix in ("", " private", "\n" + frame):
+            report = dict(mode="calibration")
+            raw = frame + suffix + "\nERROR: calibration production peer rejected\nDRILL_RC=1"
+            rot.record_response(report, raw.encode(), NOW)
+            self.assertEqual("frame_counts" in report, not suffix)
+            self.assertNotIn("private", json.dumps(report))
+
     def test_calibration_timeout(self):
         report = dict(mode="calibration")
         raw = (b"CALIBRATION_RESERVED=83886080\nleg=1 mode=production_socks_1070 transfer=rejected "
