@@ -54,8 +54,21 @@ drill_limits --measure-retest
   flock -n 9 || fail release_passive
   if drill_lock "$sync"; then fail passive_vs_writer; fi
   drill_close_locks
+  for measure in --measure-retest --measure-renew; do
+    if drill_lock "$sync"; then fail "writer overlapped $measure"; fi
+    drill_close_locks
+    flock -sn 9
+    drill_lock "$sync" || fail "monitor before $measure"
+    drill_lock "$other" || fail "candidate lock $measure"
+    flock -u 9
+    flock -sn "$sync" true || fail "monitor during $measure"
+    if flock -n "$sync" true; then fail "sync during $measure"; fi
+    if flock -sn "$other" true; then fail "second probe during $measure"; fi
+    drill_close_locks
+    flock -n 9 || fail "leaked sync lock $measure"
+  done
   flock -sn 9
-  for measure in --calibrate-active --measure-renew --measure-retest; do
+  for measure in --calibrate-active --measure-current --measure-contrast --measure-isolated; do
     if drill_lock "$sync"; then fail "unexpected sharing $measure"; fi
     drill_close_locks
   done

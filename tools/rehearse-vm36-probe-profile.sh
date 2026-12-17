@@ -161,9 +161,10 @@ drill_leg_budget() {
 drill_lock() {
   local lock=$1 fd
   [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || return 1
-  # Passive observation and the health monitor only read the sync snapshot.
-  # Keep the other three locks exclusive, including against another observer.
-  if [[ ( ${measure:-} == --calibration-window || ${measure:-} == --calibration-environment ) &&
+  # Private L2 legs never use the production inlet. Allow the monitor's
+  # short read snapshots, while excluding writers and all other probes.
+  if [[ ( ${measure:-} == --calibration-window || ${measure:-} == --calibration-environment ||
+          ${measure:-} == --measure-retest || ${measure:-} == --measure-renew ) &&
         ${lock##*/} == cfip-sidecar-auto-sync.lock ]]; then
     [[ -f $lock ]] || return 1
     exec {fd}<"$lock" || return 1
