@@ -707,7 +707,7 @@ def assert_closed(port):
 
 
 def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False,
-                 split=False, observer=None):
+                 split=False, observer=None, direct=False):
     lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
     if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
         raise AssertionError("fixed-target window started with a busy lane")
@@ -754,7 +754,22 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
             if port not in lanes:
                 continue
             args = (lanes[port], ingress[index], target, edges[index], access, info, sockets)
-            if window_ports.count(port) > 1:
+            if direct:
+                # The stock direct transport has no established Freedom record.
+                # A dedicated child can still be checked against the server oracle.
+                must_reject(fixed_peer_evidence, *args)
+                if any("proxy/freedom: connection opened" in line or
+                       "transport/internet: redirecting request" in line for line in info):
+                    raise EvidenceError("direct control used instrumented dialer")
+                if len(window_ports) != 1:
+                    try:
+                        observer.private_dial(ingress[index], edges[index], sockets)
+                    except ValueError:
+                        continue
+                    raise EvidenceError("shared direct connection attributed")
+                dial = observer.private_dial(ingress[index], edges[index], sockets)
+                results[index] = DirectPeer(lanes[port], ingress[index], "private-child", dial)
+            elif window_ports.count(port) > 1:
                 must_reject(fixed_peer_evidence, *args)
             else:
                 results[index] = fixed_peer_evidence(*args)
@@ -778,6 +793,8 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 release.set()
                 middle.wait()
                 short_ordinary_connection()
+                if direct and live and owned_tcp(pid) != sockets:
+                    raise EvidenceError("private child changed during transfer")
                 second = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in live.items()}
                 if not all(second[i].opens > f.opens for i, f in first.items()):
                     raise EvidenceError("unrelated connection was not exercised")
@@ -826,7 +843,7 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
         for i, proof in final.items():
             verdict = observer.verify(binding(i, live[i]), binding(i, proof), [first[i], second[i]], edges[i],
                                       http=200, received=len(OBJECT), digest=OBJECT_SHA, expected=OBJECT_SHA)
-            if verdict["status"] != "LAB_ONLY" or verdict["production_samples"] != 0:
+            if verdict["status"] != "LAB_ONLY" or verdict["production_samples"] != 0 or verdict["global_quiet"]:
                 raise EvidenceError("unexpected lab qualification")
 
     # Independent truth, consulted only after the local verdicts. The origin
@@ -974,6 +991,24 @@ def exercise_transport(transport):
 
             a, b = [lane.listener[1] for lane in FIXED_LANES]
             secrets = {port: uuid.uuid4().hex for port in (a, b)}
+            # Fresh process per arm. Same authenticated listener, fixed GET,
+            # edge, VMess, WS, TLS and origin. Only dialerProxy is toggled.
+            for direct, competing in ((True, False), (False, False), (False, True), (True, True)):
+                settings = lane_settings(FIXED_LANES[0], NORMAL, secrets[a])
+                if direct:
+                    del settings[1]["streamSettings"]["sockopt"]
+                pid, stop_control = activate_lanes([settings])
+                try:
+                    control = fixed_window(pid, server_pids[NORMAL], d, origin, secrets,
+                                           [a, ORDINARY_PORT] if competing else [a],
+                                           observer=cfip_flow_v2, direct=direct)
+                    expected = (0, 1) if direct and competing else (1, 0)
+                    if control != expected:
+                        raise EvidenceError("unexpected same-address control")
+                finally:
+                    stop_control()
+            print("LAB_OK same_target_abba direct_private=1 direct_shared=UNAVAILABLE "
+                  "freedom_private=1 freedom_shared=1 global_quiet=0 production_pairs=0")
             pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
                                               for lane in FIXED_LANES])
             check_test_auth(a, secrets[b])

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-018",
+  "reason": "Compare stock direct and restricted Freedom dials against the same origin, including competing requests. Bind socket frames to the verified request.",
+  "scope": ["lab observer", "isolated Xray fixture"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-xray-client-route.py"],
+  "deploy": [],
+  "rollback": "Revert the lab module and fixture together. No live interface or rotation changes.",
+  "pending": "Control arms validate attribution only. They cannot establish production equivalence."
+}

@@ -14,9 +14,9 @@ class Flow(unittest.TestCase):
                                     (("127.0.0.1", 4000), ("127.0.0.1", 29080)),
                                     (("127.0.0.1", 5000), self.edge))
         self.first = flow.Frame(10, (501, 1000), flow.Socket(7, 31, 66000, 200),
-                                flow.Socket(8, 32, 500, 72000), 3)
+                                flow.Socket(8, 32, 500, 72000), 3, self.binding)
         self.last = flow.Frame(20, (501, 1000), flow.Socket(7, 31, 20972000, 200),
-                               flow.Socket(8, 32, 1100, 21024000), 89)
+                               flow.Socket(8, 32, 1100, 21024000), 89, self.binding)
 
     def verify(self, **changes):
         data = dict(start=self.binding, end=self.binding, frames=[self.first, self.last], peer=self.edge,
@@ -27,6 +27,7 @@ class Flow(unittest.TestCase):
         proof = self.verify()
         self.assertEqual((proof["schema"], proof["opens_delta"]), ("cfip.flow.v2", 86))
         self.assertFalse(proof["apply"])
+        self.assertFalse(proof["global_quiet"])
         self.assertEqual(proof["production_samples"], 0)
         self.assertNotIn("127.", str(proof))
 
@@ -36,7 +37,9 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify(end=replace(self.binding, **change))
         for invalid in (dict(peer=("127.0.0.3", 24443)), dict(http=204), dict(received=100),
-                        dict(digest="b"*64), dict(frames=[self.first])):
+                        dict(digest="b"*64), dict(digest="z"*64, expected="z"*64),
+                        dict(received=float(flow.BODY)), dict(frames=[self.first]),
+                        dict(frames=[self.first, replace(self.last, binding=replace(self.binding, task="other"))])):
             with self.assertRaises(ValueError):
                 self.verify(**invalid)
 
@@ -50,6 +53,15 @@ class Flow(unittest.TestCase):
                        dict(ingress=replace(self.last.ingress, cookie=0))):
             with self.assertRaises(ValueError):
                 self.verify(frames=[self.first, replace(self.last, **change)])
+
+    def test_private_dial_refuses_shared_or_wrong_peer(self):
+        inbound = self.binding.ingress[::-1]
+        sockets = {inbound, self.binding.dial}
+        self.assertEqual(flow.private_dial(self.binding.ingress, self.edge, sockets), self.binding.dial)
+        for snapshot in ({inbound}, sockets | {(("127.0.0.1", 5001), self.edge)},
+                         {inbound, (self.binding.dial[0], ("127.0.0.3", 24443))}):
+            with self.assertRaises(ValueError):
+                flow.private_dial(self.binding.ingress, self.edge, snapshot)
 
 
 if __name__ == "__main__":

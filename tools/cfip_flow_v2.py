@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -38,6 +39,18 @@ class Frame:
     ingress: Socket
     dial: Socket
     opens: int
+    binding: Binding
+
+
+def private_dial(ingress: Connection, peer: Endpoint, sockets: set[Connection]) -> Connection:
+    """Only for a fresh, single-request lab child. Never infer ownership on a shared PID."""
+    inbound = ingress[::-1]
+    if inbound not in sockets or len(sockets) != 2:
+        raise ValueError("private_scope")
+    dial, = sockets - {inbound}
+    if dial[1] != peer:
+        raise ValueError("peer")
+    return dial
 
 
 def _lookup(connection: Connection) -> Socket:
@@ -71,7 +84,7 @@ def observe(binding: Binding, stamp) -> Frame:
     if (before.generation != binding.generation or after.generation != binding.generation
             or any(f"socket:[{s.inode}]" not in present for s in (ingress, dial))):
         raise ValueError("socket_owner")
-    return Frame(time.monotonic_ns(), after.generation, ingress, dial, after.active)
+    return Frame(time.monotonic_ns(), after.generation, ingress, dial, after.active, binding)
 
 
 def verify(start: Binding, end: Binding, frames: list[Frame], peer: Endpoint,
@@ -84,10 +97,11 @@ def verify(start: Binding, end: Binding, frames: list[Frame], peer: Endpoint,
             or start.dial[1] != peer or start.ingress[0][0] != "127.0.0.1"
             or start.ingress[1][0] != "127.0.0.1" or len(frames) < 2):
         raise ValueError("attribution_unavailable")
-    if (http != 200 or received != BODY or len(expected) != 64 or digest != expected):
+    if (type(http) is not int or type(received) is not int or http != 200 or received != BODY
+            or not re.fullmatch("[0-9a-f]{64}", expected) or digest != expected):
         raise ValueError("incomplete_body")
     for f in frames:
-        if (f.generation != start.generation or f.ingress.cookie == f.dial.cookie
+        if (f.binding != start or f.generation != start.generation or f.ingress.cookie == f.dial.cookie
                 or f.ingress.inode == f.dial.inode or type(f.stamp) is not int or f.stamp <= 0
                 or type(f.opens) is not int or f.opens < 0):
             raise ValueError("identity")
@@ -109,5 +123,6 @@ def verify(start: Binding, end: Binding, frames: list[Frame], peer: Endpoint,
         raise ValueError("no_progress")
     encoded = json.dumps([vars(start), frames, digest], default=vars, sort_keys=True).encode("ascii")
     return dict(schema=SCHEMA, status="LAB_ONLY", apply=False, production_samples=0,
+                global_quiet=last.opens == first.opens,
                 flow_sha256=hashlib.sha256(encoded).hexdigest(), frames=len(frames),
                 opens_delta=last.opens-first.opens, ingress_progress=progress[0], dial_progress=progress[1])
