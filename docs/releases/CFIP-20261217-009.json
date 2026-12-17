@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-009",
+  "reason": "Accept the known timestamped VM36 runtime fallback notice on passive window checks",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test_window_receipt"],
+  "deploy": [],
+  "rollback": "4c70716254c30649495d898f60f7729f7e432ed6",
+  "pending": "No changes to transfer receipts or conditions for L3"
+}

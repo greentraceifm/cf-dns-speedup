@@ -350,6 +350,20 @@ def busy_reason(lines: list[str]) -> str:
     return "busy"
 
 
+def window_result(lines: list[str]) -> dict:
+    if lines and re.fullmatch(
+            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} using PassWall runtime JSON fallback: global\.json",
+            lines[0]):
+        lines = lines[1:]
+    if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
+        return dict(status="plan", window="quiet", production_samples=0)
+    if (lines and lines[-1] in ("DRILL_RC=1", "DRILL_RC=75")
+            and any("busy" in line for line in lines)):
+        return dict(status="busy", window="busy", reason=busy_reason(lines),
+                    production_samples=0, **frame_counts(lines))
+    raise ValueError("unverified window")
+
+
 def record_response(result, raw, end):
     # Store only bounded, allowlisted diagnostics. Remote stderr can contain private data.
     result.update(response_sha256=inv.digest(raw), end=end, status="rejected")
@@ -505,14 +519,7 @@ if __name__ == "__main__":
         if args.window and report["status"] == "plan":
             payload = wire(report["ip"], calibration=True, window=True)
             lines = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90).decode().splitlines()
-            if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
-                report = dict(status="plan", window="quiet", production_samples=0)
-            elif (lines and lines[-1] in ("DRILL_RC=1", "DRILL_RC=75")
-                  and any("busy" in line for line in lines)):
-                report = dict(status="busy", window="busy", reason=busy_reason(lines),
-                              production_samples=0, **frame_counts(lines))
-            else:
-                raise ValueError("unverified window")
+            report = window_result(lines)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
         raise SystemExit(f"CFIP_ROTATION=BLOCKED ({type(exc).__name__})") from None
     print(json.dumps(report, sort_keys=True))

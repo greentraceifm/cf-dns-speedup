@@ -151,6 +151,15 @@ class Rotation(unittest.TestCase):
         with self.assertRaises(ValueError):
             rot.wire(IP, window=True)
 
+    def test_window_receipt(self):
+        notice = "2026-12-17 09:35:00 using PassWall runtime JSON fallback: global.json"
+        good = ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]
+        for lines in (good, [notice]+good):
+            self.assertEqual(rot.window_result(lines)["window"], "quiet")
+        for lines in ([notice, notice]+good, ["unknown"]+good, good[:-1], good+["DRILL_RC=90"]):
+            with self.assertRaises(ValueError):
+                rot.window_result(lines)
+
     def test_frame_diagnostic_redaction(self):
         frame = "ordinary_frame invalid=0 transient=1 unexpected=0 lost=0 outbound=1 caller=1 inbound=1"
         for suffix in ("", " private", "\n" + frame):
