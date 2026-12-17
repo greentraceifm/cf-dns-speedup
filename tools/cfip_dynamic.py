@@ -22,19 +22,17 @@ def budget(size: int, hot: int) -> dict:
 def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
     validated_slots(slots)
     data = pool(manifests, slots, now, dynamic=True)
-    rows = [dict(ip=r["ip"], epoch=now-r["age_s"]) for r in data["retained"]]
+    rows = [dict(ip=r["ip"], rank=r["rank"], epoch=now-r["age_s"]) for r in data["retained"]]
     data["isolated"] = rotation.shortlist(rows, slots, attempts, now)["candidates"]
     latest = rotation.latest_attempts(attempts, now)
     tasks = []
-    for row in data["retained"]:
+    for row in rotation.queue(rows, attempts, now, dynamic=True):
         ip = row["ip"]
         last = latest.get(ip)
         expiry = last["start"] + replay.TTL if last and last.get("floor", 0) >= 2 else 0
-        if expiry > now+3600 or (last and now-last["start"] < 1800):
-            continue
         tasks.append(dict(ip=ip, rank=row["rank"], task_id=f"l2:{now//1800}:{ip}",
                           reason="renew" if expiry > now else "test", expires=expiry))
-    data["queue"] = sorted(tasks, key=lambda t: (t["reason"] != "renew", t["expires"], t["rank"]))
+    data["queue"] = tasks
     data["production_qualified"] = None
     return data
 

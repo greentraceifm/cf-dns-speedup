@@ -74,9 +74,9 @@ def candidates(archive, slots, now, *, collect_missing=False):
             cycle, trigger, audit.invocation, audit.start, audit.exit, audit.report_rows, audit.export_rows):
         raise ValueError("missing current receipt")
     formal = {r["candidate_ip"] for r in csv.DictReader(io.StringIO(latest["formal"]), delimiter="\t")}
-    pool = shadow.pool([p["inventory"] for _, p in history], slots, now)
+    pool = shadow.pool([p["inventory"] for _, p in history], slots, now, dynamic=True)
     return cycle, "inventory", [dict(ip=r["ip"], minimum=r["minimum"], formal=r["ip"] in formal,
-                                     epoch=now-r["age_s"]) for r in pool["retained"]]
+                                     rank=r["rank"], epoch=now-r["age_s"]) for r in pool["retained"]]
 
 
 def previous_runs(state, now):
@@ -143,13 +143,15 @@ def shortlist(rows: list[dict], slots: dict, attempts: list[dict], now: int) -> 
                     for a in ranked])
 
 
-def queue(rows, attempts, now):
+def queue(rows, attempts, now, *, dynamic=False):
     last = latest_attempts(attempts, now)
     if any(now - a["start"] < 1800 for a in attempts):
         return []
     def due(row):
         prior = last.get(row["ip"], {})
         delay = 1800 if prior.get("status") in ("busy", "budget") else 6*3600
+        if dynamic and prior.get("floor", 0) >= 2:
+            delay = shadow.replay.TTL - 3600
         return 0 <= now-row["epoch"] <= 2*shadow.DAY-300 and now-prior.get("start", 0) >= delay
 
     def priority(row):
@@ -159,6 +161,11 @@ def queue(rows, attempts, now):
         carry = prior.get("floor", 0) >= 3.5 and (previous+28800)//shadow.DAY in (today-1, today)
         # Reserve alternate time slots for discovery, even with a full carry-over queue.
         revisit = datetime.fromtimestamp(now, shadow.LOCAL).hour % 2 == 0
+        if dynamic:
+            expiry = previous + shadow.replay.TTL
+            renew = prior.get("floor", 0) >= 2 and now < expiry
+            return (not renew, expiry if renew else 0, not (revisit and carry),
+                    bool(previous), row.get("rank", 26), previous, row["ip"])
         return (not (revisit and carry), bool(previous), -prior.get("floor", 0),
                 row["minimum"] < 3.5, row["formal"], -row["minimum"], previous, row["ip"])
     return sorted(filter(due, rows), key=priority)
@@ -414,7 +421,7 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
     if not -5 <= now-stamp <= 90:
         raise ValueError("stale VM36 clock")
     attempts = previous_runs(state, now)
-    pending = queue(rows, attempts, now)
+    pending = queue(rows, attempts, now, dynamic=True)
     days = {}
     for a in attempts:
         if a.get("floor", 0) >= 3.5:
@@ -433,6 +440,11 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
         return result
     ip = pending[0]["ip"]
     result.update(ip=ip, incumbent=slots["auto"])
+    if not calibration:
+        prior = latest_attempts(attempts, now).get(ip, {})
+        renew = prior.get("floor", 0) >= 2 and now-prior["start"] < shadow.replay.TTL
+        result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test",
+                      minimum_gap=max(0, 10-len(rows)), target_gap=max(0, 20-len(rows)))
     if not execute:
         return result
     payload = wire(ip, calibration=calibration)
