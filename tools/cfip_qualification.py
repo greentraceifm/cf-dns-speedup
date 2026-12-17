@@ -193,7 +193,7 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
         approved = verify_review(records, reviewed, current, now, review_pin)
     seen, flows, latest = set(), set(), {}
     pairs = 0
-    environments = {}
+    environments, full_tests = {}, {}
     for item in sorted(records, key=lambda x: x["start"]):
         key = item["start"]//1800
         if item["schema"] != SCHEMA or key in seen or item["start"] > now or item["expires"] != item["start"]+TTL:
@@ -214,24 +214,46 @@ def compare(records: list[dict], retained: list[dict], slots: dict, now: int, le
         if item.get("untested"):
             continue
         latest[item["ip"]] = item
+        # Never bridge a failed test, a partial group, or a change of path.
+        if (item["status"] != "isolated_complete" or item["level"] != "L2"
+                or item["end"] > now or item["environment"] != current or approved is None
+                or item["start"] <= approved or any(s["epoch"] <= approved for s in item["samples"])
+                or any(s["peer"] != slots["auto"] for s in item["samples"] if s["role"] == "incumbent")):
+            full_tests.pop(item["ip"], None)
+        else:
+            full_tests.setdefault(item["ip"], []).append(item)
     l2, l3 = {}, {}
     for ip, item in latest.items():
         if item["level"] != "L2" or now >= item["expires"] or item["floor"] < 2:
             continue
         l2[ip] = item["floor"]
-        if (approved is not None and item["status"] == "isolated_complete"
-                and item["start"] > approved and item["environment"] == current
-                and all(s["epoch"] > approved for s in item["samples"])
-                and all(s["peer"] == slots["auto"] for s in item["samples"] if s["role"] == "incumbent")):
+        if ip in full_tests:
             l3[ip] = item["floor"]
+
+    def threshold(floor: float) -> dict:
+        screened = {ip for ip, row in free.items() if row["minimum"] >= floor}
+        baseline = {ip for ip in screened if free[ip]["days"] >= 2 and free[ip]["success"] == 1}
+        recent = {ip for ip, speed in l3.items() if ip in screened and speed >= floor
+                  and free[ip]["success"] == 1}
+        targeted = set()
+        for ip in recent:
+            tests = full_tests[ip]
+            # Only the newest test supplies current speed. Older groups supply
+            # trend evidence within the same 48-hour inventory lifetime.
+            start = free[ip]["expires"] - 2*shadow.DAY
+            valid = [r for r in tests if r["start"] >= start]
+            if (len(valid) >= 2 and min(r["floor"] for r in valid) >= floor
+                    and valid[-1]["start"] - valid[0]["start"] >= TTL
+                    and (valid[0]["end"]+28800)//shadow.DAY < (valid[-1]["start"]+28800)//shadow.DAY):
+                targeted.add(ip)
+        return dict(floor=floor, screened=len(screened), inventory_stable=len(baseline),
+                    reviewed_stable=len(recent & baseline), targeted_only=len(targeted - baseline),
+                    targeted_replay=len((recent & baseline) | targeted))
+
     return dict(schema=SCHEMA, legacy=legacy, isolated=len(l2), pending_pairs=pairs,
                 calibration=[calibration_metrics(key, group) for key, group in environments.items()],
                 reviewed_samples=len(l3), production_authorized=False, apply=False,
-                replay=[dict(floor=f, screened=sum(r["minimum"] >= f for r in retained),
-                             reviewed_stable=sum(speed >= f and free[ip]["minimum"] >= f
-                                                 and free[ip]["days"] >= 2 and free[ip]["success"] == 1
-                                                 for ip, speed in l3.items()))
-                        for f in (6.5, 4.0, 3.5, 2.0)])
+                replay=[threshold(f) for f in (6.5, 4.0, 3.5, 2.0)])
 
 
 def calibration_metrics(key: str, group: list[dict]) -> dict:

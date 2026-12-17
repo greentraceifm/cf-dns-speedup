@@ -247,6 +247,34 @@ class Qualification(unittest.TestCase):
                                review_pin=q.inv.digest(q.inv.encode(review)))
             self.assertEqual(out["reviewed_samples"], 0)
 
+    def test_targeted_cross_day_is_a_separate_replay(self):
+        records, review = self.reviewed_fixture()
+        review["approved"] = NOW-90000
+        self.retained[0].update(days=1, expires=NOW+72000)
+        previous = q.receipt(*fixture(NOW-86400))
+        latest = q.receipt(*fixture())
+        opts = dict(reviewed=review, current=ENV, review_pin=q.inv.digest(q.inv.encode(review)))
+        out = self.compare(records+[previous, latest], **opts)
+        row = out["replay"][1]
+        self.assertEqual((row["inventory_stable"], row["reviewed_stable"]), (0, 0))
+        self.assertEqual((row["targeted_only"], row["targeted_replay"]), (1, 1))
+        self.assertFalse(out["production_authorized"] or out["apply"])
+        self.assertEqual(self.compare([previous, latest])["replay"][1]["targeted_replay"], 0)
+        failed = dict(previous, start=NOW-40000, expires=NOW-40000+q.TTL,
+                      status="rejected", level="NONE", samples=[])
+        for tests in ([previous], [latest], [previous, failed, latest],
+                      [dict(previous, floor=3.999), latest],
+                      [q.receipt(*fixture(NOW-4000)), latest],
+                      [q.receipt(*fixture(NOW-91000)), latest],
+                      [previous, q.receipt(*fixture(renewal=True))]):
+            with self.subTest(stamps=[x["start"] for x in tests]):
+                self.assertEqual(self.compare(records+tests, **opts)["replay"][1]["targeted_replay"], 0)
+        self.retained[0]["days"] = 2
+        row = self.compare(records+[previous, latest], **opts)["replay"][1]
+        self.assertEqual((row["reviewed_stable"], row["targeted_only"], row["targeted_replay"]), (1, 0, 1))
+        self.retained[0].update(days=1, expires=NOW+90000)
+        self.assertEqual(self.compare(records+[previous, latest], **opts)["replay"][1]["targeted_replay"], 0)
+
     def test_review_pin_expiry_environment_and_tamper(self):
         records, original = self.reviewed_fixture()
         for problem in ("pin", "missing_pin", "expires", "environment", "pair", "receipt",
