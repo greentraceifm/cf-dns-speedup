@@ -1129,7 +1129,7 @@ if [[ -n $measure ]]; then
       fi
       if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
         if [[ $corroboration != *" byte_check=consistent "* ]]; then
-          if [[ -n $observer_issue ]]; then printf 'FLOW_REJECT=%s\n' "$observer_issue" >&2; fi
+          cfip_observe_rejection >&2
           printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${corroboration##* byte_issue=}" "$byte_frames" >&2
           die "calibration byte attribution rejected"
         fi

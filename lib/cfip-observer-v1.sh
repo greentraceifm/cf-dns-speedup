@@ -149,3 +149,7 @@ cfip_observe_finish() {
     sha256sum) || return 1
   printf 'CFIP_FLOW_V1=%d %s %d %s\n' "$attempted_legs" "$byte_edge" "$observer_frames" "${checksum%% *}"
 }
+
+cfip_observe_rejection() {
+  if [[ -n $observer_issue ]]; then printf 'FLOW_REJECT=%s\n' "$observer_issue"; fi
+}
