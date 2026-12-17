@@ -9,7 +9,7 @@ import cfip_rotation as rotation
 import cfip_schedule
 import cfip_qualification
 from cfip_health import validated_slots
-from cfip_v2_shadow import pool, replay
+from cfip_v2_shadow import pool
 
 
 def budget(size: int, hot: int) -> dict:
@@ -32,8 +32,7 @@ def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
     tasks = []
     for row in rotation.queue(rows, attempts, now, dynamic=True):
         ip = row["ip"]
-        last = latest.get(ip)
-        expiry = last["start"] + replay.TTL if last and last.get("floor", 0) >= 2 else 0
+        expiry = rotation.renewal_expiry(latest.get(ip, {}), now)
         tasks.append(dict(ip=ip, rank=row["rank"], task_id=f"l2:{now//1800}:{ip}",
                           reason="renew" if expiry > now else "test", expires=expiry))
     data["queue"] = tasks
@@ -89,7 +88,9 @@ cat "$f"
     attempts = rotation.previous_runs(rotation.HOME / "rotation", now)
     data = snapshot(manifests, slots, now, attempts)
     expiry = {r["ip"]: r["expires"] for r in data["retained"]}
-    isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]]
+    latest = rotation.latest_attempts(attempts, now)
+    isolated = [dict(r, inventory_expires=expiry[r["ip"]]) for r in data["isolated"]
+                if rotation.renewal_expiry(latest[r["ip"]], now)]
     last = max((a["start"] for a in attempts), default=0)
     data["reserved_bytes"] = reserved
     inputs = dict(now=now, active=slots["auto"], due=data["queue"], reserved=reserved, last_start=last)

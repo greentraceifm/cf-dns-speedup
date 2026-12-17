@@ -82,7 +82,15 @@ def candidates(archive, slots, now, *, collect_missing=False):
                                      rank=r["rank"], epoch=now-r["age_s"]) for r in pool["retained"]]
 
 
+def executor_digest() -> str:
+    return inv.digest(inv.encode([inv.digest(p.read_bytes()) for p in (
+        TOOLS / "rehearse-vm36-probe-profile.sh", TOOLS.parent / "lib/shadow-budget-v1.sh",
+        OBSERVER, Path(__file__))]))
+
+
 def previous_runs(state, now):
+    verified = {item["start"]: item for item in qualification.history(state, now)} if state.exists() else {}
+    executor = executor_digest()
     attempts = []
     for path in state.glob("attempt-*.json"):
         entry = json.loads(inv.bounded(path))
@@ -129,6 +137,12 @@ def previous_runs(state, now):
                                for s in samples)):
                     raise ValueError("inconsistent isolated evidence")
                 attempt["floor"] = min(s["MiBps"] for s in samples if s["role"] == "candidate")
+                item = verified.get(entry["start"])
+                if item and item["source_sha256"] != inv.digest(inv.encode([entry, report])):
+                    raise ValueError("changed rotation evidence")
+                if item and item["status"] == "isolated_complete" and item["environment"]["executor"] == executor:
+                    attempt.update(floor=item["floor"], renewal_environment=item["environment"],
+                                   renewal_parent=item["source_sha256"])
         attempts.append(attempt)
     return attempts
 
@@ -181,23 +195,38 @@ def queue(rows, attempts, now, *, dynamic=False):
         revisit = datetime.fromtimestamp(now, shadow.LOCAL).hour % 2 == 0
         if dynamic:
             expiry = previous + shadow.replay.TTL
-            renew = prior.get("floor", 0) >= 2 and now < expiry
+            revisit_due = prior.get("floor", 0) >= 2 and now < expiry
             deadline = min(expiry, row["epoch"]+2*shadow.DAY)
-            return (not renew, deadline if renew else 0, expiry if renew else 0, not (revisit and carry),
+            return (not renewal_expiry(prior, now), not revisit_due,
+                    deadline if revisit_due else 0, expiry if revisit_due else 0, not (revisit and carry),
                     bool(previous), row.get("rank", 26), previous, row["ip"])
         return (not (revisit and carry), bool(previous), -prior.get("floor", 0),
                 row["minimum"] < 3.5, row["formal"], -row["minimum"], previous, row["ip"])
     return sorted(filter(due, rows), key=priority)
 
 
-def wire(ip, *, calibration=False, window=False, renewal=False):
+def renewal_expiry(prior: dict, now: int) -> int:
+    """Only a reconciled four-leg observation may seed a two-leg shadow trial."""
+    if (prior.get("status") != "isolated_complete" or prior.get("floor", 0) < 2
+            or not qualification.calibration.valid_environment(prior.get("renewal_environment"))
+            or not qualification.HASH.fullmatch(prior.get("renewal_parent", ""))):
+        return 0
+    expiry = prior["start"] + shadow.replay.TTL
+    return expiry if expiry > now else 0
+
+
+def wire(ip, *, calibration=False, window=False, renewal=False, environment=None):
     ip = str(source.project_ip(ip))
     if window and not calibration:
         raise ValueError("window requires calibration guard")
     mode = "--calibrate-active" if calibration else "--measure-retest"
+    binding = ""
     if renewal:
-        if calibration:
+        if (calibration or not qualification.calibration.valid_environment(environment)
+                or environment["executor"] != executor_digest()):
             raise ValueError("invalid calibration mode")
+        expected = " ".join(environment[k] for k in ("passwall", "xray", "dependencies", "binary", "profile"))
+        binding = f"readonly cfip_renew_env='{expected}'\n"
         mode = "--measure-renew"
     if window:
         mode = "--calibration-window"
@@ -209,7 +238,7 @@ def wire(ip, *, calibration=False, window=False, renewal=False):
 [ "$(sha256sum </root/cf-dns-speedup/router-candidate-gate.sh | cut -d' ' -f1)" = {GATE} ] || exit 1
 {guard}rc=0
 bash -s -- {ip} {mode} <<'CFIP_RETEST' 2>&1 || rc=$?
-{budget}
+{binding}{budget}
 {observer}
 {drill}
 CFIP_RETEST
@@ -592,8 +621,6 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
     if not -5 <= now-stamp <= 90:
         raise ValueError("stale VM36 clock")
     attempts = previous_runs(state, now)
-    if execute and state.exists():
-        qualification.history(state, now)
     pending = queue(rows, attempts, now, dynamic=True)
     days = {}
     for a in attempts:
@@ -604,9 +631,7 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
                   shadow_before=shortlist(rows, slots, attempts, now),
                   isolated_multi_day=sum(len(dates) >= 2 for dates in days.values()),
                   production_samples=0, mode="isolated", status="plan" if pending else "skip")
-    result["executor"] = inv.digest(inv.encode([inv.digest(p.read_bytes()) for p in (
-        TOOLS / "rehearse-vm36-probe-profile.sh", TOOLS.parent / "lib/shadow-budget-v1.sh",
-        OBSERVER, Path(__file__))]))
+    result["executor"] = executor_digest()
     result["observer_version"] = 1
     if calibration:
         pending = [] if any(now-a["start"] < 1800 for a in attempts) else [{"ip": slots["auto"]}]
@@ -630,22 +655,32 @@ def run(execute: bool, *, calibration: bool = False) -> dict:
     renew = False
     if not calibration:
         prior = latest_attempts(attempts, now).get(ip, {})
-        renew = prior.get("floor", 0) >= 2 and now-prior["start"] < shadow.replay.TTL
+        renew = bool(renewal_expiry(prior, now))
+        if renew:
+            result["renewal_parent"] = prior["renewal_parent"]
         result.update(task_id=f"l2:{now//1800}:{ip}", task_reason="renew" if renew else "test", renewal=renew)
     if not execute:
         return result
-    payload = wire(ip, calibration=calibration, renewal=renew)
+    payload = wire(ip, calibration=calibration, renewal=renew,
+                   environment=prior["renewal_environment"] if renew else None)
     state.mkdir(mode=0o700, exist_ok=True)
     # A lost connection still consumes this half-hour. VM36 enforces the byte cap.
     key = now // 1800
     intent = dict(start=now, ip=ip, cycle=cycle, source=origin, script=inv.digest(payload), slots=slots,
                   mode=result["mode"], task_id=result["task_id"], renewal=renew,
                   executor=result["executor"], observer_version=1)
+    if renew:
+        intent["renewal_parent"] = result["renewal_parent"]
     inv.save(state / f"attempt-{key}.json", intent)
     result.update(start=now, status="transport_unknown")
     try:
         raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=350)
         record_response(result, raw, int(time.time()))
+        if renew and result["status"] == "renewed":
+            if result["end"] >= prior["start"] + shadow.replay.TTL:
+                result.update(status="rejected", reason="renewal_parent_expired")
+            elif result.get("environment") != prior["renewal_environment"]:
+                result.update(status="rejected", reason="renewal_environment_changed")
     finally:
         inv.save(state / f"result-{key}.json", result)
         qualification.publish(state, intent, result)

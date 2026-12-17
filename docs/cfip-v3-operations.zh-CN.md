@@ -56,6 +56,8 @@ CFIP-20261217-007 起，Windows 入口与影子库存共用排名。双测最低
 
 ## 变更与回读
 
+040 起，两段续测仅用于隔离试验。任务和结果的 `renewal_parent` 必须匹配最近有效四段回执的来源摘要。预扣前核对执行器和五项远端指纹，结束时复核父记录仍有效。旧历史、仅候选完成、旧执行器和两段续测均不能触发下一次两段续测，按完整 80 MiB 复测。复测期间到期或环境改变只记录拒绝，不返还预扣。切换旧版时保留原始回执并暂停续测，避免旧版解析丢失父记录关联。
+
 `python -B tools/cfip_reconcile.py --github` 通过本机已授权的 gh 只读核对提交树、治理及 Linux 两条 push 工作流，按提交列出运行编号。缺少工作流时保持 PENDING。可同时传入其他端回执，任一应核对端未完成时整体返回非零。
 
 提交关联 `CFIP-YYYYMMDD-NNN`，预先在 `docs/releases/` 登记同名 JSON。`python -B tools/cfip_reconcile.py --registration-only` 核对基线以来非合并提交。完整对账使用 `--receipts PRIVATE_JSON`，按提交 SHA、目标名分组。回读提供 `id`、`sha` 和规范摘要 `digest`，GitHub 另需 `ci`、`run_id`，部署端另需 `installed`、`verified`。未读到回执返回非零。回执须由可信采集者独立获取，禁止复制期望摘要充当回执。

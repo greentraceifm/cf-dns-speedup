@@ -915,6 +915,9 @@ calibration_environment() {
 }
 if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
   initial_environment=$(calibration_environment) || die "calibration environment rejected"
+  if [[ $measure == --measure-renew ]]; then
+    [[ ${cfip_renew_env:-} == "$initial_environment" ]] || die "calibration environment rejected"
+  fi
 fi
 cp -- "$tmp/baseline" "$tmp/profile.json"
 check_config() {

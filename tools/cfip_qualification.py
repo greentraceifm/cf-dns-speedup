@@ -36,6 +36,11 @@ def receipt(intent: dict, result: dict) -> dict:
                  source_sha256=inv.digest(inv.encode([intent, result])), status=status,
                  mode=intent["mode"], level="NONE", reason=result.get("reason", status),
                  reserved=result.get("reserved_bytes"), observed=result.get("observed_bytes"))
+    if "renewal_parent" in intent or "renewal_parent" in result:
+        if (not renewal or not HASH.fullmatch(intent.get("renewal_parent", ""))
+                or intent["renewal_parent"] != result.get("renewal_parent")):
+            raise ValueError("invalid renewal parent")
+        entry["renewal_parent"] = intent["renewal_parent"]
     if status not in COMPLETE:
         entry["untested"] = (status in ("busy", "budget") and result.get("reservation_seen") is False
                              and result.get("drill_rc") in (1, 75) and result.get("complete_legs") == 0
@@ -123,7 +128,23 @@ def history(state: Path, now: int) -> list[dict]:
                 key >= (now-7*shadow.DAY)//1800 and key not in verified
                 and now-json.loads(inv.bounded(path))["start"] < 7*shadow.DAY):
             raise ValueError("orphan receipt")
-    return sorted(records, key=lambda item: item["start"])
+    records.sort(key=lambda item: item["start"])
+    latest = {}
+    for item in records:
+        if item["mode"] == "calibration":
+            continue
+        # Only current observations need a parent within the seven-day ledger.
+        if item["status"] == "renewed" and now < item["expires"]:
+            parent = latest.get(item["ip"])
+            if (not parent or parent["status"] != "isolated_complete"
+                    or parent["source_sha256"] != item.get("renewal_parent")
+                    or parent["environment"] != item["environment"] or parent["floor"] < 2
+                    or not item["start"] < parent["expires"] <= item["start"]+3600
+                    or item["end"] >= parent["expires"]):
+                raise ValueError("unverified renewal")
+        if not item.get("untested"):
+            latest[item["ip"]] = item
+    return records
 
 
 def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, pin: str | None) -> int:

@@ -50,7 +50,14 @@ class Rotation(unittest.TestCase):
                     [s.replace("frames=3", "frames=1") for s in lines], lines[:4]+lines[5:]):
             self.assertEqual(check(bad)["status"], "rejected")
         self.assertEqual(check(lines, False)["status"], "rejected")
-        self.assertIn(b" --measure-renew <<", rot.wire(IP, renewal=True))
+        environment = dict.fromkeys(("passwall", "xray", "binary", "profile", "dependencies"), "a"*64)
+        environment["executor"] = rot.executor_digest()
+        bound = rot.wire(IP, renewal=True, environment=environment)
+        self.assertIn(b" --measure-renew <<", bound)
+        self.assertIn(b"readonly cfip_renew_env=", bound)
+        for bad in (None, dict(environment, profile="'"), dict(environment, executor="b"*64)):
+            with self.assertRaises(ValueError):
+                rot.wire(IP, renewal=True, environment=bad)
         with self.assertRaises(ValueError):
             rot.wire(IP, renewal=True, calibration=True)
 
@@ -338,6 +345,9 @@ echo ready=$waited
         prior = dict(ip=IP, start=NOW-20000, floor=4)
         second = dict(ip=OLD, start=NOW-19000, floor=4)
         self.assertEqual(rot.queue([row, urgent], [prior, second], NOW, dynamic=True), [urgent, row])
+        env = dict.fromkeys(("passwall", "xray", "binary", "profile", "executor", "dependencies"), "a"*64)
+        verified = dict(prior, status="isolated_complete", renewal_environment=env, renewal_parent="a"*64)
+        self.assertEqual(rot.queue([row, urgent], [verified, second], NOW, dynamic=True), [row, urgent])
         for remaining, expected in [(301, [row]), (300, []), (50, []), (0, [row])]:
             last = dict(prior, start=NOW-21600+remaining)
             self.assertEqual(rot.queue([row], [last], NOW, dynamic=True), expected)

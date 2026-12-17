@@ -181,6 +181,38 @@ class Qualification(unittest.TestCase):
         self.assertEqual(item["level"], "L2")
         self.assertEqual(self.compare([item])["reviewed_samples"], 0)
 
+    def test_only_current_reconciled_full_group_seeds_renewal(self):
+        def store(path, intent, result):
+            key = intent["start"]//1800
+            q.inv.save(path / f"attempt-{key}.json", intent)
+            q.inv.save(path / f"result-{key}.json", result)
+            q.publish(path, intent, result)
+
+        for fault in ("none", "wrong_parent", "changed_profile", "expired", "missing_parent"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                stamp = NOW-22000 if fault == "expired" else NOW-19000
+                first, full = fixture(stamp)
+                store(path, first, full)
+                with patch.object(rot, "executor_digest", return_value="e"*64):
+                    prior = rot.previous_runs(path, NOW)[0]
+                    self.assertEqual(rot.renewal_expiry(prior, NOW), 0 if fault == "expired" else stamp+q.TTL)
+                with patch.object(rot, "executor_digest", return_value="d"*64):
+                    self.assertFalse(rot.renewal_expiry(rot.previous_runs(path, NOW)[0], NOW))
+                intent, result = fixture(renewal=True)
+                if fault != "missing_parent":
+                    parent = "a"*64 if fault == "wrong_parent" else prior["renewal_parent"]
+                    intent["renewal_parent"] = result["renewal_parent"] = parent
+                if fault == "changed_profile":
+                    result["environment"]["profile"] = "b"*64
+                store(path, intent, result)
+                if fault != "none":
+                    with self.assertRaises(ValueError):
+                        rot.previous_runs(path, NOW)
+                else:
+                    latest = rot.latest_attempts(rot.previous_runs(path, NOW), NOW)[IP]
+                    self.assertFalse(rot.renewal_expiry(latest, NOW+18000))
+
     def reviewed_fixture(self):
         reports, records = [], []
         for i in range(10):

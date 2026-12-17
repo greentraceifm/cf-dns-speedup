@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-040",
+  "reason": "Prevent legacy, fallback and two-leg observations from seeding unverified budget renewals",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test_cfip_qualification.py", "tests/test_cfip_v2.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "98751c7adb328a4b73c23cdb547a725ae5bdb148",
+  "pending": "Only shadow renewals are eligible. No schedule migration or production promotion."
+}
