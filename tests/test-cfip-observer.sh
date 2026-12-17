@@ -55,9 +55,9 @@ counter_row() {
 idle_rows() {
   local pass
   with_idle
-  for pass in 1 2 3; do
+  for pass in 1 2 3 4; do
     echo TRACK
-    if [[ $pass != "${1:-}" ]]; then counter_row; fi
+    if [[ $pass != "${1:-}" && $pass != "${2:-}" ]]; then counter_row; fi
   done
   echo AFTER
   with_idle
@@ -79,8 +79,12 @@ reject_snapshot() {
 idle_rows | sed '/^ino:/d' | reject_snapshot owner
 idle_rows | sed '/^ipv4/d' | reject_snapshot counter
 [[ $(idle_rows 1 | snapshot) == "$edge_baseline" ]] || fail warmup
-idle_rows 2 | reject_snapshot counter
+[[ $(idle_rows 1 2 | snapshot) == "$edge_baseline" ]] || fail late_visibility
 idle_rows 3 | reject_snapshot counter
+idle_rows 4 | reject_snapshot counter
+idle_rows 2 4 | reject_snapshot counter
+idle_rows | awk '/^TRACK/ && ++n==4{next}1' | reject_snapshot state
+idle_rows | awk '/^ipv4/ && ++n==2{sub(/bytes=150/,"bytes=149")}1' | reject_snapshot activity
 idle_rows | sed '/^ipv4/p' | reject_snapshot duplicate
 idle_rows | sed 's/bytes=150/bytes=x/' | reject_snapshot invalid
 idle_rows | awk '/^ipv4/ && ++n==1{sub(/bytes=150/,"bytes=149")}1' | reject_snapshot activity

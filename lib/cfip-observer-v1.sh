@@ -17,10 +17,11 @@ cfip_edge_snapshot() {
   edge=$(cfip_endpoint "$1:443") || return 1
   if [[ -n ${2:-} ]]; then skip=$(cfip_endpoint "$2") || return 1; fi
   # Bracket two complete accounting reads with the same TCP identities.
-  # The preliminary read can miss rows, but cannot contradict later evidence.
+  # VM36 sometimes needs two warm-up reads. No pass may contradict the
+  # final two complete reads or show activity, even during warm-up.
   drill_timeout 3 sh -es -- "$pid" 2>/dev/null <<'CFIP_TABLES' | cfip_edge_rows "$edge" "$1" "$skip"
     cat /proc/net/tcp /proc/net/tcp6
-    for pass in 1 2 3; do
+    for pass in 1 2 3 4; do
       echo TRACK
       cat /proc/net/nf_conntrack
     done
@@ -32,7 +33,7 @@ CFIP_TABLES
 cfip_edge_rows() {
   awk -v e="$1" -v host="$2" -v skip="$3" '
     $1=="TRACK" {if(headers!=2 || after)bad=1; pass++; next}
-    $1=="AFTER" {if(pass!=3 || after++)bad=1; next}
+    $1=="AFTER" {if(pass!=4 || after++)bad=1; next}
     $1=="sl" && $2=="local_address" {headers++; next}
     $1=="ino:" {owners[$2]++; next}
     $1=="ipv4" && $3=="tcp" && $8=="dst="host && $10=="dport=443" {
@@ -59,7 +60,7 @@ cfip_edge_rows() {
     }
     END {
       for(l in id)if(checked[l]!=1)bad=1
-      if(headers!=4 || pass!=3 || after!=1 || bad) {
+      if(headers!=4 || pass!=4 || after!=1 || bad) {
         print "EDGE_REJECT=state" >"/dev/stderr"
         exit 1
       }
@@ -72,7 +73,7 @@ cfip_edge_rows() {
           print "EDGE_REJECT=owner" >"/dev/stderr"
           exit 1
         }
-        if(hits[l,2]!=1 || hits[l,3]!=1) {
+        if(hits[l,3]!=1 || hits[l,4]!=1) {
           print "EDGE_REJECT=counter" >"/dev/stderr"
           exit 1
         }
