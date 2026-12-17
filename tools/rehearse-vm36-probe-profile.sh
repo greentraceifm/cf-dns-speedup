@@ -39,6 +39,9 @@ drill_limits() {
       account=1
       timing=" timing=contrast_v1"
       ;;
+    --calibration-window)
+      account=1
+      ;;
     --calibrate-active)
       ports=(1070 19170 19170 1070)
       account=1
@@ -472,6 +475,28 @@ drill_baseline() {
   die "ordinary baseline busy; leg=$((completed_legs+1)) skipped completed_legs=$completed_legs verified_bytes=$((completed_legs*object_bytes))"
 }
 
+# Require a quiet interval before charging an active group. This cannot
+# establish transfer attribution, which is checked separately on each leg.
+drill_quiet_window() {
+  local first snapshot final i
+  quiet_issue=counters
+  first=$(drill_opens) || return 1
+  quiet_issue=frame
+  snapshot=$(drill_delta_frame "" 0 1 1) || return 1
+  for i in 1 2 3; do
+    drill_require_time 5
+    sleep 1 || return 1
+    quiet_issue=frame
+    final=$(drill_delta_frame "" 0 1 1) || return 1
+    quiet_issue=socket_change
+    [[ $snapshot == "$final" ]] || return 1
+    quiet_issue=counters
+    final=$(drill_opens) || return 1
+    quiet_issue=tcp_change
+    [[ $first == "$final" ]] || return 1
+  done
+}
+
 drill_note_frame() {
   if [[ -n $observed && $1 != "$observed" ]]; then
     delta=0
@@ -752,6 +777,14 @@ for slot in auto auto1 auto2 auto3 auto4; do
 done
 
 compgen -G '/tmp/cfip-profile-drill.*' >/dev/null && die "previous drill still present"
+if [[ $measure == --calibration-window || $measure == --calibrate-active ]]; then
+  drill_quiet_window || die "production baseline busy before reservation reason=$quiet_issue"
+  if [[ $measure == --calibration-window ]]; then
+    drill_runtime_intact || die "production changed"
+    echo 'CAL_WINDOW=quiet reserved=0 observed=0 qualified=0'
+    exit 0
+  fi
+fi
 registering=1
 tmp=$(mktemp -d /tmp/cfip-profile-drill.XXXXXXXX)
 drill_arm_guard || die "private cleanup guard unavailable"

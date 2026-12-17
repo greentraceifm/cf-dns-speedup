@@ -22,6 +22,22 @@ drill_limits --measure-retest
 [[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
    $object_bytes == 20971520 ]] || fail retest_order
 (
+  drill_limits --calibration-window
+  [[ ${#ports[@]} == 0 ]] || fail window_ports
+  drill_require_time() { return 0; }
+  sleep() { ((elapsed+=1)); }
+  drill_opens() { echo "20 10"; }
+  drill_delta_frame() { echo "old a b"; }
+  elapsed=0
+  drill_quiet_window || fail idle
+  [[ $elapsed == 3 ]] || fail short_window
+  drill_opens() { echo "$elapsed 10"; }
+  if drill_quiet_window; then fail tcp_churn; fi
+  drill_opens() { echo "20 10"; }
+  drill_delta_frame() { echo "old a $elapsed"; }
+  if drill_quiet_window; then fail socket_churn; fi
+)
+(
   measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1
   http=200 bytes=11307320 rc=28
   drill_allow_fallback "$bytes" || fail incumbent_timeout

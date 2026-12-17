@@ -171,9 +171,13 @@ def queue(rows, attempts, now, *, dynamic=False):
     return sorted(filter(due, rows), key=priority)
 
 
-def wire(ip, *, calibration=False):
+def wire(ip, *, calibration=False, window=False):
     ip = str(source.project_ip(ip))
+    if window and not calibration:
+        raise ValueError("window requires calibration guard")
     mode = "--calibrate-active" if calibration else "--measure-retest"
+    if window:
+        mode = "--calibration-window"
     guard = """monitor=/root/cfip-health/vm36-health.sh
 if [ -e "$monitor" ] || [ -L "$monitor" ]; then
     [ -f "$monitor" ] && [ ! -L "$monitor" ] || exit 1
@@ -323,6 +327,29 @@ def fallback_evidence(lines: list[str], result: dict) -> dict:
     return info
 
 
+def frame_counts(lines: list[str]) -> dict:
+    frames = [s for s in lines if s.startswith("ordinary_frame ")]
+    fields = ("invalid", "transient", "unexpected", "lost", "outbound", "caller", "inbound")
+    pattern = "ordinary_frame " + " ".join(key + r"=([0-9]{1,6})" for key in fields)
+    if len(frames) == 1 and (match := re.fullmatch(pattern, frames[0])):
+        return {"frame_counts": dict(zip(fields, map(int, match.groups())))}
+    return {}
+
+
+def busy_reason(lines: list[str]) -> str:
+    for line in lines:
+        match = re.search(r"production baseline busy before reservation reason=(frame|socket_change|tcp_change|counters)$", line)
+        if match:
+            return match[1]
+        if line == "health monitor busy":
+            return "health_lock"
+        if line.endswith("project busy or unexpected lock"):
+            return "project_lock"
+        if line.endswith("system busy"):
+            return "load"
+    return "busy"
+
+
 def record_response(result, raw, end):
     # Store only bounded, allowlisted diagnostics. Remote stderr can contain private data.
     result.update(response_sha256=inv.digest(raw), end=end, status="rejected")
@@ -357,6 +384,9 @@ def record_response(result, raw, end):
             continue
         if any(message in line for line in lines):
             result["status"] = status
+            if status == "busy":
+                result["reason"] = busy_reason(lines)
+                result.update(frame_counts(lines))
             if status == "transfer_failed":
                 failures = [s for s in lines if "transfer=rejected" in s]
                 if fallback and len(failures) == 2 and result.get("observed_legs") in (2, 3):
@@ -381,11 +411,7 @@ def record_response(result, raw, end):
             if len(codes) == 1 and codes[0].split("=", 1)[1] in {
                     "counters_unavailable", "frame_ambiguous", "few_frames", "caller_mismatch", "tcp_counts"}:
                 result["peer_issue"] = codes[0].split("=", 1)[1]
-            frames = [s for s in lines if s.startswith("ordinary_frame ")]
-            fields = ("invalid", "transient", "unexpected", "lost", "outbound", "caller", "inbound")
-            pattern = "ordinary_frame " + " ".join(key + r"=([0-9]{1,6})" for key in fields)
-            if len(frames) == 1 and (match := re.fullmatch(pattern, frames[0])):
-                result["frame_counts"] = dict(zip(fields, map(int, match.groups())))
+            result.update(frame_counts(lines))
         return
     try:
         failure = fallback_evidence(lines, result) if fallback else {}
@@ -470,9 +496,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="execute at most one isolated ABBA group")
     parser.add_argument("--calibrate-active", action="store_true", help="compare auto to its isolated copy")
+    parser.add_argument("--window", action="store_true", help="check passive calibration conditions only")
     try:
         args = parser.parse_args()
+        if args.window and (args.once or args.calibrate_active):
+            parser.error("--window is standalone")
         report = run(args.once, calibration=args.calibrate_active)
+        if args.window and report["status"] == "plan":
+            payload = wire(report["ip"], calibration=True, window=True)
+            lines = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90).decode().splitlines()
+            if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
+                report = dict(status="plan", window="quiet", production_samples=0)
+            elif (lines and lines[-1] in ("DRILL_RC=1", "DRILL_RC=75")
+                  and any("busy" in line for line in lines)):
+                report = dict(status="busy", window="busy", reason=busy_reason(lines),
+                              production_samples=0, **frame_counts(lines))
+            else:
+                raise ValueError("unverified window")
     except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError) as exc:
         raise SystemExit(f"CFIP_ROTATION=BLOCKED ({type(exc).__name__})") from None
     print(json.dumps(report, sort_keys=True))

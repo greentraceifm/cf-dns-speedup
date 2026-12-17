@@ -143,6 +143,13 @@ class Rotation(unittest.TestCase):
         rot.record_response(report, b"health monitor busy\nDRILL_RC=75\n", NOW)
         self.assertEqual(report["status"], "busy")
         self.assertFalse(report["reservation_seen"])
+        self.assertEqual(report["reason"], "health_lock")
+        prefix = "production baseline busy before reservation reason="
+        self.assertEqual(rot.busy_reason([prefix+"tcp_change"]), "tcp_change")
+        self.assertEqual(rot.busy_reason([prefix+"private"]), "busy")
+        self.assertIn(b"--calibration-window", rot.wire(IP, calibration=True, window=True))
+        with self.assertRaises(ValueError):
+            rot.wire(IP, window=True)
 
     def test_frame_diagnostic_redaction(self):
         frame = "ordinary_frame invalid=0 transient=1 unexpected=0 lost=0 outbound=1 caller=1 inbound=1"
