@@ -59,7 +59,7 @@ cfip_scope_verify() {
      loop_frames >= 2 && observer_frames >= loop_frames )) || return 1
   # Only the two measured flows may transition to TIME_WAIT after curl exits.
   expected=$(printf '%s\n' "$scope_before" "local ${byte_pair% *}" "edge ${byte_pair#* }") || return 1
-  for pass in 1 2; do
+  for ((pass=1; pass<=2; pass++)); do
     current=$(cfip_scope_snapshot) || return 1
     cfip_scope_compare "$expected" "$current" "local ${byte_pair% *}" "edge ${byte_pair#* }" || return 1
     expected=$current
