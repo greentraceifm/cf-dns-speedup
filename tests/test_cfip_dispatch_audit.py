@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_dispatch_audit as audit
+import cfip_quiet_audit as quiet
 from cfip_dispatch_audit import inv, schedule
 
 
@@ -55,6 +56,26 @@ class DispatchAudit(unittest.TestCase):
                 result = audit.dynamic.common_tick([], {"auto": "104.17.1.1"}, [],
                                                    self.day+seconds, 0, half_hour=True)
                 self.assertEqual(result and result["now"]-self.day, expected)
+
+    def test_next_shared_tick_includes_calibration(self):
+        with patch.object(audit.dynamic, "snapshot", return_value={"queue": []}):
+            for hour in schedule.CALIBRATION_HOURS:
+                tick = self.day+hour*3600+2400
+                forecast = audit.dynamic.common_tick([], {"auto": "104.17.1.1"}, [], tick-1, 0)
+                self.assertEqual(forecast["now"], tick)
+                self.assertEqual(schedule.queues(**forecast)["choices"]["windows"]["proposed"]["cost"],
+                                 schedule.GROUP)
+
+    def test_passive_windows(self):
+        rows = [f"{self.tick+i} 30 {int(i % 5 != 0)}".encode() for i in range(61)]
+        report = quiet.summarize(b"\n".join(rows), self.tick, self.tick+61)
+        self.assertEqual((report["changed_intervals"], report["longest_unchanged_intervals"]), (12, 4))
+        self.assertEqual(report["production_samples"], 0)
+        self.assertFalse(report["apply"])
+        for bad in (rows[:-1], rows[:1]+rows, [rows[0]]+rows[:-1],
+                    [rows[0], rows[1].replace(b"30 1", b"31 1")]+rows[2:]):
+            with self.assertRaises(ValueError):
+                quiet.summarize(b"\n".join(bad), self.tick, self.tick+61)
 
     def test_execution(self):
         report = self.capture()

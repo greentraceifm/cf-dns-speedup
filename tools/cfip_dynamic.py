@@ -71,9 +71,8 @@ def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved
                 *, half_hour: bool = False) -> dict | None:
     """Project the next shared or half-hour tick. Never assume a budget reset."""
     day = (now+28800)//cfip_schedule.DAY*cfip_schedule.DAY-28800
-    ticks = (range(day+600, day+cfip_schedule.DAY, 1800) if half_hour else
-             range(day+6*3600+2400, day+22*3600, 3*3600))
-    tick = next((t for t in ticks if t > now), None)
+    ticks = range(day+600, day+cfip_schedule.DAY, 1800)
+    tick = next((t for t in ticks if t > now and (half_hour or cfip_schedule.windows_task(t))), None)
     if tick is None:
         return None
     # Rebuild from manifests: expiry, task IDs and renewal priority can all change.
