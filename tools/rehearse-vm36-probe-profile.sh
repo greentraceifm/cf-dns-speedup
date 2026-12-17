@@ -536,7 +536,10 @@ drill_quiet_window() {
       edge_after=$(cfip_edge_snapshot "$incumbent") || return 1
       if [[ $edge_before != "$edge_after" ]]; then
         stable=0
-        last_change=socket_change
+        last_change=edge_change
+        if [[ $(cut -d' ' -f1-3 <<<"$edge_before") == "$(cut -d' ' -f1-3 <<<"$edge_after")" ]]; then
+          last_change=edge_activity
+        fi
         edge_before=$edge_after
         continue
       fi

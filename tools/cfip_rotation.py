@@ -398,7 +398,8 @@ def frame_counts(lines: list[str]) -> dict:
 
 def busy_reason(lines: list[str]) -> str:
     for line in lines:
-        match = re.search(r"production baseline busy before reservation reason=(frame|socket_change|tcp_change|counters)$", line)
+        match = re.search(r"production baseline busy before reservation reason="
+                          r"(frame|socket_change|tcp_change|counters|edge_change|edge_activity)$", line)
         if match:
             return match[1]
         if line == "health monitor busy":

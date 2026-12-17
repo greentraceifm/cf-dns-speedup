@@ -62,6 +62,12 @@ drill_limits --measure-retest
   drill_delta_frame() { return 1; }
   if drill_wait_quiet; then fail persistent_ambiguity; fi
   [[ $elapsed == 2 ]] || fail unbounded_recovery
+  incumbent=192.0.2.1
+  drill_delta_frame() { echo "old a b"; }
+  cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
+  if drill_quiet_window || [[ $quiet_issue != edge_activity ]]; then fail idle_counter_change; fi
+  cfip_edge_snapshot() { echo "idle local $elapsed bytes=1/bytes=1"; }
+  if drill_quiet_window || [[ $quiet_issue != edge_change ]]; then fail idle_identity_change; fi
 )
 (
   measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1

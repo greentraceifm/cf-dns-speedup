@@ -18,7 +18,7 @@ cfip_edge_snapshot() {
   if [[ -n ${2:-} ]]; then skip=$(cfip_endpoint "$2") || return 1; fi
   # Bracket two complete accounting reads with the same TCP identities.
   # The preliminary read can miss rows, but cannot contradict later evidence.
-  drill_timeout 3 sh -ec '
+  drill_timeout 3 sh -es -- "$pid" 2>/dev/null <<'CFIP_TABLES' | cfip_edge_rows "$edge" "$1" "$skip"
     cat /proc/net/tcp /proc/net/tcp6
     for pass in 1 2 3; do
       echo TRACK
@@ -26,8 +26,7 @@ cfip_edge_snapshot() {
     done
     echo AFTER
     cat /proc/net/tcp /proc/net/tcp6 /proc/"$1"/fdinfo/[0-9]*
-  ' observer "$pid" 2>/dev/null |
-    cfip_edge_rows "$edge" "$1" "$skip"
+CFIP_TABLES
 }
 
 cfip_edge_rows() {

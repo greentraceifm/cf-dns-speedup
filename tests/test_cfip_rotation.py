@@ -55,6 +55,9 @@ class Rotation(unittest.TestCase):
             rot.wire(IP, renewal=True, calibration=True)
 
     def test_passive_diagnostics(self):
+        for reason in ("edge_change", "edge_activity"):
+            lines = [f"production baseline busy before reservation reason={reason}", "DRILL_RC=1"]
+            self.assertEqual(rot.window_result(lines)["reason"], reason)
         report = rot.window_result(["CAL_TRANSIENT=closing", "CAL_INVALID=owner_missing",
                                     "production baseline busy before reservation reason=frame", "DRILL_RC=1"])
         self.assertEqual(report["transient_state"], "closing")
