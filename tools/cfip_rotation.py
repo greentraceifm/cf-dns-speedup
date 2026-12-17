@@ -478,6 +478,27 @@ def without_notice(lines: list[str]) -> list[str]:
     return lines
 
 
+def calibration_prefix(lines: list[str]) -> tuple[list[dict], list[str]]:
+    """A successful lookup can follow one timeout per slot/resolver, in drill order."""
+    rest = without_notice(lines)
+    retries = []
+    previous = -1
+    resolvers = ("127.0.0.1", "192.168.1.1", "1.1.1.1")
+    for line in rest:
+        if not line.startswith("slot="):
+            break
+        match = DNS_FAILURE.fullmatch(line)
+        if not match or match.groups()[2:] != ("1", "timeout"):
+            raise ReceiptError("dns_lookup")
+        slot, resolver = match[1], match[2]
+        index = int(slot[4:] or 0)*3 + resolvers.index(resolver)
+        if index <= previous:
+            raise ReceiptError("dns_order")
+        previous = index
+        retries.append(dict(slot=slot, resolver=resolver))
+    return retries, rest[len(retries):]
+
+
 def parse_environment(lines: list[str], executor: str) -> dict:
     if len(lines) != 1 or not re.fullmatch(r"CAL_ENV=[a-f0-9]{64}( [a-f0-9]{64}){4}", lines[0]):
         raise ReceiptError("environment")
@@ -489,15 +510,18 @@ def current_environment(ip: str) -> dict:
     executor = executor_digest()
     payload = wire(ip, calibration=True, inspect_env=True)
     raw = source._read_bytes(source.VM36 + " --stdin", payload=payload, timeout=90)
-    lines = without_notice(raw.decode().splitlines())
+    _, lines = calibration_prefix(raw.decode().splitlines())
     if len(lines) != 2 or lines[-1] != "DRILL_RC=0" or executor_digest() != executor:
         raise ValueError("unverified environment")
     return parse_environment(lines[:-1], executor)
 
 
 def window_result(lines: list[str]) -> dict:
-    history, lines = quiet_history(without_notice(lines))
+    retries, lines = calibration_prefix(lines)
+    history, lines = quiet_history(lines)
     extra = {"rejected_windows": history} if history else {}
+    if retries:
+        extra["dns_retries"] = retries
     if lines == ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]:
         if len(history) >= 8 or any(item["reason"] == "counters" for item in history):
             raise ReceiptError("window_history")
@@ -533,14 +557,18 @@ def record_response(result, raw, end):
                   complete_legs=sum(line.startswith("sample=") for line in lines))
     if result["reservation_seen"]:
         result.update(reserved_bytes=amount)
-    if calibration and any(line.startswith("CAL_RETRY=") for line in lines):
+    if calibration and (rc == 0 or any(line.startswith("CAL_RETRY=") for line in lines)):
         try:
-            history, rest = quiet_history(without_notice(lines))
+            retries, lines = calibration_prefix(lines)
+            if retries:
+                result["dns_retries"] = retries
+            history, rest = quiet_history(lines)
             if (rc == 0 or result["reservation_seen"]) and (
                     len(history) >= 8 or any(item["reason"] == "counters" for item in history)):
                 raise ReceiptError("window_history")
-            result["rejected_windows"] = history
-            if not result["reservation_seen"]:
+            if history:
+                result["rejected_windows"] = history
+            if history and not result["reservation_seen"]:
                 result.update({k: v for k, v in history[-1].items() if k != "reason"})
             lines = rest
         except ReceiptError:

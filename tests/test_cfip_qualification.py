@@ -363,6 +363,28 @@ class Qualification(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     rot.current_environment(OLD)
 
+    def test_calibration_dns_diagnostic_prefix(self):
+        retry = "slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout"
+        later = retry.replace("auto1", "auto2")
+        env = "CAL_ENV="+" ".join(["e"*64]*5)
+        final = ["CAL_WINDOW=quiet reserved=0 observed=0 qualified=0", "DRILL_RC=0"]
+        with patch.object(rot.source, "_read_bytes") as remote:
+            remote.return_value = "\n".join([retry, later, env, "DRILL_RC=0"]).encode()
+            self.assertEqual(rot.current_environment(OLD), dict(ENV, executor=rot.executor_digest()))
+            report = rot.window_result([retry, "CAL_RETRY=1 frame"]+final)
+            self.assertEqual(report["dns_retries"], [dict(slot="auto1", resolver="1.1.1.1")])
+            self.assertEqual(report["rejected_windows"], [dict(reason="frame")])
+            for bad in ([retry, retry], [later, retry], [retry.replace("=1 reason", "=2 reason")],
+                        [retry.replace("timeout", "SERVFAIL")], [retry+" extra"], [retry, "unknown"]):
+                remote.return_value = "\n".join(bad+[env, "DRILL_RC=0"]).encode()
+                with self.assertRaises(ValueError):
+                    rot.current_environment(OLD)
+                with self.assertRaises(ValueError):
+                    rot.window_result(bad+final)
+            remote.return_value = "\n".join([retry, env, "DRILL_RC=1"]).encode()
+            with self.assertRaises(ValueError):
+                rot.current_environment(OLD)
+
     def test_reviewed_dynamic_audit(self):
         records, review = self.reviewed_fixture()
         records.append(q.receipt(self.intent, self.result))
