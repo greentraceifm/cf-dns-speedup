@@ -443,7 +443,11 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
-             tls_context=None, before_get=None):
+             tls_context=None, before_get=None, curl_cert=None):
+    if curl_cert:
+        if not tls_context or request is not None or not before_get or not first_block:
+            raise EvidenceError("libcurl requires fixed HTTPS and both checkpoints")
+        return curl_download(port, origin_port, password, curl_cert, before_get, first_block)
     with contextlib.ExitStack() as stack:
         sock = stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=10))
         stream = stack.enter_context(sock.makefile("rb"))
@@ -493,6 +497,46 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
         if stream.read(1) or digest.hexdigest() != OBJECT_SHA:
             raise AssertionError("wrong body length or digest")
         return headers["X-Lab-Request"]
+
+
+def curl_download(port, origin_port, password, cert, before_get, first_block):
+    """Require the actual libcurl callback and an independently owned client socket."""
+    args = ["/lab/curl/ld-linux-x86-64.so.2", "--library-path", "/lab/curl", "/lab/curl/client",
+            str(port), str(origin_port), str(cert)]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write((password or "").encode("ascii") + b"\n")
+            proc.stdin.flush()
+            stream = proc.stdout
+            raw = stream.readline(8)
+            if not re.fullmatch(rb"[1-9]\d{0,4}\n", raw):
+                raise EvidenceError("missing libcurl pre-request event")
+            connection = ((LOOPBACK, int(raw)), (LOOPBACK, port))
+            if owned_tcp(proc.pid) != {connection}:
+                raise EvidenceError("wrong libcurl socket owner")
+            allowed = before_get(connection)
+            proc.stdin.write(b"1" if allowed else b"0")
+            proc.stdin.close()
+            if not allowed:
+                if stream.read(1) or proc.wait(timeout=5) != 42:  # CURLE_ABORTED_BY_CALLBACK
+                    raise EvidenceError("libcurl failed to abort before HTTP")
+                return None
+            if stream.readline(256).split()[:2] != [b"HTTP/1.0", b"200"]:
+                raise EvidenceError("unexpected libcurl HTTP status")
+            headers = http.client.parse_headers(stream)
+            if headers.get_all("Content-Length") != [str(len(OBJECT))]:
+                raise EvidenceError("unexpected libcurl content length")
+            digest = hashlib.sha256(read_exact(stream, len(CHUNK)))
+            first_block(connection)
+            for _ in range(len(OBJECT)//len(CHUNK)-1):
+                digest.update(read_exact(stream, len(CHUNK)))
+            if stream.read(1) or proc.wait(timeout=5) or digest.hexdigest() != OBJECT_SHA:
+                raise EvidenceError("incorrect libcurl body or completion")
+            return only(headers.get_all("X-Lab-Request", []), "libcurl origin receipt")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 @dataclass(frozen=True)
@@ -736,7 +780,7 @@ def assert_closed(port):
 
 
 def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False,
-                 split=False, observer=None, direct=False, tls_context=None):
+                 split=False, observer=None, direct=False, tls_context=None, curl_cert=None):
     lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
     if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
         raise AssertionError("fixed-target window started with a busy lane")
@@ -818,7 +862,8 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
     with concurrent.futures.ThreadPoolExecutor(len(ports)) as pool:
         futures = [pool.submit(download, port, origin.server_port, None, None,
                                lambda connection, i=i: first_block(i, connection), passwords.get(port),
-                               tls_context=tls_context, before_get=lambda conn, i=i: before_get(i, conn))
+                               tls_context=tls_context, before_get=lambda conn, i=i: before_get(i, conn),
+                               curl_cert=curl_cert)
                    for i, port in enumerate(ports)]
         try:
             if tls_context:
@@ -1073,14 +1118,15 @@ def exercise_transport(transport):
             origin.tls_context.load_cert_chain(cert, key)
             client_tls = ssl.create_default_context(cafile=str(cert))
             try:
-                for direct in (True, False):
+                for direct, curl_cert in ((True, None), (False, None), (True, cert), (False, cert)):
                     settings = lane_settings(FIXED_LANES[0], NORMAL, secrets[a])
                     if direct:
                         del settings[1]["streamSettings"]["sockopt"]
                     pid, stop_control = activate_lanes([settings])
                     try:
                         result = fixed_window(pid, server_pids[NORMAL], d, origin, secrets, [a, ORDINARY_PORT],
-                                              observer=cfip_flow_v2, direct=direct, tls_context=client_tls)
+                                              observer=cfip_flow_v2, direct=direct, tls_context=client_tls,
+                                              curl_cert=curl_cert)
                         until = time.monotonic()+5
                         while len(origin.tls_outcomes) < 2 and time.monotonic() < until:
                             time.sleep(.01)
@@ -1095,6 +1141,8 @@ def exercise_transport(transport):
             finally:
                 origin.tls_context = None
             print("LAB_OK tls_before_get direct_shared_http_bytes=0 freedom_shared_verified=1 production_pairs=0")
+            print("LAB_OK libcurl_socks_tls direct_shared_http_bytes=0 freedom_shared_verified=1 "
+                  "body_bytes=20971520 digest_match=1 production_pairs=0")
             pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
                                               for lane in FIXED_LANES])
             check_test_auth(a, secrets[b])

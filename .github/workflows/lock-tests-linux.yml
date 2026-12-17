@@ -72,6 +72,13 @@ jobs:
           cc -O2 -Wall -Wextra -Werror -static lib/cfip-diag-v2.c -o "$lab/cfip-diag-v2"
           cc -O2 -Wall -Wextra -Werror tests/test-cfip-prereq.c $(pkg-config --cflags --libs libcurl) -o "$lab/prereq"
           timeout 10 "$lab/prereq"
+          # Stage this runner's matching loader and libcurl only for the lab
+          # subprocess. Never mount host library directories or enable networking.
+          mkdir "$lab/curl"
+          cc -O2 -Wall -Wextra -Werror tests/test-cfip-curl-route.c $(pkg-config --cflags --libs libcurl) -o "$lab/curl/client"
+          ldd "$lab/curl/client" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
+            while read -r dep; do cp -L "$dep" "$lab/curl/"; done
+          test -x "$lab/curl/ld-linux-x86-64.so.2"
           curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
             https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o "$lab/xray.zip"
           (cd "$lab" && echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip' | sha256sum -c -)
@@ -81,6 +88,7 @@ jobs:
             --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=16m --memory 256m --pids-limit 128 \
             --mount "type=bind,src=$lab/xray,dst=/lab/xray,readonly" \
             --mount "type=bind,src=$lab/cfip-diag-v2,dst=/lab/cfip-diag-v2,readonly" \
+            --mount "type=bind,src=$lab/curl,dst=/lab/curl,readonly" \
             --mount "type=bind,src=$GITHUB_WORKSPACE/tools/cfip_flow_v2.py,dst=/lab/cfip_flow_v2.py,readonly" \
             --mount "type=bind,src=$GITHUB_WORKSPACE/tests/test-xray-client-route.py,dst=/lab/test.py,readonly" \
             python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 \

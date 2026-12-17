@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "python_min": [3, 10],
-  "ci_build": {"libcurl": {"package": "libcurl4-openssl-dev", "minimum": "7.80.0", "purpose": "isolated prerequisite callback"}},
+  "ci_build": {"libcurl": {"package": "libcurl4-openssl-dev", "minimum": "7.80.0", "purpose": "isolated prerequisite callback and SOCKS TLS client on Linux x86_64"}},
   "profiles": {
     "dev": ["git", "bash", "python"],
-    "ci": ["git", "bash", "python", "flock", "shellcheck", "node", "docker", "sha256sum", "curl", "unzip", "cc", "timeout", "pkg-config"],
+    "ci": ["git", "bash", "python", "flock", "shellcheck", "node", "docker", "sha256sum", "curl", "unzip", "cc", "timeout", "pkg-config", "ldd"],
     "sidecar": ["bash", "python", "flock", "systemctl", "sha256sum", "curl", "awk", "sort"],
     "vm36": ["bash", "flock", "sha256sum", "curl", "awk", "cmp", "mktemp", "xray"]
   }
