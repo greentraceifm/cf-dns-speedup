@@ -1,0 +1,69 @@
+"""Read-only V3.2 inventory and budget replay. No transfer or DNS update."""
+import argparse
+import json
+import time
+
+import cfip_rotation as rotation
+from cfip_health import validated_slots
+from cfip_v2_shadow import pool, replay
+
+
+def budget(size: int, hot: int) -> dict:
+    """Compare four-leg calibration with hypothetical two-leg renewal."""
+    if size not in (40, 80) or hot not in (1, 3, 5):
+        raise ValueError("unsupported comparison")
+    # Renew at age five hours. The busiest calendar day can contain five renewals.
+    demand = hot * 5 * size
+    return dict(schema="cfip.budget.v1", hot=hot, group_MiB=size, screening_MiB=720/4,
+                daily_renewal_MiB=demand, renewal_gap_MiB=max(0, demand-600),
+                fault_reserve_MiB=200, other_MiB=44, apply=False)
+
+
+def snapshot(manifests: list, slots: dict, now: int, attempts: list) -> dict:
+    validated_slots(slots)
+    data = pool(manifests, slots, now, dynamic=True)
+    rows = [dict(ip=r["ip"], epoch=now-r["age_s"]) for r in data["retained"]]
+    data["isolated"] = rotation.shortlist(rows, slots, attempts, now)["candidates"]
+    latest = rotation.latest_attempts(attempts, now)
+    tasks = []
+    for row in data["retained"]:
+        ip = row["ip"]
+        last = latest.get(ip)
+        expiry = last["start"] + replay.TTL if last and last.get("floor", 0) >= 2 else 0
+        if expiry > now+3600 or (last and now-last["start"] < 1800):
+            continue
+        tasks.append(dict(ip=ip, rank=row["rank"], task_id=f"l2:{now//1800}:{ip}",
+                          reason="renew" if expiry > now else "test", expires=expiry))
+    data["queue"] = sorted(tasks, key=lambda t: (t["reason"] != "renew", t["expires"], t["rank"]))
+    data["production_qualified"] = None
+    return data
+
+
+def audit() -> dict:
+    _, stamp, occupied = rotation.source.read_live_slots()
+    now = int(time.time())
+    if abs(now-stamp) > 90:
+        raise ValueError("clock")
+    slots = {name: str(ip) for name, ip in occupied.items()}
+    history = rotation.collector.verified_history(rotation.HOME / "inventory", now)
+    if not history:
+        raise ValueError("no delivery")
+    manifests = [p["inventory"] for _, p in history]
+    data = snapshot(manifests, slots, now, rotation.previous_runs(rotation.HOME / "rotation", now))
+    data["replay_current_slots"] = []
+    for i, m in enumerate(manifests, 1):
+        frame = pool(manifests[:i], slots, m["completed"], dynamic=True)
+        data["replay_current_slots"].append(dict(cycle=m["cycle"], count=len(frame["retained"]),
+                                                   gap=frame["minimum_gap"]))
+    data["budget_replay"] = [budget(size, hot) for size in (80, 40) for hot in (1, 3, 5)]
+    return data
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit", action="store_true", required=True)
+    parser.parse_args()
+    try:
+        print(json.dumps(audit(), sort_keys=True, allow_nan=False))
+    except (ValueError, TypeError, KeyError, OSError, ArithmeticError):
+        raise SystemExit("CFIP_DYNAMIC=BLOCKED unverified input") from None

@@ -11,6 +11,7 @@ import cfip_v2_shadow as v2
 import cfip_retest as retest
 import collect_cfip_inventory as collector
 import cfip_rotation as rotation
+import cfip_dynamic as dynamic
 import audit_vm36_reserve as reserve_audit
 from cfip_v2_shadow import inventory as inv
 
@@ -134,6 +135,28 @@ class TestV2(unittest.TestCase):
             rows.append({**dict(zip(inv.reserve["SOURCE_FIELDS"], values)), **override})
         write_table(self.source, inv.reserve["SOURCE_FIELDS"], rows)
         return inv.make(self.source, stamp.strftime("%Y%m%d-%H%M%S"), self.formal, self.reserve, now)
+
+    def test_dynamic_stock(self):
+        slots = {key: f"104.18.2.{n}" for n, key in enumerate(SLOTS, 1)}
+        def assess(rates, elapsed=0, attempts=()):
+            return dynamic.snapshot([self.manifest(rates)], slots, NOW+elapsed, attempts)
+        self.assertEqual(assess([3]*7)["minimum_gap"], 3)
+        self.assertEqual(assess([3]*20)["target_gap"], 0)
+        result = assess([1.9]*12)
+        self.assertEqual((len(result["watch"]), result["minimum_gap"]), (10, 10))
+        result = assess([2]*29+[6.5])
+        self.assertEqual(len(result["retained"]), 25)
+        self.assertEqual(result["retained"][0]["tier"], "S")
+        self.assertEqual(len(result["excluded"]), 5)
+        self.assertFalse(assess([4], 172800)["retained"])
+        attempt = dict(ip="104.17.1.1", start=NOW, floor=4)
+        self.assertFalse(assess([4], 600, [attempt])["queue"])
+        renewal = assess([4, 6.5], 18000, [attempt])
+        self.assertEqual(renewal["queue"][0]["reason"], "renew")
+        self.assertIsNone(renewal["production_qualified"])
+        self.assertFalse(assess([4], 21600, [attempt])["isolated"])
+        self.assertEqual(dynamic.budget(80, 3)["renewal_gap_MiB"], 600)
+        self.assertEqual(dynamic.budget(40, 3)["renewal_gap_MiB"], 0)
 
     def test_grades_and_cap(self):
         m = self.manifest([2, 3.5, 4, 6.5, 1.9])
