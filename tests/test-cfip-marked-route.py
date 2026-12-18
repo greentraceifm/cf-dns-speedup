@@ -165,14 +165,14 @@ def peer(stack) -> None:
     deadline = time.monotonic() + 60
     drained = Path("/tmp/client-verified")
     while not origin.handler_failed.is_set():
-        if drained.is_file() and len(origin.tls_outcomes) >= 10:
+        if drained.is_file() and len(origin.tls_outcomes) >= 12:
             break
         if time.monotonic() >= deadline:
             raise lab.EvidenceError("missing client verification or peer completion")
         time.sleep(.05)
     with origin.arrival_lock:
-        if (origin.handler_failed.is_set() or len(origin.arrivals) != 7 or len(origin.tls_outcomes) != 10
-                or len({src for src, _ in origin.tls_outcomes}) != 10
+        if (origin.handler_failed.is_set() or len(origin.arrivals) != 9 or len(origin.tls_outcomes) != 12
+                or len({src for src, _ in origin.tls_outcomes}) != 12
                 or {src for src, n in origin.tls_outcomes if n > 0}
                 != {a.upstream_source for _, a in origin.arrivals}
                 or sum(n == 0 for _, n in origin.tls_outcomes) != 3):
@@ -215,7 +215,10 @@ add chain ip cfip_redirect output {{ type nat hook output priority dstnat; }}
 add rule ip cfip_redirect output oifname "lo" ip daddr {lab.LOOPBACK} tcp dport {PORT} redirect to :{REDIRECT}
 """)
             stack.callback(nft, "delete", "table", "ip", "cfip_redirect")
-        ambient(stack, dict(profiles[0], inbounds=listeners), topology)
+        config = dict(profiles[0], inbounds=listeners)
+        with contextlib.ExitStack() as session:
+            shared(session, config, False, retire=True)
+        ambient(stack, config, topology)
 
 
 def listener_ids(pid: int, tcp: frozenset[flow.Endpoint], udp: frozenset[flow.Endpoint]) -> tuple:
@@ -261,14 +264,17 @@ def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Soc
     return extra
 
 
-def ambient(stack, config: dict, topology: str) -> None:
-    """Observe only after two unknown same-edge transfers have started."""
-    port = config["inbounds"][0]["port"]
+def listener_scope(config: dict) -> tuple[frozenset[flow.Endpoint], frozenset[flow.Endpoint]]:
     def endpoints(network):
         return frozenset((item["listen"], item["port"]) for item in config["inbounds"]
                          if item.get("settings", {}).get("network", "tcp") == network)
+    return endpoints("tcp"), endpoints("udp")
 
-    expected, udp = endpoints("tcp"), endpoints("udp")
+
+def ambient(stack, config: dict, topology: str) -> None:
+    """Observe only after two unknown same-edge transfers have started."""
+    port = config["inbounds"][0]["port"]
+    expected, udp = listener_scope(config)
     background_ports = [item["port"] for item in config["inbounds"][1:] if item["protocol"] == "socks"]
     if udp:
         if udp != {(lab.LOOPBACK, UDP)} or expected != {(lab.LOOPBACK, port), (lab.LOOPBACK, REDIRECT)}:
@@ -472,7 +478,7 @@ def ambient(stack, config: dict, topology: str) -> None:
             print(receipt(job.result(), None))
 
 
-def shared(stack, config: dict, race: bool) -> None:
+def shared(stack, config: dict, race: bool, *, retire: bool = False) -> None:
     """Hold both callers inside their TLS tunnels, on a single unmodified listener."""
     port = config["inbounds"][0]["port"]
     pid = start(stack, config, (lab.LOOPBACK, port))
@@ -482,32 +488,63 @@ def shared(stack, config: dict, race: bool) -> None:
     base = lab.quiet_frame(pid, baseline=True)
     if base.flows:
         raise lab.EvidenceError("unknown prior session")
+    expected, udp = listener_scope(config)
+    pinned = listener_ids(pid, expected, udp)
     profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
     pre, callers, seen = [], [], []
+    overlap, surviving = [], []
+    prior = frozenset()
+    completed_at = None
     gate = threading.Barrier(3, timeout=10)
     paused = threading.Event()
     resume = threading.Event()
     permit = False
+    cancelled = threading.Event()
+    expires = time.monotonic() + 15
+
+    def time_left():
+        remaining = expires - time.monotonic()
+        if cancelled.is_set() or remaining <= 0:
+            raise lab.EvidenceError("shared transfer cancelled or expired")
+        return remaining
 
     def pause(ingress):
         callers.append(ingress)
+        if retire and len(callers) == 2:
+            check_survivor()
+            return
         paused.set()
-        gate.wait()
-        if not resume.wait(10):
+        if not retire:
+            gate.wait()
+        if not resume.wait(time_left() if retire else 10):
             raise lab.EvidenceError("missing shared decision")
-        return permit
+        return retire or permit
 
     def checkpoint() -> list[flow.Frame]:
+        nonlocal prior
         frames = [flow.observe(f.binding, lab.tcp_stamp, required_mark=MARK) for f in pre]
         snap = lab.quiet_frame(pid)
-        if (snap.stamp.generation != base.stamp.generation
+        if (snap.stamp.generation != base.stamp.generation or listener_ids(pid, expected, udp) != pinned
                 or lab.owned_tcp(os.getpid()) != {f.binding.ingress for f in pre}):
             raise lab.EvidenceError("shared caller or process changed")
         flow.marked_checkpoint((base.stamp.active, base.stamp.passive),
                                (snap.stamp.active, snap.stamp.passive), snap.flows, pre, frames)
+        prior = snap.flows
         return frames
 
+    def check_survivor():
+        current = flow.observe(pre[1].binding, lab.tcp_stamp, required_mark=MARK)
+        snap = lab.quiet_frame(pid)
+        if snap.stamp.generation != base.stamp.generation or listener_ids(pid, expected, udp) != pinned:
+            raise lab.EvidenceError("changed generation after close")
+        flow.marked_retirement((base.stamp.active, base.stamp.passive), pre, overlap, prior,
+                               pre[0].binding, (snap.stamp.active, snap.stamp.passive), snap.flows,
+                               lab.owned_tcp(os.getpid()), current, completed_at=completed_at,
+                               prior_survivor=surviving[0] if surviving else None)
+        surviving.append(current)
+
     def admit(ingress):
+        nonlocal completed_at
         if race:
             return pause(ingress)
         # All earlier transfers are held at their first block. Their complete
@@ -519,23 +556,52 @@ def shared(stack, config: dict, race: bool) -> None:
         binding = flow.Binding(uuid.uuid4().hex, profile, uuid.uuid4().hex,
                                base.stamp.generation, ingress, dial)
         pre.append(flow.observe(binding, lab.tcp_stamp, required_mark=MARK))
-        checkpoint()
+        present = checkpoint()
+        if retire and len(pre) == 2:
+            # The second client is held after TLS, before its first HTTP byte.
+            overlap.extend(present)
+            resume.set()
+            if not first.result(timeout=time_left()) or callers != [pre[0].binding.ingress]:
+                raise lab.EvidenceError("missing independently completed first caller")
+            completed_at = time.monotonic_ns()
+            deadline = min(expires, time.monotonic()+2)
+            while (len(lab.owned_tcp(pid)) > 2 or lab.owned_tcp(pid, "08")) and time.monotonic() < deadline:
+                time.sleep(.01)
+            check_survivor()
         return True
 
     def transfer():
-        return lab.download(port, PORT, lab.LOOPBACK, None, first_block=pause,
-                            tls_context=ssl.create_default_context(cafile=CERT), before_get=admit)
+        try:
+            return lab.download(port, PORT, lab.LOOPBACK, None, first_block=pause, before_get=admit,
+                                tls_context=ssl.create_default_context(cafile=CERT),
+                                time_left=time_left if retire else None)
+        except Exception:
+            cancelled.set()
+            resume.set()
+            raise
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         try:
             first = pool.submit(transfer)
             if not race:
-                if not paused.wait(6):
+                if not paused.wait(min(6, time_left())):
+                    if first.done():
+                        first.result()
                     raise lab.EvidenceError("missing first shared body")
                 seen = checkpoint()
             second = pool.submit(transfer)
-            gate.wait()
-            if race:
+            if not retire:
+                gate.wait()
+            if retire:
+                second.result(timeout=time_left())
+                if (callers != [f.binding.ingress for f in pre] or len(surviving) != 2
+                        or not seen[0].stamp < pre[1].stamp):
+                    raise lab.EvidenceError("missing overlap and retirement checkpoints")
+                latest = [overlap[0], surviving[-1]]
+                final = lab.tcp_stamp(pid)
+                if (final.active, final.passive) != (base.stamp.active+4, base.stamp.passive+2):
+                    raise lab.EvidenceError("unobserved open after close")
+            elif race:
                 snap = lab.quiet_frame(pid)
                 if len(set(callers)) != 2 or sum(dst == EDGE for _, _, dst in snap.flows) != 2:
                     raise lab.EvidenceError("missing same-address race")
@@ -553,6 +619,9 @@ def shared(stack, config: dict, race: bool) -> None:
                 latest = checkpoint()
                 permit = True
                 final = lab.tcp_stamp(pid)
+        except Exception:
+            cancelled.set()
+            raise
         finally:
             resume.set()
         requests = [first.result(), second.result()]
@@ -560,17 +629,22 @@ def shared(stack, config: dict, race: bool) -> None:
         if requests != [None, None]:
             raise lab.EvidenceError("ambiguous request reached HTTP")
         return
-    if lab.tcp_stamp(pid) != final or len(set(requests)) != 2 or not all(requests):
+    if (lab.tcp_stamp(pid) != final or final.generation != base.stamp.generation
+            or listener_ids(pid, expected, udp) != pinned or len(set(requests)) != 2 or not all(requests)):
         raise lab.EvidenceError("unexpected activity during final transfer")
     for i, request in enumerate(requests):
         initial, end = pre[i], latest[i]
-        frames = [initial, *(seen if i == 0 else []), end]
+        middle = seen if i == 0 else [overlap[1], surviving[0]] if retire else []
+        frames = [initial, *middle, end]
         result = flow.verify(initial.binding, end.binding, frames, EDGE, http=200,
                              received=len(lab.OBJECT), digest=lab.OBJECT_SHA, expected=lab.OBJECT_SHA)
         if (result["status"] != "LAB_ONLY" or result["production_samples"] or result["apply"]
                 or result["opens_delta"] != (2 if i == 0 else 0)):
             raise lab.EvidenceError("unexpected shared observation")
-        print(receipt(request, initial.binding.dial))
+        proof = receipt(request, initial.binding.dial)
+        if retire:
+            proof += " " + ("completed" if i == 0 else "survivor")
+        print(proof)
 
 
 def exercise(stack, config: dict, password: str | None, topology: str) -> None:

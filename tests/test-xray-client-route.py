@@ -460,7 +460,7 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
              tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None,
-             redirected=False):
+             redirected=False, time_left=None):
     if redirected and (port != origin_port or expected_peer != LOOPBACK or request is not None
                        or password is not None or on_connect or observe_caller or curl_cert or not tls_context
                        or not before_get or not first_block or not mid_body):
@@ -472,7 +472,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             raise EvidenceError("libcurl requires fixed HTTPS and both checkpoints")
         return curl_download(port, origin_port, password, curl_cert, before_get, first_block)
     with contextlib.ExitStack() as stack:
-        sock = stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=10))
+        sock = stack.enter_context(socket.create_connection((LOOPBACK, port),
+                                   timeout=min(10, time_left()) if time_left else 10))
         stream = stack.enter_context(sock.makefile("rb"))
         if not redirected:
             expected_auth = b"\x01\x00" if password is not None else b"\x05\x00"
@@ -501,6 +502,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
                 observe_caller(sock)
             if not before_get((sock.getsockname(), sock.getpeername())):
                 return None
+        if time_left:
+            sock.settimeout(time_left())
         fields = f"Host: {FIXED_HOST}" if request is None else f"Host: localhost\r\nX-Lab-Request: {request}"
         sock.sendall(f"GET /20MiB HTTP/1.0\r\n{fields}\r\n\r\n".encode("ascii"))
         status = stream.readline()
@@ -515,15 +518,19 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             raise AssertionError("wrong upstream, request or declared length")
         digest = hashlib.sha256(read_exact(stream, len(CHUNK)))
         if first_block:
-            sock.settimeout(35)
+            sock.settimeout(time_left() if time_left else 35)
             first_block((sock.getsockname(), sock.getpeername()))
         received = len(CHUNK)
         while received < len(OBJECT):
+            if time_left:
+                sock.settimeout(time_left())
             part = read_exact(stream, min(len(CHUNK), len(OBJECT) - received))
             received += len(part)
             digest.update(part)
             if mid_body and received == len(OBJECT)//2:
                 mid_body()
+        if time_left:
+            sock.settimeout(time_left())
         if stream.read(1) or digest.hexdigest() != OBJECT_SHA:
             raise AssertionError("wrong body length or digest")
         return headers["X-Lab-Request"]

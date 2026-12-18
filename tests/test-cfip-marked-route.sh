@@ -82,11 +82,12 @@ timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client
 [[ $(timeout 5 docker wait "$counter") == 0 ]]
 timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
-[[ $(wc -l <"$lab/peer") == 8 && $(wc -l <"$lab/client") == 7 ]]
-[[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/peer") == 7 ]]
+[[ $(wc -l <"$lab/peer") == 10 && $(wc -l <"$lab/client") == 9 ]]
+[[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/peer") == 9 ]]
 [[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/client") == 5 ]]
 [[ $(grep -Ec '^[0-9a-f]{64} -$' "$lab/client") == 2 ]]
 # Match by the independent request identifier, never by completion order.
+verify_receipts() {
 awk '
     NR == FNR {
         if (FNR == 1 && $0 == "READY") next
@@ -95,12 +96,23 @@ awk '
         next
     }
     !($1 in peer) || ($2 != "-" && $2 != peer[$1]) { exit 1 }
+    NF == 3 {
+        if ($2 == "-" || ($3 != "completed" && $3 != "survivor")) exit 1
+        count[$3]++
+    }
+    NF != 2 && NF != 3 { exit 1 }
     { delete peer[$1] }
-    END { if (length(peer)) exit 1 }
-' "$lab/peer" "$lab/client"
+    END { if (length(peer) || count["completed"] != 1 || count["survivor"] != 1) exit 1 }
+' "$lab/peer" "$1"
+}
+verify_receipts "$lab/client"
+# Removing the retirement scenario leaves two otherwise valid receipts.
+awk '{print $1, $2}' "$lab/client" >"$lab/without-close"
+if verify_receipts "$lab/without-close"; then exit 1; fi
 cleanup
 trap - EXIT
-echo "LAB_OK topology=$topology peer_matches=5 port_flows=3 production_pairs=0 cleanup=ok"
+echo "LAB_OK topology=$topology peer_matches=7 port_flows=3 production_pairs=0 cleanup=ok"
+echo "LAB_OK witnessed_close layout=$layout topology=$topology peer_matches=2 surviving_pre_get=1 surviving_first_block=1 production_pairs=0 cleanup=ok"
 echo "LAB_OK ambient_layout=$layout topology=$topology background_verified=2 target_peer_matches=1 production_pairs=0 cleanup=ok"
 if [[ $layout == mixed ]]; then
     echo "LAB_OK mixed_inbounds topology=$topology socks_background=1 redirected_background=1 udp_listener=1 udp_transfers=0 production_pairs=0 cleanup=ok"

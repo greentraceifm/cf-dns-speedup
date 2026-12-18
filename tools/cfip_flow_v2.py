@@ -295,7 +295,7 @@ def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
     must already have its own witnessed pre-GET binding. Never infer a pairing
     from an arbitrary set of existing sockets or their byte deltas.
     """
-    if (len(first) not in (1, 2) or len(first) != len(latest)
+    if (len(first) not in (1, 2) or len(first) != len(latest) or len(baseline) != 2
             or any(type(v) is not int or v < 0 for v in (*baseline, *current))
             or current != (baseline[0]+2*len(first), baseline[1]+len(first))):
         raise ValueError("unexpected_opens")
@@ -304,7 +304,8 @@ def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
     previous = 0
     for i, (pre, frame) in enumerate(zip(first, latest), 1):
         b = pre.binding
-        if (pre.opens != baseline[0]+2*i or frame.opens != current[0]
+        if (any(type(n) is not int for n in (pre.opens, frame.opens, pre.stamp, frame.stamp))
+                or pre.opens != baseline[0]+2*i or frame.opens != current[0]
                 or not previous < pre.stamp <= frame.stamp or frame.stamp < first[-1].stamp
                 or pre.generation != base.generation or frame.generation != base.generation
                 or pre.binding != frame.binding or b.generation != base.generation
@@ -315,8 +316,10 @@ def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
         previous = pre.stamp
         for original, now, conn in ((pre.ingress, frame.ingress, b.ingress[::-1]),
                                     (pre.dial, frame.dial, b.dial)):
-            if (original.cookie != now.cookie or original.inode != now.inode
-                    or not 0 < now.cookie < 2**64-1 or now.inode <= 0
+            if (any(type(n) is not int or not 0 <= n < 2**64
+                    for s in (original, now) for n in vars(s).values())
+                    or original.cookie != now.cookie or original.inode != now.inode
+                    or not 0 < now.cookie < 2**64-1 or not 0 < now.inode < 2**32
                     or now.inode in identities or now.cookie in cookies
                     or original.received > now.received or original.acked > now.acked):
                 raise ValueError("socket_changed")
@@ -329,6 +332,46 @@ def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
             raise ValueError("reused_binding")
     if held != expected:
         raise ValueError("unaccounted_activity")
+
+
+def marked_retirement(baseline: tuple[int, int], first: list[Frame], overlap: list[Frame],
+                      prior: frozenset[tuple[str, Endpoint, Endpoint]], completed: Binding,
+                      current: tuple[int, int], held: frozenset[tuple[str, Endpoint, Endpoint]],
+                      callers: set[Connection], survivor: Frame, *, completed_at: int,
+                      prior_survivor: Frame | None = None) -> None:
+    """Lab only. One independently completed background request, one held TLS client.
+
+    Both bindings must have been observed together before the close. Never
+    infer a mapping by subtracting unobserved sockets from a later snapshot.
+    The receiver must still confirm both requests after the experiment.
+    """
+    if (len(first) != 2 or len(overlap) != 2 or completed != first[0].binding
+            or type(completed_at) is not int):
+        raise ValueError("unwitnessed_close")
+    marked_checkpoint(baseline, current, prior, first, overlap)
+    if not first[1].stamp < overlap[0].stamp < overlap[1].stamp < completed_at:
+        raise ValueError("close_order")
+    previous = overlap[1]
+    target = previous.binding
+    expected = frozenset({(str(previous.ingress.inode), *target.ingress[::-1]),
+                          (str(previous.dial.inode), *target.dial)})
+    if held != expected or callers != {target.ingress}:
+        raise ValueError("unaccounted_close")
+    last_stamp = completed_at
+    for frame in ([prior_survivor, survivor] if prior_survivor is not None else [survivor]):
+        if (frame.binding != target or frame.generation != target.generation
+                or type(frame.opens) is not int or frame.opens != current[0]
+                or type(frame.stamp) is not int or frame.stamp <= last_stamp):
+            raise ValueError("survivor_changed")
+        for old, new in ((previous.ingress, frame.ingress), (previous.dial, frame.dial)):
+            if (any(type(n) is not int or not 0 <= n < 2**64 for n in vars(new).values())
+                    or old.inode != new.inode or old.cookie != new.cookie
+                    or old.acked > new.acked or old.received > new.received):
+                raise ValueError("survivor_socket")
+        previous, last_stamp = frame, frame.stamp
+    if prior_survivor is not None and (survivor.ingress.acked <= prior_survivor.ingress.acked
+                                       or survivor.dial.received <= prior_survivor.dial.received):
+        raise ValueError("no_survivor_progress")
 
 
 def lookup(connection: Connection, *, required_mark: int | None = None) -> Socket:

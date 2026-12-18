@@ -332,6 +332,55 @@ class Flow(unittest.TestCase):
         with self.assertRaises(ValueError):
             flow.marked_checkpoint((1, 2), (5, 4), held, [self.first, second], [new])
 
+    def test_known_close_cannot_explain_an_unknown_missing_pair(self):
+        b = replace(self.binding, task="target", session="second",
+                    ingress=(("127.0.0.1", 4001), self.binding.ingress[1]),
+                    dial=(("127.0.0.1", 5001), self.edge))
+        second = replace(self.first, binding=b, opens=5, stamp=15,
+                         ingress=flow.Socket(11, 35, 3000, 200), dial=flow.Socket(12, 36, 500, 4000))
+        old, target = replace(self.last, opens=5), replace(second, stamp=21)
+        next_frame = replace(target, stamp=23)
+        retired = frozenset({("7", *self.binding.ingress[::-1]), ("8", *self.binding.dial)})
+        remaining = frozenset({("11", *b.ingress[::-1]), ("12", *b.dial)})
+        args = dict(baseline=(1, 2), first=[self.first, second], overlap=[old, target],
+                    prior=retired | remaining, completed=self.binding, current=(5, 4),
+                    held=remaining, callers={b.ingress}, survivor=next_frame, completed_at=22)
+        flow.marked_retirement(**args)
+        after = replace(target, stamp=24, ingress=replace(target.ingress, acked=4000),
+                        dial=replace(target.dial, received=4500))
+        flow.marked_retirement(**dict(args, prior_survivor=next_frame, survivor=after))
+        for stopped in (replace(after, ingress=target.ingress), replace(after, dial=target.dial),
+                        replace(target, stamp=24)):
+            with self.subTest(stopped=stopped), self.assertRaisesRegex(ValueError, "no_survivor_progress"):
+                flow.marked_retirement(**dict(args, prior_survivor=next_frame, survivor=stopped))
+        # The original strict check must still reject an unexplained loss.
+        with self.assertRaisesRegex(ValueError, "unaccounted_activity"):
+            flow.marked_checkpoint((1, 2), (5, 4), remaining, args["first"], args["overlap"])
+        for change in (dict(first=[second]), dict(overlap=[old]), dict(prior=remaining),
+                       dict(completed_at=None), dict(completed_at=21), dict(completed_at=23),
+                       dict(completed_at=22.0), dict(prior_survivor=next_frame),
+                       dict(prior_survivor=replace(next_frame, dial=replace(next_frame.dial, received=4600)),
+                            survivor=after),
+                       dict(overlap=[replace(old, stamp=21), target]),
+                       dict(overlap=[replace(old, stamp=20.0), target]),
+                       dict(overlap=[old, replace(target, ingress=replace(target.ingress, received=200.0))]),
+                       dict(completed=b), dict(completed=replace(self.binding, task="unknown")),
+                       dict(held=retired), dict(held=remaining | retired), dict(held=frozenset()),
+                       dict(held=remaining | {("8", *self.binding.dial)}),
+                       dict(held=remaining | {("19", ("127.0.0.1", 5002), self.edge)}),
+                       dict(callers=set()), dict(callers={self.binding.ingress, b.ingress}),
+                       dict(current=(6, 5)), dict(current=(5, 5)), dict(current=(5, 4.0))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                flow.marked_retirement(**dict(args, **change))
+        for change in (dict(generation=(501, 1001)), dict(binding=self.binding), dict(stamp=21),
+                       dict(opens=6), dict(opens=5.0), dict(dial=replace(target.dial, cookie=40)),
+                       dict(ingress=replace(target.ingress, inode=7)),
+                       dict(ingress=replace(target.ingress, acked=2)),
+                       dict(dial=replace(target.dial, received=2)),
+                       dict(dial=replace(target.dial, received=2**64))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                flow.marked_retirement(**dict(args, survivor=replace(next_frame, **change)))
+
 
 if __name__ == "__main__":
     unittest.main()
