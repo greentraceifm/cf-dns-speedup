@@ -4,9 +4,6 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_OS:-} == Linux && $# == 1 ]]
 lab=$1
 image=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
-peer=
-client=
-counter=
 cleanup() {
     local id failed=0
     for id in "$counter" "$client" "$peer"; do
@@ -17,7 +14,6 @@ cleanup() {
     done
     return "$failed"
 }
-trap cleanup EXIT
 cc -O2 -Wall -Wextra -Werror -static tests/test-cfip-link-count.c -o "$lab/link-count"
 mkdir -p "$lab/marked/curl"
 cp "$lab/xray" "$lab/cfip-diag-v2" tools/cfip_flow_v2.py lib/cfip-direct-v1.jq \
@@ -27,13 +23,6 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=cfip.test \
     -addext 'subjectAltName=DNS:cfip.test,DNS:object.route.test' \
     -out "$lab/marked/cert.pem" -keyout "$lab/key.pem" 2>/dev/null
 chmod 0444 "$lab/key.pem"
-base=(--detach --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
-      --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m' --memory 256m --pids-limit 96
-      --mount "type=bind,src=$lab/marked,dst=/lab,readonly")
-peer=$(docker run "${base[@]}" --user 65534:65534 \
-    --mount "type=bind,src=$lab/key.pem,dst=/key.pem,readonly" "$image" sleep 120)
-client=$(docker run "${base[@]}" --cap-add NET_ADMIN \
-    --mount "type=bind,src=$lab/curl,dst=/lab/curl,readonly" "$image" sleep 120)
 isolated_pid() {
     local pid target host
     pid=$(docker inspect -f '{{if eq .HostConfig.NetworkMode "none"}}{{.State.Pid}}{{end}}' "$1")
@@ -43,11 +32,31 @@ isolated_pid() {
     [[ -n $target && -n $host && $target != "$host" ]] || return 1
     printf '%s' "$pid"
 }
+base=(--detach --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+      --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m' --memory 256m --pids-limit 96
+      --mount "type=bind,src=$lab/marked,dst=/lab,readonly")
+for topology in direct bridge; do
+peer=
+client=
+counter=
+trap cleanup EXIT
+peer=$(docker run "${base[@]}" --user 65534:65534 \
+    --mount "type=bind,src=$lab/key.pem,dst=/key.pem,readonly" "$image" sleep 120)
+client=$(docker run "${base[@]}" --cap-add NET_ADMIN \
+    --mount "type=bind,src=$lab/curl,dst=/lab/curl,readonly" "$image" sleep 120)
 a=$(isolated_pid "$client")
 b=$(isolated_pid "$peer")
 [[ $a != "$b" ]]
 sudo nsenter -t "$a" -n ip link add cfip0 type veth peer name cfip1
 sudo nsenter -t "$a" -n ip link set cfip1 netns "$b"
+if [[ $topology == bridge ]]; then
+    sudo nsenter -t "$a" -n ip link set cfip0 name cfipport
+    sudo nsenter -t "$a" -n ip link add cfip0 type bridge
+    sudo nsenter -t "$a" -n ip link set cfipport master cfip0
+    sudo nsenter -t "$a" -n ip link set cfipport up
+    sudo nsenter -t "$a" -n ip -j link show master cfip0 |
+        jq -e 'map(.ifname) == ["cfipport"]' >/dev/null
+fi
 sudo nsenter -t "$a" -n ip addr add 192.0.2.1/30 dev cfip0
 sudo nsenter -t "$b" -n ip addr add 192.0.2.2/30 dev cfip1
 sudo nsenter -t "$a" -n ip link set cfip0 up
@@ -55,7 +64,7 @@ sudo nsenter -t "$b" -n ip link set cfip1 up
 # Only the disposable counter gets NET_RAW. No Xray binary, key or host network.
 counter=$(docker run --detach --network "container:$client" --cap-drop ALL --cap-add NET_RAW \
     --read-only --security-opt no-new-privileges --memory 32m --pids-limit 4 \
-    --mount "type=bind,src=$lab/link-count,dst=/link-count,readonly" "$image" /link-count)
+    --mount "type=bind,src=$lab/link-count,dst=/link-count,readonly" "$image" /link-count "$topology")
 for _ in {1..30}; do
     if [[ $(docker logs "$counter") == READY ]]; then break; fi
     sleep .1
@@ -68,7 +77,7 @@ for _ in {1..100}; do
     sleep .1
 done
 grep -qx READY "$lab/peer"
-timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client >"$lab/client"
+timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client "$topology" >"$lab/client"
 [[ $(timeout 5 docker wait "$counter") == 0 ]]
 timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
@@ -90,9 +99,11 @@ awk '
 ' "$lab/peer" "$lab/client"
 cleanup
 trap - EXIT
+echo "LAB_OK topology=$topology peer_matches=5 port_flows=3 production_pairs=0 cleanup=ok"
 echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK device_witness matched_flows=3 wrong_device_bytes=0 wrong_port_bytes=0 peer_matches=3 production_pairs=0 cleanup=ok'
 echo 'LAB_OK link_counts matched_flows=3 same_peer_background=2 paused_delta=0 caps_dropped=1 raw_send_denied=1 wrong_device=0 wrong_port=0 drops=0 payload_copied=0 production_pairs=0 cleanup=ok'
 echo 'LAB_OK post_binding_open independent_ends=2 active_delta=1 passive_delta=1 stale_pair_rejected=1 midpoint=ok peer_matches=1 production_pairs=0 cleanup=ok'
+done

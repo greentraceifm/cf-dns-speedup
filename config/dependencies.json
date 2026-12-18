@@ -2,7 +2,7 @@
   "schema": 1,
   "python_min": [3, 10],
   "ci_link_counter": {
-    "scope": "Disconnected two-node veth fixture only",
+    "scope": "Disconnected two-node veth fixtures only, direct and single-port Linux bridge",
     "program": "tests/test-cfip-link-count.c",
     "requires": ["x86_64 Linux", "static libc", "AF_UNIX SOCK_SEQPACKET", "AF_PACKET SOCK_DGRAM", "SO_ATTACH_FILTER", "SO_LOCK_FILTER", "PACKET_STATISTICS", "capset", "seccomp filter"],
     "capabilities": ["NET_RAW for inactive descriptor setup only, drop before accepting tasks"]

@@ -26,6 +26,16 @@ IDENTITY = str(uuid.uuid5(uuid.NAMESPACE_DNS, "cfip.fixture.invalid"))
 WIRE = dict(method="ws", wsSettings=dict(host=lab.WS_HOST, path=lab.WS_PATH), security="tls")
 
 
+def check_interfaces(role: str, topology: str) -> dict[str, int]:
+    expected = {("peer", "direct"): {"lo", "cfip1"},
+                ("client", "direct"): {"lo", "cfip0"},
+                ("client", "bridge"): {"lo", "cfip0", "cfipport"}}[role, topology]
+    interfaces = {name: index for index, name in socket.if_nameindex()}
+    if interfaces.keys() != expected:
+        raise lab.EvidenceError("unexpected network layout")
+    return interfaces
+
+
 def nft(*args: str, rules: str = "") -> bytes:
     loader = "/lab/curl/ld-linux-x86-64.so.2"
     return subprocess.run([loader, "--library-path", "/lab/curl", "/lab/curl/nft", *args],
@@ -34,9 +44,11 @@ def nft(*args: str, rules: str = "") -> bytes:
 
 class DeviceWitness:
     """Counters only, inside the disposable client's disconnected network namespace."""
-    def __init__(self, stack: contextlib.ExitStack):
+    def __init__(self, stack: contextlib.ExitStack, topology: str):
         self.stack = stack
-        self.index = socket.if_nametoindex("cfip0")
+        self.topology = topology
+        self.interfaces = check_interfaces("client", topology)
+        self.index = self.interfaces["cfip0"]
         self.samples: list[flow.DeviceSample] = []
         self.counter = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
         self.counter.settimeout(3)
@@ -45,7 +57,7 @@ class DeviceWitness:
     def begin(self, frame: flow.Frame) -> None:
         (addr, port), peer_addr = frame.binding.dial
         if (self.samples or addr != CLIENT or peer_addr != EDGE or type(port) is not int
-                or not 0 < port < 65536 or {n for _, n in socket.if_nameindex()} != {"lo", "cfip0"}):
+                or not 0 < port < 65536 or check_interfaces("client", self.topology) != self.interfaces):
             raise lab.EvidenceError("unexpected device scope")
         remote, target = EDGE
         self.counter.connect(b"\0cfip.lab.count.v1")
@@ -76,6 +88,8 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
         return struct.unpack("!4I", self.counter.recv(17))
 
     def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
+        if check_interfaces("client", self.topology) != self.interfaces:
+            raise lab.EvidenceError("interface changed")
         self.counts.append(self.link_sample(closed))
         items = json.loads(nft("-j", "list", "table", "netdev", "cfip_lab"))["nftables"]
         counters = {}
@@ -161,7 +175,7 @@ def peer(stack) -> None:
             print(receipt(request, (arrival.upstream_source, EDGE)))
 
 
-def client() -> None:
+def client(topology: str) -> None:
     lab.verify_wss_listener(EDGE[0], CERT)
     tls = dict(serverName="cfip.test", alpn=["http/1.1"], disableSystemRoot=True,
                certificates=[dict(usage="verify", certificateFile=CERT)])
@@ -174,12 +188,12 @@ def client() -> None:
                                    edge=EDGE[0], mark=MARK)
     for config, password in zip(profiles, (None, secret)):
         with contextlib.ExitStack() as stack:
-            exercise(stack, config, password)
+            exercise(stack, config, password, topology)
     for race in (True, False):
         with contextlib.ExitStack() as stack:
             shared(stack, profiles[0], race)
     with contextlib.ExitStack() as stack:
-        ambient(stack, profiles[0])
+        ambient(stack, profiles[0], topology)
 
 
 def snapshot(pid: int) -> flow.Ambient:
@@ -212,7 +226,7 @@ def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Soc
     return extra
 
 
-def ambient(stack, config: dict) -> None:
+def ambient(stack, config: dict, topology: str) -> None:
     """Observe only after two unknown same-edge transfers have started."""
     port = config["inbounds"][0]["port"]
     pid = start(stack, config, (lab.LOOPBACK, port))
@@ -282,7 +296,7 @@ def ambient(stack, config: dict) -> None:
                 raise lab.EvidenceError("background disappeared")
             frames = []
             extra = {}
-            device = DeviceWitness(stack)
+            device = DeviceWitness(stack, topology)
             task, session = uuid.uuid4().hex, uuid.uuid4().hex
 
             def inspect(ingress):
@@ -458,13 +472,13 @@ def shared(stack, config: dict, race: bool) -> None:
         print(receipt(request, initial.binding.dial))
 
 
-def exercise(stack, config: dict, password: str | None) -> None:
+def exercise(stack, config: dict, password: str | None, topology: str) -> None:
     port = config["inbounds"][0]["port"]
     pid = start(stack, config, (lab.LOOPBACK, port))
     profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
     generation = lab.tcp_stamp(pid).generation
     frames = []
-    device = DeviceWitness(stack)
+    device = DeviceWitness(stack, topology)
 
     def check(ingress: flow.Connection) -> bool:
         dial = flow.private_dial(ingress, EDGE, lab.owned_tcp(pid))
@@ -498,13 +512,12 @@ def exercise(stack, config: dict, password: str | None) -> None:
 
 
 if __name__ == "__main__":
-    role, = sys.argv[1:]
-    iface = {"peer": "cfip1", "client": "cfip0"}[role]
-    if ({name for _, name in socket.if_nameindex()} != {"lo", iface}
-            or hashlib.sha256(lab.XRAY.read_bytes()).hexdigest() != lab.XRAY_SHA):
+    role, topology = ("peer", "direct") if sys.argv[1:] == ["peer"] else sys.argv[1:]
+    check_interfaces(role, topology)
+    if hashlib.sha256(lab.XRAY.read_bytes()).hexdigest() != lab.XRAY_SHA:
         raise SystemExit("unexpected topology or binary")
     if role == "peer":
         with contextlib.ExitStack() as resources:
             peer(resources)
     else:
-        client()
+        client(topology)

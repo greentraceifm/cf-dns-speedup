@@ -130,12 +130,19 @@ static int measure(int control, unsigned int iface, unsigned int loop, const int
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     alarm(70);
-    unsigned int iface = if_nametoindex("cfip0"), loop = if_nametoindex("lo");
+    if (argc != 2 || (strcmp(argv[1], "direct") && strcmp(argv[1], "bridge"))) return 1;
+    int bridge = !strcmp(argv[1], "bridge");
+    /* In the bridge fixture nft measures the master, this observer the only port. */
+    unsigned int master = if_nametoindex("cfip0"), loop = if_nametoindex("lo");
+    unsigned int iface = bridge ? if_nametoindex("cfipport") : master;
     struct if_nameindex *list = if_nameindex();
-    if (!iface || !loop || !list || !list[0].if_index || !list[1].if_index || list[2].if_index) return 1;
+    if (!iface || !master || !loop || !list || (bridge && iface == master)) return 1;
+    unsigned int count = 0;
+    while (list[count].if_index) count++;
+    if (count != (bridge ? 3U : 2U)) return 1;
     if_freenameindex(list);
     const char name[] = "\0cfip.lab.count.v1";
     struct sockaddr_un addr = {.sun_family = AF_UNIX};

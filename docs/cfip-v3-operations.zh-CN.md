@@ -2,6 +2,8 @@
 
 ## V3.4 只读路径复核
 
+047 在每份 Linux 日志中分别核对 `topology=direct` 和 `topology=bridge`，每组应有五个对端匹配、三个接口计数样本、六项实验和清理回执。两组均需 `production_pairs=0`。一组缺失时禁止采用另一组代替。回退到 046 的直连实验即可，无生产操作。
+
 046 要求 `link_counts` 同时出现 `same_peer_background=2 paused_delta=0 caps_dropped=1 raw_send_denied=1`。计数上限和零丢包要求在每次内核统计读取时核验。任一值缺失时检查计数进程退出码和断网拓扑，不能跳过控制项。回退时将 045、046 的实验改动一起撤回。
 
 045 的 `link_counts` 仅在 Linux CI 的 `test-cfip-marked-route.sh` 内执行。在两个 Linux 日志中检查普通入口、受限入口、同址背景流三个场景均完成，错端口、错设备及观察丢包均为零，保留原有 `device_witness` 和接收端核验。清理顺序为独立计数容器、客户端、接收端。回退时整体撤回本次实验改动。VM36 无需安装或启动该程序。
