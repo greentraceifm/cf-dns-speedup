@@ -76,10 +76,51 @@ compare_samples() {
     done
 }
 
+local_tuple() {
+    # Match both directions on VM36 only. No claim about NAT at a later hop.
+    timeout 2 awk -v local_ip="$src" -v local_port="$port" -v remote_ip="$active" '
+      function count_of(v,key,    n) {
+        if (index(v,key "=")!=1) return -1
+        n=substr(v,length(key)+2)
+        if (n !~ /^[1-9][0-9]*$/ || length(n)>15) return -1
+        return n+0
+      }
+      $1=="ipv4" && $3=="tcp" && $7=="src=" local_ip && $8=="dst=" remote_ip &&
+      $9=="sport=" local_port && $10=="dport=443" {
+        seen++
+        if ($2!="2" || $4!="6" || $6!="ESTABLISHED" ||
+            $13!="src=" remote_ip || $14!="dst=" local_ip ||
+            $15!="sport=443" || $16!="dport=" local_port || $19!="[ASSURED]") bad=1
+        for (i=20;i<=NF;i++) {
+          if ($i ~ /^zone=/ && $i!="zone=0") bad=1
+          if ($i ~ /^(src|dst|sport|dport|packets|bytes)=/ || $i ~ /OFFLOAD/) bad=1
+        }
+        for (i=11;i<=17;i+=6) {
+          packets[i]=count_of($i,"packets")
+          bytes[i]=count_of($(i+1),"bytes")
+          if (packets[i]<1 || bytes[i]<packets[i]) bad=1
+        }
+      }
+      END {
+        if (seen!=1 || bad) exit 1
+        printf "%.0f %.0f %.0f %.0f\n",packets[11],bytes[11],packets[17],bytes[17]
+      }'
+}
+
+compare_tuples() {
+    local a b c d e f g h
+    local field='[1-9][0-9]{0,14}'
+    local row="^$field $field $field $field$"
+    [[ $1 =~ $row && $2 =~ $row ]] || return 1
+    read -r a b c d <<<"$1" || return 1
+    read -r e f g h <<<"$2" || return 1
+    (( e >= a && f >= b && g >= c && h >= d ))
+}
+
 audit_socket() {
     local config=/tmp/etc/passwall/acl/default/global.json
     local active=$1 edge=$2 profile=$3 binary=$4
-    local mark pid generation selected fd inode ip hex src port first last
+    local mark pid generation selected fd inode ip hex src port first last before after
     check_file "$config" "$profile" || return 1
     mark=$(jq -er '.outbounds[0].streamSettings.sockopt.mark |
         select(type=="number" and .>0 and .<=4294967295 and .==floor)' "$config") || return 1
@@ -95,7 +136,14 @@ audit_socket() {
     printf -v src '%d.%d.%d.%d' "0x${ip:6:2}" "0x${ip:4:2}" "0x${ip:2:2}" "0x${ip:0:2}"
     port=$((16#$hex))
     first=$(sample_socket) || return $?
+    if [[ $mode == local_tuple ]]; then
+        before=$(local_tuple </proc/net/nf_conntrack) || return 1
+    fi
     sleep 1 || return 1
+    if [[ $mode == local_tuple ]]; then
+        after=$(local_tuple </proc/net/nf_conntrack) || return 1
+        compare_tuples "$before" "$after" || return 1
+    fi
     last=$(sample_socket) || return $?
     check_file "$config" "$profile" || return 1
     check_file "/proc/$pid/exe" "$binary" || return 1
@@ -108,12 +156,13 @@ cleanup_socket_audit() {
 }
 
 run_socket_audit() {
-    local rc=0
+    local rc=0 mode=${6:-socket}
+    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && $mode == local_tuple ) ]]
     [[ $(uname -m) == x86_64 && $(uname -r) == 6.12.94 ]]
     local artifact=aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3
     [[ $1 == "$artifact" ]]
     shift
-    [[ -d /tmp && ! -L /tmp && $# == 4 ]]
+    [[ -d /tmp && ! -L /tmp ]]
     awk '$2=="/tmp" && $3=="tmpfs" && $4!~/(^|,)noexec(,|$)/ {ok++} END{exit ok!=1}' /proc/mounts
     work=$(mktemp -d /tmp/cfip-kdiag.XXXXXXXX)
     trap 'cleanup_socket_audit' EXIT
@@ -121,11 +170,11 @@ run_socket_audit() {
     base64 -d | gunzip >"$work/diag"
     check_file "$work/diag" "$artifact"
     chmod 0500 "$work/diag"
-    audit_socket "$@" || rc=$?
+    audit_socket "$1" "$2" "$3" "$4" || rc=$?
     cleanup_socket_audit || exit 1
     trap - EXIT HUP INT TERM
     case $rc in
-        0) echo SOCKET_OBSERVED ;;
+        0) if [[ $mode == local_tuple ]]; then echo LOCAL_TUPLE_OBSERVED; else echo SOCKET_OBSERVED; fi ;;
         8) echo MARK_ABSENT ;;
         9) echo MARK_MISMATCH ;;
         *) echo INCONCLUSIVE ;;

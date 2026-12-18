@@ -2,6 +2,8 @@
 
 ## V3.4 只读路径复核
 
+048 以 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-local-tuple` 单次核对现有连接。沿用 042 的制品摘要、受保护时段和清理要求。额外读取两次 VM36 本机连接跟踪表，须具备双向计数。仅 `LOCAL_TUPLE_OBSERVED` 表示观察到对称记录。`INCONCLUSIVE` 无法判断具体原因，不得据此断言存在地址转换。旧 `--observe-socket` 的 `local_reverse_tuple_matched` 为空。退回 047 时同步还原驱动和 Shell 文件。该选项不接入轮测或资格账本。
+
 047 在每份 Linux 日志中分别核对 `topology=direct` 和 `topology=bridge`，每组应有五个对端匹配、三个接口计数样本、六项实验和清理回执。两组均需 `production_pairs=0`。一组缺失时禁止采用另一组代替。回退到 046 的直连实验即可，无生产操作。
 
 046 要求 `link_counts` 同时出现 `same_peer_background=2 paused_delta=0 caps_dropped=1 raw_send_denied=1`。计数上限和零丢包要求在每次内核统计读取时核验。任一值缺失时检查计数进程退出码和断网拓扑，不能跳过控制项。回退时将 045、046 的实验改动一起撤回。

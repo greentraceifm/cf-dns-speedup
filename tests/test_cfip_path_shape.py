@@ -110,6 +110,23 @@ class PathShape(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "protected window"):
                 shape.audit(PIN, observe_socket=True)
 
+    def test_tuple_receipt_cannot_be_substituted_or_promoted(self):
+        reader = self.mocks["_read_bytes"]
+        image = b"test"
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
+            for raw, observed in ((b"LOCAL_TUPLE_OBSERVED\n", True), (b"INCONCLUSIVE\n", False)):
+                reader.side_effect = [b"SAME\n"+reply(FLAGS), image, raw]
+                result = shape.audit(PIN, observe_local_tuple=True)
+                self.assertIn(b" local_tuple", reader.call_args.kwargs["payload"])
+                check = result["socket_capability"]
+                self.assertIs(check["local_reverse_tuple_matched"], observed)
+                self.assertFalse(check["request_binding_verified"] or check["egress_verified"]
+                                 or result["production_samples"] or result["apply"] or result["production_authorized"])
+            for flag, raw in ((False, b"LOCAL_TUPLE_OBSERVED\n"), (True, b"SOCKET_OBSERVED\n")):
+                reader.side_effect = [raw]
+                with self.assertRaisesRegex(ValueError, "socket receipt"):
+                    shape.socket_capability(SLOTS["auto"], CURRENT, image, local_tuple=flag)
+
     def test_shared_diagnostic_never_qualifies_or_exports_connections(self):
         header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
         for counts in (b"53 39 0\n51 37 2\n", b"0 0 0\n0 0 0\n"):
@@ -193,6 +210,25 @@ class SocketAudit(unittest.TestCase):
         for cookie in ("0", "18446744073709551615", "18446744073709551616", "99999999999999999999"):
             row = f"17 {cookie} 1 1"
             self.assertNotEqual(self.shell(f"compare_samples 17 '{row}' '{row}'").returncode, 0)
+
+    def test_local_reverse_tuple_is_unique_and_exact(self):
+        program = "PATH=/usr/bin:$PATH\nsrc=192.0.2.1 port=8000 active=192.0.2.2 local_tuple"
+        row = LocalAccounting().frame().splitlines()[-1] + "\n"
+        unrelated = row.replace("8000", "8001")
+        good = self.shell(program, unrelated + row)
+        self.assertEqual((good.returncode, good.stdout), (0, "1 10 2 20\n"), good.stderr)
+        for data in ("", unrelated, row+row, row.replace("dst=192.0.2.1", "dst=192.0.2.3"),
+                     row.replace("src=192.0.2.2", "src=192.0.2.3"), row.replace("zone=0", "zone=1"),
+                     row.replace("dport=8000", "dport=8123"), row.replace("sport=443", "sport=444"),
+                     row.replace("ESTABLISHED", "TIME_WAIT"), row.replace("[ASSURED]", "[OFFLOAD]"),
+                     row.replace("bytes=20", "bytes=0"), row.replace("packets=1", "packets=+1"),
+                     row.replace("bytes=20", "bytes=1000000000000000")):
+            bad = self.shell(program, data)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+        self.assertEqual(self.shell("compare_tuples '2 20 3 30' '2 20 4 40'").returncode, 0)
+        for bad in ("1 20 4 40", "2 19 4 40", "2 20 2 40", "2 20 3 29", "2 20 3", "2 20 3 30 extra"):
+            self.assertNotEqual(self.shell(f"compare_tuples '2 20 3 30' '{bad}'").returncode, 0)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux staging and signal traps")
     def test_private_staging_cleanup_on_error_signal_and_success(self):

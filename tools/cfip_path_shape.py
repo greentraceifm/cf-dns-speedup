@@ -220,27 +220,31 @@ cat "$work/diag"
     return image
 
 
-def socket_capability(active: str, current: dict, image: bytes) -> dict:
+def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: bool = False) -> dict:
     address = rotation.source.project_ip(active)
     if (str(address) != active or not review.q.calibration.valid_environment(current)
             or rotation.inv.digest(image) != DIAG_ARTIFACT):
         raise ValueError("socket parameters")
     edge = address.packed[::-1].hex().upper() + ":01BB"
     args = shlex.join([DIAG_ARTIFACT, active, edge, current["profile"], current["binary"]])
+    if local_tuple:
+        args += " local_tuple"
     program = SOCKET_AUDIT.read_text("ascii") + "\nrun_socket_audit " + args
     encoded = base64.encodebytes(gzip.compress(image, mtime=0))
     command = f"timeout 20 /bin/bash -c {shlex.quote(program)} 2>/dev/null <<'CFIP_IMAGE'\n"
     payload = command.encode("ascii") + encoded + b"CFIP_IMAGE\n"
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", payload=payload, timeout=35)
-    if raw not in (b"SOCKET_OBSERVED\n", b"MARK_ABSENT\n", b"MARK_MISMATCH\n", b"INCONCLUSIVE\n"):
+    expected = b"LOCAL_TUPLE_OBSERVED\n" if local_tuple else b"SOCKET_OBSERVED\n"
+    if raw not in (expected, b"MARK_ABSENT\n", b"MARK_MISMATCH\n", b"INCONCLUSIVE\n"):
         raise ValueError("socket receipt")
     return dict(status=raw.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
-                cookie_and_mark_observed=raw == b"SOCKET_OBSERVED\n", cleanup_verified=True,
+                cookie_and_mark_observed=raw == expected, cleanup_verified=True,
+                local_reverse_tuple_matched=raw == expected if local_tuple else None,
                 request_binding_verified=False, egress_verified=False, production_samples=0)
 
 
 def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
-          observe_socket: bool = False) -> dict:
+          observe_socket: bool = False, observe_local_tuple: bool = False) -> dict:
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
     _, stamp, slots = rotation.preflight()
@@ -252,13 +256,14 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
     comparison = inspect_profile(source, current["profile"], slots["auto"])
     if observe_shared or observe_accounting:
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
-    if observe_socket:
+    if observe_socket or observe_local_tuple:
         image = diag_artifact()
         now = int(time.time())
         if (not stamp <= now <= stamp+120 or any(rotation.schedule.protected_time(t)
                 or rotation.schedule.windows_task(t) for t in range(now-350, now+121))):
             raise ValueError("protected window")
-        comparison["socket_capability"] = socket_capability(slots["auto"], current, image)
+        comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
+                                                             local_tuple=observe_local_tuple)
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -282,10 +287,13 @@ if __name__ == "__main__":
                         help="Compare Xray sockets with VM36 conntrack counters locally, returning counts only")
     parser.add_argument("--observe-socket", action="store_true",
                         help="Temporarily stage the pinned diagnostic for one existing VM36 socket")
+    parser.add_argument("--observe-local-tuple", action="store_true",
+                        help="Bracket two VM36 reverse-tuple checks with the same pinned socket observation")
     args = parser.parse_args()
     try:
         result = audit(args.environment_pin, observe_shared=args.observe_shared,
-                       observe_accounting=args.observe_accounting, observe_socket=args.observe_socket)
+                       observe_accounting=args.observe_accounting, observe_socket=args.observe_socket,
+                       observe_local_tuple=args.observe_local_tuple)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
         raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
     print(json.dumps(result, sort_keys=True))
