@@ -70,7 +70,8 @@ def handshake(reader: BinaryIO, writer: BinaryIO) -> bool:
 def observe(reader: BinaryIO, writer: BinaryIO) -> bytes:
     first = reader.readline(80)
     if first != b"TLS_READY\n":
-        if first not in (b"INCONCLUSIVE\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n",
+        if first not in (b"INCONCLUSIVE\n", b"TLS_CODEC_UNAVAILABLE\n",
+                         b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n",
                          b"PRECONNECT_UNSTABLE\n", b"CONNECT_UNCONFIRMED\n"):
             raise ValueError("unexpected start")
         return first

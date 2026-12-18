@@ -16,8 +16,8 @@ ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 DIAG = FILTER.with_name("cfip-diag-v2.c")
 SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
-SOCKET_AUDIT_SHA = "bb55346c56e9883ad0327a38bddb127ac25fcc003faa7593b7b4ad70f1a20aed"
-TLS_CHECK_SHA = "ffbd22a632d04da219359a84d8af07ee60f313cf233964edaa245502fd8ab243"
+SOCKET_AUDIT_SHA = "da8e669703187c89fe747e8ce450f232ca791edac6e74dd73a5f324da486904c"
+TLS_CHECK_SHA = "4687532e5f57d3b644fa817aa7b219ad9a10f0b8830917f09d6e260763456b52"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
 EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
@@ -298,14 +298,15 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
         marker = b"TLS_CLIENT_VERIFIED "
         observed = raw.startswith(marker)
         status = raw.removeprefix(marker)
+        not_staged = (b"TLS_CODEC_UNAVAILABLE\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n")
         allowed = ((b"LOCAL_TLS_DELTA_OBSERVED\n", b"OUTBOUND_DELTA_AMBIGUOUS\n",
                     b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n") if observed else
-                   (b"TLS_UNCONFIRMED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n", b"INCONCLUSIVE\n",
-                    b"PRECONNECT_UNSTABLE\n", b"CONNECT_UNCONFIRMED\n"))
+                   (*not_staged, b"TLS_UNCONFIRMED\n", b"INCONCLUSIVE\n", b"PRECONNECT_UNSTABLE\n",
+                    b"CONNECT_UNCONFIRMED\n"))
         if status not in allowed:
             raise ValueError("TLS receipt")
         return dict(status=status.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
-                    cleanup_verified=status not in (b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n"),
+                    cleanup_verified=status not in not_staged,
                     client_tls_verified=observed, peer_acceptance_verified=False,
                     local_connect_delta=status == b"LOCAL_TLS_DELTA_OBSERVED\n",
                     http_scope="inner_target", http_requested=False, request_binding_verified=False,

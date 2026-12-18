@@ -228,13 +228,18 @@ class PathShape(unittest.TestCase):
         with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
             for mark, status in ((True, b"LOCAL_TLS_DELTA_OBSERVED"), (True, b"OPEN_COUNT_AMBIGUOUS"),
                                  (True, b"OUTBOUND_DELTA_AMBIGUOUS"), (False, b"TLS_UNCONFIRMED"),
-                                 (True, b"OUTBOUND_TUPLE_UNCONFIRMED"),
+                                 (True, b"OUTBOUND_TUPLE_UNCONFIRMED"), (False, b"TLS_CODEC_UNAVAILABLE"),
                                  (False, b"INGRESS_LOCK_UNAVAILABLE"), (False, b"HEALTH_WINDOW_UNAVAILABLE")):
                 raw = (b"TLS_CLIENT_VERIFIED " if mark else b"") + status + b"\n"
                 reader.side_effect = [b"SAME\n"+reply(FLAGS), image, raw]
                 report = shape.audit(PIN, observe_tls=True)
                 check = report["socket_capability"]
                 self.assertEqual(check["client_tls_verified"], mark)
+                if status == b"TLS_CODEC_UNAVAILABLE":
+                    self.assertFalse(check["cleanup_verified"])
+                    writer = io.BytesIO()
+                    self.assertEqual(tls.observe(io.BytesIO(raw), writer), raw)
+                    self.assertEqual(writer.getvalue(), b"")
                 self.assertFalse(check["peer_acceptance_verified"])
                 self.assertEqual(check["local_connect_delta"], status == b"LOCAL_TLS_DELTA_OBSERVED")
                 self.assertEqual(check["http_scope"], "inner_target")
@@ -245,6 +250,7 @@ class PathShape(unittest.TestCase):
                 self.assertEqual(payload.count(b"3<&0"), 1)
                 self.assertIn(shape.rotation.inv.digest(payload), reader.call_args.args[0])
             for raw in (b"LOCAL_TLS_DELTA_OBSERVED\n", b"TLS_CLIENT_VERIFIED TLS_UNCONFIRMED\n",
+                        b"TLS_CLIENT_VERIFIED TLS_CODEC_UNAVAILABLE\n",
                         b"TLS_HANDSHAKE_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n",
                         b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"TLS_UNCONFIRMED\nextra\n"):
                 reader.side_effect = [raw]
@@ -512,7 +518,34 @@ esac
         bash = shutil.which("bash") if sys.platform == "linux" else r"C:\Program Files\Git\bin\bash.exe"
         return subprocess.run([bash, "-c", 'source "$1" || exit 1\nshift\n' + program,
                                "socket-test", shape.SOCKET_AUDIT.as_posix()],
-                              text=True, input=data, timeout=10, capture_output=True)
+                              text=isinstance(data, str), input=data, timeout=10, capture_output=True)
+
+    def test_tls_flight_bounds_before_writing(self):
+        program = r"""
+tls_codec_check || exit 2
+client=1 tls_sent=0
+while IFS= read -r data; do
+    tls_flight "$data" || exit 3
+done
+printf '\n%s\n' "$tls_sent"
+"""
+        sizes = (6, 7, 70, 517, 1536, 2047, 2048)
+        lines = [base64.b64encode(b"a"*n) for n in sizes]
+        good = self.shell(program, b"\n".join(lines)+b"\n")
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(good.stdout, b"a"*sum(sizes)+f"\n{sum(sizes)}\n".encode("ascii"))
+        for bad in (b"", b"YWFhYWE=", b"YWFhYWFh\r", b"YWFhYWFh!", b"YWFhYWFhYQ", b"YWFhYWFhYR==",
+                    b"YWFh=WFh", b"YWFh YWF", b"A"*2732, b"A"*2736):
+            result = self.shell(program, bad+b"\n")
+            self.assertEqual((result.returncode, result.stdout), (3, b""), bad[:12])
+
+    def test_tls_codec_failure_stops_before_lock_and_staging(self):
+        result = self.shell(r"""
+uname() { if [[ $1 == -m ]]; then echo x86_64; else echo 6.12.94; fi; }
+base64() { return 1; }
+lock_ingress() { echo unexpected; return 1; }
+run_socket_audit """ + shape.DIAG_ARTIFACT + " a b c d tls")
+        self.assertEqual((result.returncode, result.stdout), (0, "TLS_CODEC_UNAVAILABLE\n"), result.stderr)
 
     def test_same_inode_and_cookie_with_monotonic_counters(self):
         for row in ("17 18446744073709551614 51 500", "17 18446744073709551614 50 400"):

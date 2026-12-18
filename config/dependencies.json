@@ -14,8 +14,8 @@
     "ingress_only": ["bash with /dev/tcp", "flock", "existing CFIP locks and health monitor", "IPv4 loopback SOCKS5 greeting"],
     "connect_only": ["ingress_only", "local_tuple_only", "dd", "sleep", "TCP open counters in /proc/net/snmp", "IPv4 and IPv6 TCP tables"],
     "tls_only": ["connect_only", "hexdump", "wc", "tr", "date +%s", "current VM36 health sample", "OpenClaw Python 3.10+ with SSL MemoryBIO, TLS 1.3, ALPN and Ubuntu CA bundle"],
-    "shell_sha256": "bb55346c56e9883ad0327a38bddb127ac25fcc003faa7593b7b4ad70f1a20aed",
-    "tls_client_sha256": "ffbd22a632d04da219359a84d8af07ee60f313cf233964edaa245502fd8ab243",
+    "shell_sha256": "da8e669703187c89fe747e8ce450f232ca791edac6e74dd73a5f324da486904c",
+    "tls_client_sha256": "4687532e5f57d3b644fa817aa7b219ad9a10f0b8830917f09d6e260763456b52",
     "requires": ["bash", "base64", "gunzip", "sha256sum", "chmod", "mktemp", "rm", "rmdir", "readlink", "awk", "timeout", "jq", "pidof", "inet_diag", "tcp_diag"],
     "source_sha256": "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb",
     "artifact_sha256": "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
