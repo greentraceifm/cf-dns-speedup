@@ -24,8 +24,11 @@ IDENTITY = str(uuid.uuid5(uuid.NAMESPACE_DNS, "cfip.fixture.invalid"))
 WIRE = dict(method="ws", wsSettings=dict(host=lab.WS_HOST, path=lab.WS_PATH), security="tls")
 
 
-def receipt(request: str, dial: flow.Connection) -> str:
-    return hashlib.sha256(json.dumps([request, dial]).encode("ascii")).hexdigest()
+def receipt(request: str, dial: flow.Connection | None) -> str:
+    # Background clients confirm only their own random response identifier.
+    key = hashlib.sha256(request.encode("ascii")).hexdigest()
+    proof = hashlib.sha256(json.dumps([request, dial]).encode("ascii")).hexdigest() if dial else "-"
+    return f"{key} {proof}"
 
 
 def start(stack, config: dict, address: flow.Endpoint) -> int:
@@ -64,17 +67,17 @@ def peer(stack) -> None:
     deadline = time.monotonic() + 60
     drained = Path("/tmp/client-verified")
     while not origin.handler_failed.is_set():
-        if drained.is_file() and len(origin.tls_outcomes) >= 6:
+        if drained.is_file() and len(origin.tls_outcomes) >= 10:
             break
         if time.monotonic() >= deadline:
             raise lab.EvidenceError("missing client verification or peer completion")
         time.sleep(.05)
     with origin.arrival_lock:
-        if (origin.handler_failed.is_set() or len(origin.arrivals) != 4 or len(origin.tls_outcomes) != 6
-                or len({src for src, _ in origin.tls_outcomes}) != 6
+        if (origin.handler_failed.is_set() or len(origin.arrivals) != 7 or len(origin.tls_outcomes) != 10
+                or len({src for src, _ in origin.tls_outcomes}) != 10
                 or {src for src, n in origin.tls_outcomes if n > 0}
                 != {a.upstream_source for _, a in origin.arrivals}
-                or sum(n == 0 for _, n in origin.tls_outcomes) != 2):
+                or sum(n == 0 for _, n in origin.tls_outcomes) != 3):
             raise lab.EvidenceError("missing independent peer receipts")
         for request, arrival in origin.arrivals:
             print(receipt(request, (arrival.upstream_source, EDGE)))
@@ -97,6 +100,125 @@ def client() -> None:
     for race in (True, False):
         with contextlib.ExitStack() as stack:
             shared(stack, profiles[0], race)
+    with contextlib.ExitStack() as stack:
+        ambient(stack, profiles[0])
+
+
+def snapshot(pid: int) -> flow.Ambient:
+    initial = lab.quiet_frame(pid)
+    sockets = {}
+    for inode, src, dst in initial.flows:
+        sock = flow.lookup((src, dst), required_mark=MARK if dst == EDGE else None)
+        if str(sock.inode) != inode or (src, dst) in sockets:
+            raise lab.EvidenceError("unstable ambient socket")
+        sockets[src, dst] = sock
+    if lab.quiet_frame(pid) != initial:
+        raise lab.EvidenceError("changed ambient snapshot")
+    stamp = initial.stamp
+    return flow.Ambient(stamp.generation, (stamp.active, stamp.passive), sockets)
+
+
+def ambient(stack, config: dict) -> None:
+    """Observe only after two unknown same-edge transfers have started."""
+    port = config["inbounds"][0]["port"]
+    pid = start(stack, config, (lab.LOOPBACK, port))
+    profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
+    gates = threading.Barrier(3, timeout=10)
+    move, finish = threading.Event(), threading.Event()
+
+    def hold(event):
+        gates.wait()
+        if not event.wait(12):
+            raise lab.EvidenceError("background gate timeout")
+
+    def fetch(before, first=None, middle=None):
+        return lab.download(port, PORT, lab.LOOPBACK, None, first_block=first, mid_body=middle,
+                            tls_context=ssl.create_default_context(cafile=CERT), before_get=before)
+
+    def background():
+        return fetch(lambda _: True, lambda _: hold(move), lambda: hold(finish))
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        background_tasks = [pool.submit(background) for _ in range(2)]
+        try:
+            gates.wait()
+            prior = snapshot(pid)
+            if len(prior.sockets) != 4:
+                raise lab.EvidenceError("missing background")
+
+            def reject_hidden(ingress):
+                # No surviving socket in either snapshot, but the namespace
+                # counters must still expose the extra connection.
+                with socket.socket() as listener:
+                    listener.bind((lab.LOOPBACK, 0))
+                    listener.listen(1)
+                    listener.settimeout(2)
+                    with socket.create_connection(listener.getsockname(), timeout=2):
+                        listener.accept()[0].close()
+                now = snapshot(pid)
+                if not prior.sockets.keys() <= now.sockets.keys() or len(now.sockets) != 6:
+                    raise lab.EvidenceError("hidden-open control changed topology")
+                try:
+                    flow.ambient_dial(prior, now, ingress, EDGE)
+                except ValueError as exc:
+                    if str(exc) == "unexpected_opens":
+                        return False
+                    raise
+                raise lab.EvidenceError("hidden open accepted")
+
+            if fetch(reject_hidden) is not None:
+                raise lab.EvidenceError("rejected handshake reached HTTP")
+            until = time.monotonic()+2
+            while (len(lab.owned_tcp(pid)) > 4 or lab.owned_tcp(pid, "08")) and time.monotonic() < until:
+                time.sleep(.01)
+            base = snapshot(pid)
+            if base.sockets.keys() != prior.sockets.keys():
+                raise lab.EvidenceError("background disappeared")
+            frames = []
+            task, session = uuid.uuid4().hex, uuid.uuid4().hex
+
+            def inspect(ingress):
+                current = snapshot(pid)
+                dial = flow.ambient_dial(base, current, ingress, EDGE)
+                if dial[0][0] != CLIENT or ingress not in lab.owned_tcp(os.getpid()):
+                    raise lab.EvidenceError("wrong caller or egress")
+                binding = flow.Binding(task, profile, session, base.generation, ingress, dial)
+                frame = flow.observe(binding, lab.tcp_stamp, required_mark=MARK)
+                for conn, observed in ((ingress[::-1], frame.ingress), (dial, frame.dial)):
+                    saved = current.sockets[conn]
+                    if (observed.inode, observed.cookie) != (saved.inode, saved.cookie):
+                        raise lab.EvidenceError("socket changed during observation")
+                if frame.opens != current.opens[0] or (frames and frames[0].binding != binding):
+                    raise lab.EvidenceError("changed probe")
+                frames.append(frame)
+                return current
+
+            def admit(ingress):
+                before = inspect(ingress)
+                move.set()
+                gates.wait()
+                after = inspect(ingress)
+                for conn in base.sockets:
+                    a, b = before.sockets[conn], after.sockets[conn]
+                    if (b.received <= a.received if conn[1] == EDGE else b.acked <= a.acked):
+                        raise lab.EvidenceError("background made no progress")
+                return True
+
+            request = fetch(admit, inspect)
+            final = lab.tcp_stamp(pid)
+            if (not request or len(frames) != 3 or final.generation != base.generation
+                    or (final.active, final.passive) != (base.opens[0]+2, base.opens[1]+1)):
+                raise lab.EvidenceError("unexpected activity during probe")
+            result = flow.verify(frames[0].binding, frames[-1].binding, frames, EDGE, http=200,
+                                 received=len(lab.OBJECT), digest=lab.OBJECT_SHA, expected=lab.OBJECT_SHA)
+            if result["status"] != "LAB_ONLY" or result["production_samples"] or result["apply"]:
+                raise lab.EvidenceError("invalid ambient observation")
+            print(receipt(request, frames[0].binding.dial))
+        finally:
+            move.set()
+            finish.set()
+        for job in background_tasks:
+            print(receipt(job.result(), None))
 
 
 def shared(stack, config: dict, race: bool) -> None:

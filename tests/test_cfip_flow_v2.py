@@ -64,6 +64,37 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flow.private_dial(self.binding.ingress, self.edge, snapshot)
 
+    def test_unpaired_background_does_not_bind_by_byte_count(self):
+        inbound = self.binding.ingress[::-1]
+        dial = self.binding.dial
+        entry = (inbound[0], ("127.0.0.1", 4002))
+        exit_ = (("127.0.0.1", 5002), self.edge)
+        old = {entry: flow.Socket(10, 55, 20, 40), exit_: flow.Socket(11, 56, 10, 50)}
+        base = flow.Ambient(self.first.generation, (4, 2), old)
+        sockets = {entry: replace(old[entry], acked=flow.BODY),
+                   exit_: replace(old[exit_], received=flow.BODY),
+                   inbound: self.first.ingress, dial: self.first.dial}
+        current = replace(base, sockets=sockets, opens=(6, 3))
+
+        def check(now=current):
+            return flow.ambient_dial(base, now, self.binding.ingress, self.edge)
+
+        self.assertEqual(check(), dial)
+        for mutation in (dict(generation=(501, 1001)), dict(opens=(7, 4)), dict(opens=(6, 4)),
+                         dict(opens=(5, 3)), dict(opens=(6, 3.0)),
+                         dict(sockets={**sockets, (("127.0.0.1", 5003), self.edge): flow.Socket(13, 99, 0, 0)})):
+            with self.assertRaises(ValueError):
+                check(replace(current, **mutation))
+        for conn in sockets:
+            with self.assertRaises(ValueError):
+                check(replace(current, sockets={k: v for k, v in sockets.items() if k != conn}))
+        for mutation in (dict(inode=12), dict(cookie=57), dict(cookie=0), dict(received=49),
+                         dict(inode=self.first.dial.inode), dict(acked=-1)):
+            with self.assertRaises(ValueError):
+                check(replace(current, sockets={**sockets, exit_: replace(old[exit_], **mutation)}))
+        with self.assertRaises(ValueError):
+            check(replace(current, sockets={**sockets, dial: replace(self.first.dial, cookie=55)}))
+
     @patch.object(flow.subprocess, "run")
     def test_exact_mark_required_in_same_reply(self, run):
         for bad in (False, True, 0, -1, 2**32, "17", 17.0):

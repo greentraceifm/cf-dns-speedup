@@ -60,11 +60,24 @@ grep -qx READY "$lab/peer"
 timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client >"$lab/client"
 timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
-[[ $(wc -l <"$lab/peer") == 5 && $(wc -l <"$lab/client") == 4 ]]
-[[ $(grep -Ec '^[0-9a-f]{64}$' "$lab/client") == 4 && $(sort -u "$lab/client" | wc -l) == 4 ]]
-tail -n +2 "$lab/peer" | sort >"$lab/peer-receipts"
-sort "$lab/client" | cmp -s - "$lab/peer-receipts"
+[[ $(wc -l <"$lab/peer") == 8 && $(wc -l <"$lab/client") == 7 ]]
+[[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/peer") == 7 ]]
+[[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/client") == 5 ]]
+[[ $(grep -Ec '^[0-9a-f]{64} -$' "$lab/client") == 2 ]]
+# Match by the independent request identifier, never by completion order.
+awk '
+    NR == FNR {
+        if (FNR == 1 && $0 == "READY") next
+        if ($1 in peer) exit 1
+        peer[$1] = $2
+        next
+    }
+    !($1 in peer) || ($2 != "-" && $2 != peer[$1]) { exit 1 }
+    { delete peer[$1] }
+    END { if (length(peer)) exit 1 }
+' "$lab/peer" "$lab/client"
 cleanup
 trap - EXIT
 echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
+echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'

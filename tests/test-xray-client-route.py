@@ -450,9 +450,9 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
-             tls_context=None, before_get=None, curl_cert=None):
+             tls_context=None, before_get=None, curl_cert=None, mid_body=None):
     if curl_cert:
-        if not tls_context or request is not None or not before_get or not first_block:
+        if not tls_context or request is not None or not before_get or not first_block or mid_body:
             raise EvidenceError("libcurl requires fixed HTTPS and both checkpoints")
         return curl_download(port, origin_port, password, curl_cert, before_get, first_block)
     with contextlib.ExitStack() as stack:
@@ -501,6 +501,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             part = read_exact(stream, min(len(CHUNK), len(OBJECT) - received))
             received += len(part)
             digest.update(part)
+            if mid_body and received == len(OBJECT)//2:
+                mid_body()
         if stream.read(1) or digest.hexdigest() != OBJECT_SHA:
             raise AssertionError("wrong body length or digest")
         return headers["X-Lab-Request"]

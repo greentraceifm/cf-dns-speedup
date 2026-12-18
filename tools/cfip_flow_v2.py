@@ -82,6 +82,45 @@ def private_dial(ingress: Connection, peer: Endpoint, sockets: set[Connection]) 
     return dial
 
 
+@dataclass(frozen=True)
+class Ambient:
+    """Unpaired sockets in the disconnected veth fixture, never request bindings."""
+    generation: tuple[int, int]
+    opens: tuple[int, int]
+    sockets: dict[Connection, Socket]
+
+
+def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: Endpoint) -> Connection:
+    """Identify one new handshake for a subsequent independent peer check.
+
+    This fixture has one listener, no multiplexing and a single remote edge.
+    An old socket may move bytes but cannot disappear or change identity.
+    Neither the counters nor the set difference alone prove attribution.
+    """
+    if (base.generation != current.generation or len(base.opens) != 2
+            or any(type(n) is not int or not 0 <= n < 2**64 for n in (*base.opens, *current.opens))
+            or current.opens != (base.opens[0]+2, base.opens[1]+1)):
+        raise ValueError("unexpected_opens")
+    old, now = base.sockets, current.sockets
+    if not old or not old.keys() <= now.keys():
+        raise ValueError("lost_baseline")
+    if (sum(src == ingress[1] for src, _ in old)*2 != len(old)
+            or any((src == ingress[1]) == (dst == peer) for src, dst in old)):
+        raise ValueError("unknown_background")
+    for attr in ("inode", "cookie"):
+        if len({getattr(s, attr) for s in now.values()}) != len(now):
+            raise ValueError("duplicate_identity")
+    for conn, sock in now.items():
+        if (any(type(n) is not int or not 0 <= n < 2**64 for n in vars(sock).values())
+                or not sock.inode or not 0 < sock.cookie < 2**64-1):
+            raise ValueError("invalid_socket")
+        prior = old.get(conn)
+        if prior and (prior.inode != sock.inode or prior.cookie != sock.cookie
+                      or prior.acked > sock.acked or prior.received > sock.received):
+            raise ValueError("background_changed")
+    return private_dial(ingress, peer, now.keys() - old.keys())
+
+
 def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
                       held: frozenset[tuple[str, Endpoint, Endpoint]],
                       first: list[Frame], latest: list[Frame]) -> None:
