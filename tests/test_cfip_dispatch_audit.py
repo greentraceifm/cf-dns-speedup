@@ -95,7 +95,44 @@ class DispatchAudit(unittest.TestCase):
         self.assertEqual(audit.outcome(report, [], self.tick+7*schedule.DAY), "expired")
         with patch.object(audit.rotation.qualification, "history", return_value=[self.item]):
             self.assertEqual(audit.summary(self.root, now),
-                             dict(counts={"matched_execution": 1}, apply=False, migration_authorized=False))
+                             dict(counts={"matched_execution": 1}, selection_gaps=[],
+                                  apply=False, migration_authorized=False))
+
+    def test_selection_gaps_preserve_old_projections_and_skip_future_ticks(self):
+        report = self.capture()
+        self.root.joinpath(f"projection-{self.tick}.json").unlink()
+        for i in range(5):
+            tick = self.tick + i*1800
+            due = [dict(ip="104.17.1.2", task_id=f"l2:{tick//1800}:104.17.1.2", reason="test", expires=0)]
+            choices = schedule.queues(tick, "104.17.1.1", due, 0, tick-1 if i == 0 else 0,
+                                      calibration_layout=schedule.PAIR)["choices"]
+            row = dict(report, tick=tick, sampled=tick-10, selection="both_idle" if i == 0 else "different")
+            for name, job in choices.items():
+                row[name] = audit.choice(job["proposed"])
+                row[name+"_skip"] = job["skip"]
+            inv.save(self.root / f"projection-{tick}.json",
+                     dict(projection=row, sha256=inv.digest(inv.encode(row))))
+        before = {p: p.read_bytes() for p in self.root.iterdir()}
+        with patch.object(audit.rotation.qualification, "history", return_value=[]):
+            result = audit.summary(self.root, tick-1)
+        self.assertEqual(result["counts"], {"no_common_task": 4, "pending": 1})
+        self.assertEqual(result["selection_gaps"], [
+            dict(reason="both_idle", windows="cooldown", sidecar="cooldown", count=1),
+            dict(reason="different_layout", windows="calibrate", sidecar="test", count=1),
+            dict(reason="windows_skipped", windows="off_tick", sidecar="calibrate", count=2)])
+        self.assertFalse(result["migration_authorized"])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
+
+    def test_selection_gap_identity_and_budget(self):
+        report = self.capture()
+        other = dict(report["sidecar"], task="d"*64)
+        for job, skip, expected in ((other, None, ("different_identity", "test", "test")),
+                                    (None, "budget", ("sidecar_skipped", "test", "budget"))):
+            row = dict(report, sidecar=job, sidecar_skip=skip, selection="different")
+            audit.validate(row, self.tick)
+            self.assertEqual(audit.selection_gap(row), expected)
+        with self.assertRaises(ValueError):
+            audit.selection_gap(report)
 
     def test_idle_and_disagreement(self):
         report = self.capture()

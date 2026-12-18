@@ -1,5 +1,6 @@
 """Record a local, download-free half-hour projection and compare subsequent receipts."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -137,18 +138,47 @@ def outcome(report: dict, records: list[dict], now: int) -> str:
     return "matched_calibration" if pair else "matched_execution"
 
 
+def selection_gap(report: dict) -> tuple[str, str, str]:
+    """Describe a validated disagreement using only the two recorded choices."""
+    def label(name: str) -> str:
+        job = report[name]
+        if job is None:
+            return report[name+"_skip"]
+        return "calibrate" if job["layout"] == schedule.PAIR else job["layout"]
+
+    windows, sidecar = label("windows"), label("sidecar")
+    if report["selection"] == "both_idle":
+        reason = "both_idle"
+    elif report["windows"] is None:
+        reason = "windows_skipped"
+    elif report["sidecar"] is None:
+        reason = "sidecar_skipped"
+    elif windows != sidecar:
+        reason = "different_layout"
+    elif report["windows"]["task"] != report["sidecar"]["task"]:
+        reason = "different_identity"
+    else:
+        raise ValueError("unexplained selection mismatch")
+    return reason, windows, sidecar
+
+
 def summary(directory: Path, now: int) -> dict:
     if directory.is_symlink():
         raise ValueError("invalid directory")
     records = rotation.qualification.history(rotation.HOME / "rotation", now)
     counts = {}
+    gaps: Counter[tuple[str, str, str]] = Counter()
     for path in directory.glob("projection-*.json"):
         report = read_projection(path, now)
         if report["tick"] <= now-7*schedule.DAY:
             continue
         status = outcome(report, records, now)
         counts[status] = counts.get(status, 0)+1
-    return dict(counts=counts, apply=False, migration_authorized=False)
+        if status == "no_common_task":
+            gaps[selection_gap(report)] += 1
+    details = [dict(reason=reason, windows=windows, sidecar=sidecar, count=count)
+               for (reason, windows, sidecar), count in sorted(gaps.items())]
+    return dict(counts=counts, selection_gaps=details, apply=False, migration_authorized=False)
 
 
 if __name__ == "__main__":

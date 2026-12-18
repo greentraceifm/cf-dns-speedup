@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261219-001 让 `python -B tools/cfip_dispatch_audit.py` 在原有 `history.counts` 旁列出 `selection_gaps`。每行给出两个调度器当时存下的选择或跳过原因和次数。`both_idle` 表示双方都跳过，`windows_skipped` 和 `sidecar_skipped` 表示只有一方跳过，`different_layout` 表示任务类型不同，`different_identity` 表示同类型任务编号不同。各行之和等于 `no_common_task`，仅覆盖近七天已到时的有效预测。缺少执行回执的共同任务仍按 `missing` 统计。这个明细不推断调度器是否实际唤醒，也不修改原预测或历史资格。
+
 055 在只读路径评审的 `calibration_attempts.seven_day_monitor_waits` 中细分七天内的 `health_lock`。只解释与当前执行器相同、未预扣、无传输且回执一致的校准。错峰等待满 52 秒、取锁等待 0 秒记为 `health_phase_deadline`，此时尚未尝试取锁。取锁重试满 20 秒或已重试且合计达到 52 秒记为 `health_lock_deadline`。旧执行器、缺计时或计时相互矛盾记为 `health_wait_unknown`。三项都属于原 `busy` 计数。保留原始回执、等待上限及冷却时间。
 
 054 只在下一计划窗口重新检查传输前检失败或库存周期过旧的情况。原窗口必须没有轮测意图、结果或资格记录。同一时点禁止重试。`requires_review` 表示该次调用仍需复核。原始记录缺失、清理异常、环境指纹变化或身份冲突时暂停后续调用。
