@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_dispatch_audit as audit
+import cfip_dispatch_replay as replay
 import cfip_quiet_audit as quiet
 from cfip_dispatch_audit import inv, schedule
 
@@ -46,6 +47,52 @@ class DispatchAudit(unittest.TestCase):
         path.write_bytes(path.read_bytes().replace(b"b"*64, b"c"*64))
         with self.assertRaises(ValueError):
             self.capture()
+
+    def test_synthetic_day_never_credits_a_real_execution(self):
+        with patch.object(audit.dynamic, "audit", side_effect=AssertionError), \
+                patch.object(audit.rotation.qualification, "history", side_effect=AssertionError), \
+                patch.object(inv, "save", side_effect=AssertionError):
+            result = replay.report(self.day)
+            self.assertEqual(result, replay.report(self.day+schedule.DAY-1))
+        self.assertTrue(result["simulated"])
+        self.assertFalse(result["apply"] or result["migration_authorized"] or result["production_samples"])
+        for variants in result["scenarios"].values():
+            for stats in variants.values():
+                self.assertEqual(stats["planned_bytes"], schedule.GROUP*(
+                    len(stats["calibrate"])+2*stats["test"]+stats["renew"]))
+                self.assertLessEqual(stats["planned_bytes"], schedule.SHADOW_LIMIT)
+                self.assertFalse(any(schedule.protected_time(self.day+minute*60)
+                                     for minute in stats["calibrate"]))
+        trials = result["scenarios"]["test"]
+        self.assertEqual([trials[k]["shared_calibrations"] for k in
+                          ("sidecar", "aligned", "shared_only", "reserved_slots")], [0, 2, 7, 7])
+        self.assertEqual(trials["reserved_slots"]["shared_candidates"], 6)
+        self.assertEqual(trials["reserved_slots"]["planned_bytes"], 760*1024**2)
+        self.assertEqual(trials["reserved_slots"]["calibrate"], [h*60+40 for h in schedule.CALIBRATION_HOURS])
+        self.assertEqual(result["scenarios"]["empty"]["reserved_slots"]["planned_bytes"], 7*schedule.GROUP)
+        renewal = result["scenarios"]["renew"]
+        self.assertEqual(renewal["shared_only"]["calibrate"], [])
+        self.assertEqual(renewal["reserved_slots"]["renew"], 12)
+        self.assertEqual(renewal["reserved_slots"]["missed_urgent"]-renewal["sidecar"]["missed_urgent"], 7)
+        with self.assertRaises(ValueError):
+            replay.replay(self.day, "unknown")
+
+    def test_replay_does_not_waive_locks_cooldown_or_budget(self):
+        tick = self.day+2400
+        due = [dict(ip="192.0.2.2", task_id=f"l2:{tick//1800}:192.0.2.2", reason="test", expires=0)]
+        for kwargs, expected in ((dict(busy=True), "busy"), (dict(last_start=tick-1799), "cooldown"),
+                                 (dict(reserved=schedule.LIMIT), "budget")):
+            inputs = dict(now=tick, due=due, last_start=0, reserved=0)
+            for proposal in replay.compare_tick(**(inputs | kwargs)).values():
+                self.assertEqual(proposal, dict(skip=expected, proposed=None))
+        for proposal in replay.compare_tick(self.day+4*3600+2400, [], 0, 0).values():
+            self.assertEqual(proposal, dict(skip="protected", proposed=None))
+        for hour in schedule.CALIBRATION_HOURS:
+            tick = self.day+hour*3600+2400
+            choices = replay.compare_tick(tick, [dict(due[0], task_id=f"l2:{tick//1800}:192.0.2.2")], 0, 0)
+            self.assertEqual(choices["sidecar"]["proposed"]["reason"], "test")
+            self.assertEqual(choices["reserved_slots"], choices["windows"])
+        self.assertNotIn("cost", due[0])
 
     def test_clock_and_rollover(self):
         for seconds in (1, 1801):

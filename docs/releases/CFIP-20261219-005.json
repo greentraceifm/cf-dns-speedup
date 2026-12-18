@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-005",
+  "reason": "Every Windows calibration falls on a candidate-first half hour. Compare priority, common slots and future budget reservation without changing either scheduler.",
+  "scope": ["offline dispatch replay", "dispatch audit regression", "VM36 local greeting evidence", "operations and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_schedule.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit the standalone replay tool and its tests. All prior forecasts and the execution owner are unchanged.",
+  "pending": "Replay is synthetic. Live calibration matching, outbound binding, egress, independent review and hot reserves remain open."
+}

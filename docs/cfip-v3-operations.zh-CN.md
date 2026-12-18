@@ -1,5 +1,9 @@
 # V3 运行及对账
 
+CFIP-20261219-005 的 `python -B tools/cfip_dispatch_replay.py` 仅在本机计算合成北京日，无网络和文件读写操作。空队列、持续初测、每半小时有一个 15 分钟后过期的续测，分别从当日零消耗开始。各策略独立记账，假定每次计划均扣足费用且无冷却以外的竞争。`calibrate` 是午夜起算的分钟列表。`shared_calibrations` 和 `shared_candidates` 只计同一时点与模拟 Windows 的计划完全一致的次数。`missed_urgent` 仅指非保护时段未选中的模拟紧急续测。
+
+`sidecar` 沿用当前半小时计划。`aligned` 在共同窗口调整初测和校准顺序，仍优先续测。`shared_only` 只在共同窗口采用此顺序。`reserved_slots` 保留校准时点并为后续每个共同窗口预留校准 40 MiB 或候选 80 MiB，取现有分时余量和预留后余量的较小值。共同校准窗口优先校准，其他窗口按续测、初测顺序使用余额。该策略可能放弃即将到期的续测。停用回放工具即可回退。原始预测、正式调度和迁移验收均不使用模拟结果。
+
 CFIP-20261219-003 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-ingress` 为可选的本机主动协商。沿用已核准的环境、制品和时间保护。执行前按先后顺序非阻塞取得健康监测锁和四把项目锁，缺锁或遇忙返回 `INGRESS_LOCK_UNAVAILABLE`，不暂存程序。只向 VM36 的 `127.0.0.1:1070` 发送方法协商，不发目标或 CONNECT。`LOCAL_GREETING_OBSERVED` 只核实这次调用端和入站，`INCONCLUSIVE` 表示未能证明。异常退出时检查临时目录。此前的被动检查不启用此选项。回退时停用该选项并同时恢复 002 的审计脚本和驱动。
 
 CFIP-20261219-001 让 `python -B tools/cfip_dispatch_audit.py` 在原有 `history.counts` 旁列出 `selection_gaps`。每行给出两个调度器当时存下的选择或跳过原因和次数。`both_idle` 表示双方都跳过，`windows_skipped` 和 `sidecar_skipped` 表示只有一方跳过，`different_layout` 表示任务类型不同，`different_identity` 表示同类型任务编号不同。各行之和等于 `no_common_task`，仅覆盖近七天已到时的有效预测。缺少执行回执的共同任务仍按 `missing` 统计。这个明细不推断调度器是否实际唤醒，也不修改原预测或历史资格。
