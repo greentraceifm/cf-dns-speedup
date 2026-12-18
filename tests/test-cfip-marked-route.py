@@ -71,9 +71,12 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
         self.stack.callback(nft, "delete", "table", "netdev", "cfip_lab")
         self.sample(frame)
 
-    def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
+    def link_sample(self, closed: bool = False) -> tuple[int, int, int, int]:
         self.counter.sendall(b"E" if closed else b"S")
-        self.counts.append(struct.unpack("!4I", self.counter.recv(17)))
+        return struct.unpack("!4I", self.counter.recv(17))
+
+    def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
+        self.counts.append(self.link_sample(closed))
         items = json.loads(nft("-j", "list", "table", "netdev", "cfip_lab"))["nftables"]
         counters = {}
         for obj in items:
@@ -300,6 +303,9 @@ def ambient(stack, config: dict) -> None:
 
             def admit(ingress):
                 before = inspect(ingress)
+                # Let the target handshake's final ACK drain before the negative control.
+                time.sleep(.2)
+                device.begin(frames[-1])
                 move.set()
                 gates.wait()
                 after = inspect(ingress)
@@ -307,7 +313,7 @@ def ambient(stack, config: dict) -> None:
                     a, b = before.sockets[conn], after.sockets[conn]
                     if (b.received <= a.received if conn[1] == EDGE else b.acked <= a.acked):
                         raise lab.EvidenceError("background made no progress")
-                device.begin(frames[-1])
+                flow.verify_paused_link(device.counts[0], device.link_sample())
                 return True
 
             def first_block(ingress):
@@ -333,7 +339,7 @@ def ambient(stack, config: dict) -> None:
                 frames.append(frame)
 
             request = fetch(admit, first_block, midpoint)
-            device.finish(frames[1], frames[2])
+            device.finish(frames[0], frames[2])
             final = lab.tcp_stamp(pid)
             if (not request or len(frames) != 5 or final.generation != base.generation
                     or (final.active, final.passive) != (base.opens[0]+3, base.opens[1]+2)):

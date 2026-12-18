@@ -55,10 +55,20 @@ class DeviceSample:
     wrong_port: int
 
 
+def _clean_counts(row: tuple[int, int, int, int]) -> bool:
+    return (len(row) == 4 and row[2:] == (0, 0)
+            and all(type(n) is int and 0 <= n <= 100000 for n in row))
+
+
+def verify_paused_link(start: tuple[int, int, int, int], end: tuple[int, int, int, int]) -> None:
+    """The same-address background transfers must not advance the paused test flow."""
+    if not _clean_counts(start) or not _clean_counts(end) or start != end:
+        raise ValueError("paused_link_changed")
+
+
 def verify_link_counts(samples: list[tuple[int, int, int, int]]) -> None:
     """Independent packet presence check, not a byte, session or HTTP receipt."""
-    if (len(samples) != 3 or any(len(row) != 4 or row[2:] != (0, 0)
-            or any(type(n) is not int or not 0 <= n <= 100000 for n in row) for row in samples)):
+    if len(samples) != 3 or not all(map(_clean_counts, samples)):
         raise ValueError("link_counts")
     start, block, end = samples
     if not (start[0] < block[0] <= end[0] and start[1] < block[1] < end[1]):

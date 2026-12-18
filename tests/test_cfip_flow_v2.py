@@ -42,6 +42,16 @@ class Flow(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 flow.verify_link_counts(list(invalid))
 
+    def test_background_traffic_cannot_advance_paused_target(self):
+        start = (1, 2, 0, 0)
+        flow.verify_paused_link(start, start)
+        for row in [(2, 2, 0, 0), (1, 3, 0, 0), (0, 2, 0, 0), (True, 2, 0, 0),
+                    (1, 2, 1, 0), (1, 2, 0, 1), (1, 2, 0), (1, 100001, 0, 0)]:
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "paused_link_changed"):
+                flow.verify_paused_link(start, row)
+            with self.assertRaises(ValueError):
+                flow.verify_paused_link(row, start)
+
     def test_device_evidence_is_scoped_to_the_bound_socket_and_window(self):
         start = flow.DeviceSample(self.binding, 32, 7, 12, 80, 50, 0, 0)
         block = replace(start, stamp=21, sent=180, received=66000)
