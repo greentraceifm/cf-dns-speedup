@@ -12,6 +12,7 @@
     "target": "VM36 x86_64 Linux 6.12.94",
     "local_tuple_only": ["readable /proc/net/nf_conntrack with directional accounting"],
     "ingress_only": ["bash with /dev/tcp", "flock", "existing CFIP locks and health monitor", "IPv4 loopback SOCKS5 greeting"],
+    "connect_only": ["ingress_only", "local_tuple_only", "dd", "sleep", "TCP open counters in /proc/net/snmp", "IPv4 and IPv6 TCP tables"],
     "requires": ["bash", "base64", "gunzip", "sha256sum", "chmod", "mktemp", "rm", "rmdir", "readlink", "awk", "timeout", "jq", "pidof", "inet_diag", "tcp_diag"],
     "source_sha256": "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb",
     "artifact_sha256": "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"

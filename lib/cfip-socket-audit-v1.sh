@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Passive by default. Ingress mode only negotiates a loopback SOCKS method.
+# Passive by default. Only connect mode requests the fixed project destination.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -130,6 +130,7 @@ lock_ingress() {
 
 ingress_frame() {
     local local_row accepted_row client_cookie server_cookie sent got returned read_count
+    local request_bytes=${1:-3} response_bytes=${2:-2}
     still_owned && [[ $(readlink "/proc/$client_pid/fd/$client") == "socket:[$caller]" ]] || return 1
     check_file "$work/diag" "$artifact" || return 1
     local_row=$(timeout 2 "$work/diag" 127.0.0.1 "$sport" 127.0.0.1 1070) || return 1
@@ -145,11 +146,95 @@ ingress_frame() {
         initial_local=$local_row initial_server=$accepted_row
         local_acks=$sent server_acks=$returned
     else
-        (( sent == local_acks + 3 && got == 2 && returned == server_acks + 2 && read_count == 3 ))
+        (( sent == local_acks + request_bytes && got == response_bytes &&
+           returned == server_acks + response_bytes && read_count == request_bytes ))
     fi
 }
 
-# This subshell owns the caller and closes it on every exit. No SOCKS CONNECT.
+open_counts() {
+    timeout 2 awk -f - /proc/net/snmp <<'AWK'
+      $1=="Tcp:" && ++n==1 {
+        for(i=2;i<=NF;i++){if($i=="ActiveOpens")a=i;if($i=="PassiveOpens")p=i}
+        next
+      }
+      $1=="Tcp:" && n==2 && a && p && $a~/^[0-9]+$/ && $p~/^[0-9]+$/ &&
+      length($a)<=15 && length($p)<=15 {print $a,$p;ok=1}
+      END{exit !(ok && n==2)}
+AWK
+}
+
+# Only the local shell sees the process's TCP identities. Never log the rows.
+owned_tcp() {
+    still_owned || return 1
+    timeout 2 awk -v inbound="$inode" -f - /proc/"$pid"/fdinfo/[0-9]* /proc/net/tcp /proc/net/tcp6 <<'AWK'
+      $1=="ino:" && $2~/^[1-9][0-9]*$/ {
+        n=split(FILENAME,parts,"/");owner[$2]=parts[n];copies[$2]++;next
+      }
+      $1=="sl" && $2=="local_address" {tables++; next}
+      tables && $1~/^[0-9]+:$/ {
+        if(NF<10 || $10!~/^[0-9]+$/){bad=1;next}
+        if($10==0 || !($10 in owner))next
+        if(copies[$10]!=1 || ($4!="01" && $4!="0A"))bad=1
+        if($10==inbound && $4=="01")found++
+        print owner[$10],$10,$2,$3,$4
+      }
+      END{exit (bad || tables!=2 || found!=1)}
+AWK
+}
+
+one_new_edge() {
+    printf '%s\nNEXT\n%s\n' "$1" "$2" | awk -v edge="$edge" '
+      $0=="NEXT"{phase++;next}
+      NF!=5 || $1!~/^[0-9]+$/ || $2!~/^[1-9][0-9]*$/ {bad=1;next}
+      !phase {if(old[$0]++ || ids[$2]++ || fd[$1]++)bad=1;left++;next}
+      $0 in old {if(--old[$0]!=0)bad=1;left--;next}
+      {
+        if($2 in ids || $1 in fd || $4!=edge || $5!="01" ||
+           length($3)!=13 || $3!~/^[A-F0-9]+:[A-F0-9]+$/ || substr($3,9,1)!=":")bad=1
+        added++;row=$1" "$2" "substr($3,1,8)" "substr($3,10)
+      }
+      END{if(bad || phase!=1 || left || added!=1)exit 1; print row}'
+}
+
+check_edge_tuple() (
+    local fd inode ip hex src port first last before after sent received
+    read -r fd inode ip hex <<<"$1" || return 1
+    [[ $ip =~ ^[A-F0-9]{8}$ && $hex =~ ^[A-F0-9]{4}$ ]] || return 1
+    printf -v src '%d.%d.%d.%d' "0x${ip:6:2}" "0x${ip:4:2}" "0x${ip:2:2}" "0x${ip:0:2}"
+    port=$((16#$hex))
+    first=$(sample_socket) || return 1
+    before=$(local_tuple /proc/net/nf_conntrack) || return 1
+    after=$(local_tuple /proc/net/nf_conntrack) || return 1
+    last=$(sample_socket) || return 1
+    compare_tuples "$before" "$after" && compare_samples "$inode" "$first" "$last" || return 1
+    read -r _ _ sent received <<<"$last"
+    (( sent > 1 && received > 0 ))
+)
+
+check_connect() {
+    local start a p baseline post selected final answer finish
+    start=$(open_counts) || return 10
+    read -r a p <<<"$start"
+    baseline=$(owned_tcp) || return 10
+    [[ $(open_counts) == "$start" ]] || return 10
+    # SOCKS5 domain CONNECT only. No user-supplied target, TLS payload or GET.
+    printf '\x05\x01\x00\x03\x1egreentrace-speedtest.pages.dev\x01\xbb' >&"$client" || return 11
+    answer=$(timeout 2 dd bs=1 count=10 <&"$client" 2>/dev/null | base64) || return 11
+    # Exactly ten bytes with the IPv4 success prefix 05 00 00 01.
+    [[ $answer =~ ^BQAAA[Q-Za-f][A-Za-z0-9+/]{8}==$ ]] || return 11
+    sleep 1 || return 11
+    ingress_frame 40 12 || return 11
+    post=$(owned_tcp) || return 12
+    selected=$(one_new_edge "$baseline" "$post") || return 12
+    check_edge_tuple "$selected" || return 13
+    ingress_frame 40 12 || return 11
+    final=$(owned_tcp) || return 12
+    [[ $(one_new_edge "$baseline" "$final") == "$selected" ]] || return 12
+    finish=$(open_counts) || return 14
+    [[ $finish == "$((a+1)) $p" ]] || return 14
+}
+
+# This subshell owns the caller and closes it on every exit.
 check_ingress() (
     local client_pid=$BASHPID client caller row hex sport inode fd reply initial_local='' initial_server='' local_acks server_acks
     exec {client}<>/dev/tcp/127.0.0.1/1070 || return 1
@@ -179,7 +264,10 @@ AWK
     printf '\x05\x01\x00' >&"$client" || return 1
     IFS= read -r -t 2 -n 2 -d '' reply <&"$client" || return 1
     [[ $reply == $'\x05' ]] || return 1
-    ingress_frame
+    ingress_frame || return 1
+    if [[ ${mode:-ingress} == connect ]]; then
+        check_connect
+    fi
 )
 
 audit_socket() {
@@ -194,11 +282,12 @@ audit_socket() {
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     generation=$(identity) || return 1
     check_file "/proc/$pid/exe" "$binary" || return 1
-    if [[ $mode == ingress ]]; then
-        check_ingress || return 1
+    if [[ $mode == ingress || $mode == connect ]]; then
+        local outcome=0
+        check_ingress || outcome=$?
         check_file "$config" "$profile" && check_file "/proc/$pid/exe" "$binary" &&
-            [[ $(identity) == "$generation" ]]
-        return
+            [[ $(identity) == "$generation" ]] || return 1
+        return "$outcome"
     fi
     selected=$(select_socket "$edge") || return 1
     read -r fd inode ip hex <<<"$selected" || return 1
@@ -228,12 +317,12 @@ cleanup_socket_audit() {
 
 run_socket_audit() {
     local rc=0 mode=${6:-socket}
-    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && ( $mode == local_tuple || $mode == ingress ) ) ]]
+    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && ( $mode == local_tuple || $mode == ingress || $mode == connect ) ) ]]
     [[ $(uname -m) == x86_64 && $(uname -r) == 6.12.94 ]]
     local artifact=aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3
     [[ $1 == "$artifact" ]]
     shift
-    if [[ $mode == ingress ]] && ! lock_ingress; then
+    if [[ $mode == ingress || $mode == connect ]] && ! lock_ingress; then
         echo INGRESS_LOCK_UNAVAILABLE
         return
     fi
@@ -251,11 +340,17 @@ run_socket_audit() {
     case $rc in
         0) case $mode in
                ingress) echo LOCAL_GREETING_OBSERVED ;;
+               connect) echo LOCAL_CONNECT_DELTA_OBSERVED ;;
                local_tuple) echo LOCAL_TUPLE_OBSERVED ;;
                socket) echo SOCKET_OBSERVED ;;
            esac ;;
         8) echo MARK_ABSENT ;;
         9) echo MARK_MISMATCH ;;
+        10) echo PRECONNECT_UNSTABLE ;;
+        11) echo CONNECT_UNCONFIRMED ;;
+        12) echo OUTBOUND_DELTA_AMBIGUOUS ;;
+        13) echo OUTBOUND_TUPLE_UNCONFIRMED ;;
+        14) echo OPEN_COUNT_AMBIGUOUS ;;
         *) echo INCONCLUSIVE ;;
     esac
 }

@@ -1,5 +1,9 @@
 # V3 运行及对账
 
+CFIP-20261219-006 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-connect` 仅用于单次诊断。先核对环境、五槽及原有任务时间保护。沿用入口检查的五把锁及临时目录清理。请求限于现役回环 SOCKS 和项目固定下载域名的 443 端口，发出一次 CONNECT 后不发送内层 TLS 或 HTTP。不得作为自动重试或其他目标的通用入口。
+
+`LOCAL_CONNECT_DELTA_OBSERVED` 表示本机观测到与预期相符的连接变化。`PRECONNECT_UNSTABLE` 在请求目标前停止，`CONNECT_UNCONFIRMED` 表示回复或入口计数不符，`OUTBOUND_DELTA_AMBIGUOUS` 表示进程连接变化不唯一或无法复核，`OUTBOUND_TUPLE_UNCONFIRMED` 表示内核身份、标记或跟踪信息不完整，`OPEN_COUNT_AMBIGUOUS` 表示存在未解释的打开计数。全部结果对资格贡献为零。回退时停用该选项并一起恢复 005 版客户端与诊断脚本。
+
 CFIP-20261219-005 的 `python -B tools/cfip_dispatch_replay.py` 仅在本机计算合成北京日，无网络和文件读写操作。空队列、持续初测、每半小时有一个 15 分钟后过期的续测，分别从当日零消耗开始。各策略独立记账，假定每次计划均扣足费用且无冷却以外的竞争。`calibrate` 是午夜起算的分钟列表。`shared_calibrations` 和 `shared_candidates` 只计同一时点与模拟 Windows 的计划完全一致的次数。`missed_urgent` 仅指非保护时段未选中的模拟紧急续测。
 
 `sidecar` 沿用当前半小时计划。`aligned` 在共同窗口调整初测和校准顺序，仍优先续测。`shared_only` 只在共同窗口采用此顺序。`reserved_slots` 保留校准时点并为后续每个共同窗口预留校准 40 MiB 或候选 80 MiB，取现有分时余量和预留后余量的较小值。共同校准窗口优先校准，其他窗口按续测、初测顺序使用余额。该策略可能放弃即将到期的续测。停用回放工具即可回退。原始预测、正式调度和迁移验收均不使用模拟结果。

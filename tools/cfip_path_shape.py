@@ -260,9 +260,9 @@ cat "$work/diag"
 
 
 def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: bool = False,
-                      ingress: bool = False) -> dict:
+                      ingress: bool = False, connect: bool = False) -> dict:
     address = rotation.source.project_ip(active)
-    if (local_tuple and ingress or str(address) != active or not review.q.calibration.valid_environment(current)
+    if (sum((local_tuple, ingress, connect)) > 1 or str(address) != active or not review.q.calibration.valid_environment(current)
             or rotation.inv.digest(image) != DIAG_ARTIFACT):
         raise ValueError("socket parameters")
     edge = address.packed[::-1].hex().upper() + ":01BB"
@@ -271,11 +271,22 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
         args += " local_tuple"
     if ingress:
         args += " ingress"
+    if connect:
+        args += " connect"
     program = SOCKET_AUDIT.read_text("ascii") + "\nrun_socket_audit " + args
     encoded = base64.encodebytes(gzip.compress(image, mtime=0))
     command = f"timeout 20 /bin/bash -c {shlex.quote(program)} 2>/dev/null <<'CFIP_IMAGE'\n"
     payload = command.encode("ascii") + encoded + b"CFIP_IMAGE\n"
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", payload=payload, timeout=35)
+    if connect:
+        if raw not in (b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"INCONCLUSIVE\n",
+                       b"PRECONNECT_UNSTABLE\n", b"CONNECT_UNCONFIRMED\n", b"OUTBOUND_DELTA_AMBIGUOUS\n",
+                       b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n"):
+            raise ValueError("connect receipt")
+        return dict(status=raw.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
+                    cleanup_verified=raw != b"INGRESS_LOCK_UNAVAILABLE\n",
+                    local_connect_delta=raw == b"LOCAL_CONNECT_DELTA_OBSERVED\n",
+                    http_requested=False, request_binding_verified=False, egress_verified=False, production_samples=0)
     if ingress:
         if raw not in (b"LOCAL_GREETING_OBSERVED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"INCONCLUSIVE\n"):
             raise ValueError("ingress receipt")
@@ -295,9 +306,9 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
 
 def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
           observe_socket: bool = False, observe_local_tuple: bool = False, receiver: bool = False,
-          observe_ingress: bool = False) -> dict:
-    if observe_ingress and (observe_socket or observe_local_tuple):
-        raise ValueError("separate ingress observation required")
+          observe_ingress: bool = False, observe_connect: bool = False) -> dict:
+    if sum((observe_socket, observe_local_tuple, observe_ingress, observe_connect)) > 1:
+        raise ValueError("separate socket observation required")
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
     _, stamp, slots = rotation.preflight()
@@ -309,7 +320,7 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
     comparison = inspect_profile(source, current["profile"], slots["auto"], receiver=receiver)
     if observe_shared or observe_accounting:
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
-    if observe_socket or observe_local_tuple or observe_ingress:
+    if observe_socket or observe_local_tuple or observe_ingress or observe_connect:
         image = diag_artifact()
         now = int(time.time())
         if (not stamp <= now <= stamp+120 or any(rotation.schedule.protected_time(t)
@@ -317,7 +328,7 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
             raise ValueError("protected window")
         comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
                                                              local_tuple=observe_local_tuple,
-                                                             ingress=observe_ingress)
+                                                             ingress=observe_ingress, connect=observe_connect)
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -326,7 +337,8 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
         raise ValueError("unstable snapshot")
     return dict(schema="cfip.path.shape.v1", epoch=end, environment_sha256=pin,
                 projection_sha256=rotation.inv.digest(source.encode("ascii")),
-                status="STATIC_ONLY", reviewed_executor_gaps=LEGACY_GAPS, **comparison,
+                status="DIAGNOSTIC_ONLY" if observe_connect else "STATIC_ONLY",
+                reviewed_executor_gaps=LEGACY_GAPS, **comparison,
                 remaining=["address_selection", "marked_egress", "production_request_binding",
                            "same_address_calibration", "independent_review"],
                 production_samples=0, production_authorized=False, apply=False)
@@ -347,11 +359,14 @@ if __name__ == "__main__":
                         help="Bracket two VM36 reverse-tuple checks with the same pinned socket observation")
     parser.add_argument("--observe-ingress", action="store_true",
                         help="Exchange a loopback SOCKS greeting only, without a destination or CONNECT")
+    parser.add_argument("--observe-connect", action="store_true",
+                        help="Request a single SOCKS connection to the fixed project host, without HTTP")
     args = parser.parse_args()
     try:
         result = audit(args.environment_pin, receiver=args.receiver, observe_shared=args.observe_shared,
                        observe_accounting=args.observe_accounting, observe_socket=args.observe_socket,
-                       observe_local_tuple=args.observe_local_tuple, observe_ingress=args.observe_ingress)
+                       observe_local_tuple=args.observe_local_tuple, observe_ingress=args.observe_ingress,
+                       observe_connect=args.observe_connect)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
         raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
     print(json.dumps(result, sort_keys=True))

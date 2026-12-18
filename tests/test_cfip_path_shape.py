@@ -174,6 +174,35 @@ class PathShape(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "protected window"):
                 shape.audit(PIN, observe_ingress=True)
 
+    def test_connect_delta_is_opt_in_and_never_promotes(self):
+        reader = self.mocks["_read_bytes"]
+        image = b"test"
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
+            for status in ("LOCAL_CONNECT_DELTA_OBSERVED", "INGRESS_LOCK_UNAVAILABLE", "INCONCLUSIVE",
+                           "PRECONNECT_UNSTABLE", "CONNECT_UNCONFIRMED", "OUTBOUND_DELTA_AMBIGUOUS",
+                           "OUTBOUND_TUPLE_UNCONFIRMED", "OPEN_COUNT_AMBIGUOUS"):
+                reader.side_effect = [b"SAME\n"+reply(FLAGS), image, (status+"\n").encode()]
+                report = shape.audit(PIN, observe_connect=True)
+                check = report["socket_capability"]
+                self.assertEqual(report["status"], "DIAGNOSTIC_ONLY")
+                self.assertEqual(check["local_connect_delta"], status == "LOCAL_CONNECT_DELTA_OBSERVED")
+                self.assertFalse(check["http_requested"] or check["request_binding_verified"] or
+                                 check["egress_verified"] or report["production_samples"] or
+                                 report["production_authorized"] or report["apply"])
+                self.assertNotIn(SLOTS["auto"], str(report))
+            for raw in (b"LOCAL_GREETING_OBSERVED\n", b"LOCAL_TUPLE_OBSERVED\n",
+                        b"LOCAL_CONNECT_DELTA_OBSERVED\nextra\n"):
+                reader.side_effect = [raw]
+                with self.assertRaises(ValueError):
+                    shape.socket_capability(SLOTS["auto"], CURRENT, image, connect=True)
+            for option in ("observe_ingress", "observe_socket", "observe_local_tuple"):
+                with self.assertRaises(ValueError):
+                    shape.audit(PIN, observe_connect=True, **{option: True})
+            reader.side_effect = [b"SAME\n"+reply(FLAGS), image]
+            with patch.object(shape.rotation.schedule, "windows_task", return_value="calibrate"), \
+                    self.assertRaisesRegex(ValueError, "protected window"):
+                shape.audit(PIN, observe_connect=True)
+
     def test_shared_diagnostic_never_qualifies_or_exports_connections(self):
         header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
         for counts in (b"53 39 0\n51 37 2\n", b"0 0 0\n0 0 0\n"):
@@ -285,6 +314,67 @@ class SocketAudit(unittest.TestCase):
                     self.assertEqual(proc.returncode == 0, response == b"\x05\x00", err)
                     self.assertEqual(out, b"")
 
+    def test_connect_needs_a_unique_new_outbound_without_replacing_background(self):
+        previous = "3 7 010200C0:1111 020200C0:01BB 01"
+        new = "4 8 010200C0:2222 020200C0:01BB 01"
+        def check(post):
+            return self.shell(f"edge=020200C0:01BB\none_new_edge '{previous}' '{post}'")
+        good = check(new+"\n"+previous)
+        self.assertEqual((good.returncode, good.stdout), (0, "4 8 010200C0 2222\n"), good.stderr)
+        for other in (new.replace("4 8", "3 8"), new.replace("4 8", "4 7"),
+                      new.replace("020200C0", "030200C0"), new.replace("01BB", "01BC"),
+                      new[:-1]+"2", new+"\n"+new.replace("4 8", "5 9")):
+            self.assertNotEqual(check(previous+"\n"+other).returncode, 0)
+        for bad in (previous, new, "", previous+"\n"+previous+"\n"+new):
+            self.assertNotEqual(check(bad).returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux local SOCKS fixture")
+    def test_connect_exact_target_no_payload_and_unobserved_dials(self):
+        with tempfile.TemporaryDirectory() as work, socket.socket() as listener:
+            subprocess.run(["cc", "-Wall", "-Werror", "-O2", str(shape.DIAG), "-o", work+"/diag"],
+                           timeout=15, check=True)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            port = listener.getsockname()[1]
+            code = shape.SOCKET_AUDIT.read_text("ascii").replace("1070", str(port)).replace("042E", f"{port:04X}")
+            digest = shape.rotation.inv.digest(Path(work, "diag").read_bytes())
+            code += f'\nwork="{work}" pid={os.getpid()} artifact={digest} generation=fixed mode=connect'
+            # Inspect the real accepted socket. Only the external link is synthetic.
+            code += r"""
+identity() { echo fixed; }
+edge=020200C0:01BB
+open_counts() {
+    if [[ -z ${final:-} ]]; then echo '10 12'; else echo "$counts"; fi
+}
+owned_tcp() {
+    echo '3 7 010200C0:1111 020200C0:01BB 01'
+    if [[ -n ${baseline:-} && $outcome != absent ]]; then echo '4 8 010200C0:2222 020200C0:01BB 01'; fi
+}
+check_edge_tuple() { [[ $outcome != missing ]]; }
+"""
+            reply_ok = bytes.fromhex("05 00 00 01 7f 00 00 01 04 2e")
+            for case, response, opens, rc in (
+                    ("ok", reply_ok, "11 12", 0), ("hidden", reply_ok, "12 12", 14),
+                    ("absent", reply_ok, "11 12", 12), ("missing", reply_ok, "11 12", 13),
+                    ("failed", b"\x05\x01"+reply_ok[2:], "10 12", 11),
+                    ("short", reply_ok[:-1], "10 12", 11)):
+                with self.subTest(case=case), subprocess.Popen(
+                        ["bash", "-c", code+f"\noutcome={case} counts='{opens}'\ncheck_ingress"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(4)
+                        self.assertEqual(peer.recv(3, socket.MSG_WAITALL), b"\x05\x01\x00")
+                        peer.sendall(b"\x05\x00")
+                        request = b"\x05\x01\x00\x03\x1egreentrace-speedtest.pages.dev\x01\xbb"
+                        self.assertEqual(peer.recv(len(request), socket.MSG_WAITALL), request)
+                        peer.sendall(response)
+                        if case == "short":
+                            peer.shutdown(socket.SHUT_WR)
+                        self.assertEqual(peer.recv(1), b"")
+                    out, err = proc.communicate(timeout=5)
+                    self.assertEqual((proc.returncode, out), (rc, b""), err)
+
     def test_local_reverse_tuple_is_unique_and_exact(self):
         program = """PATH=/usr/bin:$PATH
 fixture=$(mktemp)
@@ -327,10 +417,12 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                                             ("return 1", data, "INCONCLUSIVE\n"),
                                             ("kill -TERM $$", data, ""),
                                             ("return 0", b"altered", "")):
-                for mode in ("", " local_tuple", " ingress"):
+                for mode in ("", " local_tuple", " ingress", " connect"):
                     reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TUPLE_OBSERVED") if mode else expected
                     if mode == " ingress":
                         reply = expected.replace("SOCKET_OBSERVED", "LOCAL_GREETING_OBSERVED")
+                    if mode == " connect":
+                        reply = expected.replace("SOCKET_OBSERVED", "LOCAL_CONNECT_DELTA_OBSERVED")
                     command = fixture + "lock_ingress() { return 0; }\n" + \
                         f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d{mode}"
                     result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
