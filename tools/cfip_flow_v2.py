@@ -172,6 +172,20 @@ def background_callers(prior: Ambient, owned: set[Connection], ports: list[int],
     return callers
 
 
+def verify_rejected_close(before: Ambient, after: Ambient) -> None:
+    """A rejected SOCKS call, its dial and a short local control preceded this baseline."""
+    if (before.generation != after.generation or before.listeners != after.listeners
+            or len(before.opens) != 2 or any(type(n) is not int or n < 0 for n in (*before.opens, *after.opens))
+            or after.opens != (before.opens[0]+3, before.opens[1]+2)
+            or len(before.sockets) != 4 or before.sockets.keys() != after.sockets.keys()):
+        raise ValueError("unexpected_activity_after_rejection")
+    for conn, original in before.sockets.items():
+        current = after.sockets[conn]
+        if (original.inode != current.inode or original.cookie != current.cookie
+                or original.acked > current.acked or original.received > current.received):
+            raise ValueError("background_changed_after_rejection")
+
+
 def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: Endpoint) -> Connection:
     """Identify one new handshake for a subsequent independent peer check.
 

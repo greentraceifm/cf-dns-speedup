@@ -232,8 +232,8 @@ def listener_ids(pid: int, tcp: frozenset[flow.Endpoint], udp: frozenset[flow.En
 
 
 def snapshot(pid: int, expected: frozenset[flow.Endpoint], udp: frozenset[flow.Endpoint],
-             pinned: tuple) -> flow.Ambient:
-    initial = lab.quiet_frame(pid)
+             pinned: tuple, *, baseline: bool = False) -> flow.Ambient:
+    initial = lab.quiet_frame(pid, baseline=baseline)
     if listener_ids(pid, expected, udp) != pinned:
         raise lab.EvidenceError("inbound replaced")
     sockets = {}
@@ -389,9 +389,10 @@ def ambient(stack, config: dict, topology: str) -> None:
             until = time.monotonic()+2
             while (len(lab.owned_tcp(pid)) > 4 or lab.owned_tcp(pid, "08")) and time.monotonic() < until:
                 time.sleep(.01)
-            base = capture()
-            if base.sockets.keys() != prior.sockets.keys():
-                raise lab.EvidenceError("background disappeared")
+            # A stale fd may disappear before the next caller starts. Discard
+            # the incomplete preflight only, then check the entire interval.
+            base = snapshot(pid, expected, udp, pinned, baseline=True)
+            flow.verify_rejected_close(prior, base)
             frames = []
             extra = {}
             device = DeviceWitness(stack, topology)
@@ -565,8 +566,17 @@ def shared(stack, config: dict, race: bool, *, retire: bool = False) -> None:
                 raise lab.EvidenceError("missing independently completed first caller")
             completed_at = time.monotonic_ns()
             deadline = min(expires, time.monotonic()+2)
-            while (len(lab.owned_tcp(pid)) > 2 or lab.owned_tcp(pid, "08")) and time.monotonic() < deadline:
+            retired_ids = {f"socket:[{s.inode}]" for s in (pre[0].ingress, pre[0].dial)}
+            while time.monotonic() < deadline:
+                try:
+                    held = {os.readlink(fd) for fd in Path(f"/proc/{pid}/fd").iterdir()}
+                except FileNotFoundError:
+                    held = None
+                if held is not None and retired_ids.isdisjoint(held):
+                    break
                 time.sleep(.01)
+            else:
+                raise lab.EvidenceError("known descriptors did not close")
             check_survivor()
         return True
 

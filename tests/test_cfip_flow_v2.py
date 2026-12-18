@@ -332,6 +332,22 @@ class Flow(unittest.TestCase):
         with self.assertRaises(ValueError):
             flow.marked_checkpoint((1, 2), (5, 4), held, [self.first, second], [new])
 
+    def test_preflight_after_rejection_keeps_original_opens_and_background(self):
+        rows = {(("127.0.0.1", 4000+i), self.edge): flow.Socket(111+i, 211+i, 10, 20)
+                for i in range(4)}
+        before = flow.Ambient(self.binding.generation, (20, 15), rows, self.listeners)
+        after = replace(before, opens=(23, 17))
+        flow.verify_rejected_close(before, after)
+        for change in (dict(generation=(501, 1001)), dict(listeners=frozenset()), dict(opens=(24, 17)),
+                       dict(opens=(23, 18)), dict(opens=(23, 17.0)), dict(sockets={})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                flow.verify_rejected_close(before, replace(after, **change))
+        conn = next(iter(rows))
+        for change in (dict(inode=311), dict(cookie=311), dict(acked=9), dict(received=19)):
+            current = {**rows, conn: replace(rows[conn], **change)}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                flow.verify_rejected_close(before, replace(after, sockets=current))
+
     def test_known_close_cannot_explain_an_unknown_missing_pair(self):
         b = replace(self.binding, task="target", session="second",
                     ingress=(("127.0.0.1", 4001), self.binding.ingress[1]),
