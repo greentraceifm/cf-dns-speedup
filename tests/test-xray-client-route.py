@@ -1034,6 +1034,138 @@ def restricted_pair(baseline, origin_port, secret):
     return reference, child
 
 
+def shared_native_window(observer, pid, upstream_pid, origin, cert, profile, scenario):
+    """One ordinary listener, native direct dial and no access/session logs."""
+    edge = (NORMAL, UPSTREAM_PORT)
+    # Let the startup listener check close before opening the evidence window.
+    deadline = time.monotonic()+2
+    while owned_tcp(pid, "08") and time.monotonic() < deadline:
+        time.sleep(.01)
+    baseline = quiet_frame(pid, baseline=True)
+    if baseline.flows or origin.tls_outcomes:
+        raise EvidenceError("shared baseline busy")
+    competing = scenario == "competing"
+    count = 2 if competing else 1
+    handshake = threading.Barrier(count+1, timeout=12)
+    decision = threading.Event()
+    permit = False
+    callers = []
+    ready = threading.Event()
+    release = origin.fixed_gate = threading.Event()
+    middle = threading.Barrier(2, timeout=12)
+    finish = threading.Event()
+    origin.midpoint = middle, finish
+    origin.curl_expected = True
+
+    def before_get(connection):
+        callers.append(connection)
+        handshake.wait()
+        if not decision.wait(timeout=10):
+            raise EvidenceError("missing shared pre-request verdict")
+        return permit
+
+    def first_block(connection):
+        if callers != [connection]:
+            raise EvidenceError("shared ingress changed")
+        ready.set()
+
+    def checkpoint(frame, snapshot, witness=None):
+        start, end = initial.stamp, snapshot.stamp
+        if start.generation != end.generation:
+            raise EvidenceError("shared process changed")
+        observer.shared_checkpoint(frame, (start.active, start.passive), (end.active, end.passive),
+                                   snapshot.flows, witness)
+
+    with concurrent.futures.ThreadPoolExecutor(count) as pool:
+        tasks = [pool.submit(curl_download, ORDINARY_PORT, origin.server_port, None, cert,
+                             before_get, first_block) for _ in range(count)]
+        try:
+            handshake.wait()
+            initial = quiet_frame(pid)
+            if competing:
+                if len(set(callers)) != 2 or sum(dst == edge for _, _, dst in initial.flows) != 2:
+                    raise EvidenceError("same-address overlap missing")
+                for ingress in callers:
+                    must_reject(quiet_peer, None, ingress, edge, baseline, initial, initial, initial.stamp)
+            else:
+                ingress, = callers
+                dial = quiet_peer(None, ingress, edge, baseline, initial, initial, initial.stamp)
+                binding = observer.Binding(uuid.uuid4().hex, profile, "shared-tls", initial.stamp.generation,
+                                           ingress, dial)
+                pre = observer.observe(binding, tcp_stamp)
+                confirmed = quiet_frame(pid)
+                quiet_peer(None, ingress, edge, baseline, initial, confirmed, confirmed.stamp)
+                checkpoint(pre, confirmed)
+                permit = True
+                decision.set()
+                if not ready.wait(timeout=10):
+                    raise EvidenceError("missing first block")
+                first = observer.observe(binding, tcp_stamp)
+                checkpoint(first, quiet_frame(pid))
+                release.set()
+                middle.wait()
+                # The unrelated caller negotiates SOCKS on the same PID but
+                # never sends CONNECT. Both ends remain held during observation.
+                with socket.create_connection(ingress[1], timeout=5) as sock, sock.makefile("rb") as stream:
+                    if socks_auth(sock, stream, None) != b"\x05\x00":
+                        raise EvidenceError("unrelated negotiation failed")
+                    other = (sock.getsockname(), sock.getpeername())
+                    caller = observer.lookup(other)
+                    accepted = observer.lookup(other[::-1])
+                    if caller.inode != os.fstat(sock.fileno()).st_ino:
+                        raise EvidenceError("unrelated caller owner")
+                    latest = observer.observe(binding, tcp_stamp)
+                    snapshot = quiet_frame(pid)
+                    checkpoint(latest, snapshot, (other, accepted))
+                    if observer.lookup(other[::-1]).cookie != accepted.cookie:
+                        raise EvidenceError("unrelated socket replaced")
+                    upstream = owned_tcp(upstream_pid)
+                    if scenario == "hidden":
+                        short_ordinary_connection()
+                        extra = observer.observe(binding, tcp_stamp)
+                        hidden = quiet_frame(pid)
+                        if snapshot.flows != hidden.flows or extra.opens != latest.opens+1:
+                            raise EvidenceError("transient control missing")
+                        try:
+                            checkpoint(extra, hidden, (other, accepted))
+                        except ValueError as exc:
+                            if str(exc) != "unaccounted_activity":
+                                raise
+                        else:
+                            raise EvidenceError("unknown connection accepted")
+        finally:
+            decision.set()
+            release.set()
+            finish.set()
+            receipts = [task.result() for task in tasks]
+            origin.midpoint = origin.fixed_gate = None
+            origin.curl_expected = False
+    until = time.monotonic()+5
+    while len(origin.tls_outcomes) < count and time.monotonic() < until:
+        time.sleep(.01)
+    outcomes = list(origin.tls_outcomes)
+    if (len(outcomes) != count or len({src for src, _ in outcomes}) != count
+            or any((size == 0) != competing for _, size in outcomes)):
+        raise EvidenceError("shared pre-request decision disagrees with origin")
+    origin.tls_outcomes.clear()
+    if competing:
+        if receipts != [None, None]:
+            raise EvidenceError("competing requests received HTTP bytes")
+        return
+    if scenario == "hidden":
+        return
+    if tcp_stamp(pid) != snapshot.stamp:
+        raise EvidenceError("shared activity after midpoint")
+    verdict = observer.verify(binding, binding, [pre, first, latest], edge, http=200,
+                              received=len(OBJECT), digest=OBJECT_SHA, expected=OBJECT_SHA)
+    arrival = only(origin.received(receipts[0]), "shared origin")
+    if (verdict["opens_delta"] != 1 or verdict["production_samples"] or verdict["status"] != "LAB_ONLY"
+            or (arrival.upstream_source, edge) != dial or dial[::-1] not in upstream
+            or arrival.origin_source[0] != edge[0]
+            or (arrival.origin_source, (LOOPBACK, origin.server_port)) not in upstream):
+        raise EvidenceError("shared observation disagrees with independent origin")
+
+
 def check_target_rejection(pid, password, target_port, context):
     """A fixed TLS target on a wrong port or with a different SNI must not connect."""
     for host, port in (("cfip.test", target_port), (FIXED_HOST, target_port % 65535 + 1)):
@@ -1189,6 +1321,18 @@ def exercise_transport(transport):
             origin.tls_context.load_cert_chain(cert, key)
             client_tls = ssl.create_default_context(cafile=str(cert))
             try:
+                for scenario in ("competing", "hidden", "witnessed"):
+                    reference, _ = restricted_pair(baseline, origin_port, secrets[a])
+                    path.write_text(json.dumps(reference))
+                    pid, stop_control = start_client()
+                    try:
+                        shared_native_window(cfip_flow_v2, pid, server_pids[NORMAL], origin, cert,
+                                             hashlib.sha256(path.read_bytes()).hexdigest(), scenario)
+                    finally:
+                        stop_control()
+                        assert_closed(ORDINARY_PORT)
+                print("LAB_OK shared_native_tls competing_http_bytes=0 witnessed_socks_open=1 "
+                      "unknown_open_rejected=1 oracle_mismatches=0 production_pairs=0")
                 for direct, curl_cert, separate in ((True, None, False), (False, None, False),
                                                     (True, cert, False), (False, cert, False),
                                                     (True, cert, "plain"), (True, cert, "restricted")):

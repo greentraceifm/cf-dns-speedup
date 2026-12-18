@@ -42,6 +42,35 @@ class Frame:
     binding: Binding
 
 
+def shared_checkpoint(frame: Frame, initial: tuple[int, int], current: tuple[int, int],
+                      flows: frozenset[tuple[str, Endpoint, Endpoint]],
+                      witnessed: tuple[Connection, Socket] | None = None) -> None:
+    """Loopback lab only. Account for one independently held, SOCKS-only caller.
+
+    The initial binding must already have passed the strict pre-GET check.
+    Each TCP open in this disconnected fixture increments both counters.
+    Never subtract unexplained opens, even when both snapshots look identical.
+    """
+    binding = frame.binding
+    original = {(str(frame.ingress.inode), *binding.ingress[::-1]),
+                (str(frame.dial.inode), *binding.dial)}
+    if (len(original) != 2 or frame.generation != binding.generation or current[0] != frame.opens
+            or any(type(n) is not int or n < 0 for n in (*initial, *current))):
+        raise ValueError("binding_changed")
+    expected = initial
+    if witnessed is not None:
+        (caller, listener), accepted = witnessed
+        if (listener != binding.ingress[1] or caller[0] != "127.0.0.1" or caller == binding.ingress[0]
+                or not 0 < accepted.cookie < 2**64-1 or accepted.inode <= 0
+                or any(accepted.inode == s.inode or accepted.cookie == s.cookie
+                       for s in (frame.ingress, frame.dial))):
+            raise ValueError("unverified_open")
+        original.add((str(accepted.inode), listener, caller))
+        expected = initial[0]+1, initial[1]+1
+    if current != expected or flows != original:
+        raise ValueError("unaccounted_activity")
+
+
 def private_dial(ingress: Connection, peer: Endpoint, sockets: set[Connection]) -> Connection:
     """Only for a fresh, single-request lab child. Never infer ownership on a shared PID."""
     inbound = ingress[::-1]
@@ -53,7 +82,7 @@ def private_dial(ingress: Connection, peer: Endpoint, sockets: set[Connection]) 
     return dial
 
 
-def _lookup(connection: Connection) -> Socket:
+def lookup(connection: Connection) -> Socket:
     args = [str(v) for endpoint in connection for v in endpoint]
     proc = subprocess.run(["/lab/cfip-diag-v2", *args], timeout=2, capture_output=True)
     if proc.returncode or not proc.stdout.endswith(b"\n") or len(proc.stdout) > 96:
@@ -77,8 +106,8 @@ def observe(binding: Binding, stamp) -> Frame:
 
     before = stamp(pid)
     prior = owners()
-    ingress = _lookup(binding.ingress[::-1])
-    dial = _lookup(binding.dial)
+    ingress = lookup(binding.ingress[::-1])
+    dial = lookup(binding.dial)
     present = owners() & prior
     after = stamp(pid)
     if (before.generation != binding.generation or after.generation != binding.generation

@@ -63,6 +63,24 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flow.private_dial(self.binding.ingress, self.edge, snapshot)
 
+    def test_shared_window_requires_exact_open_accounting(self):
+        flows = frozenset({("7", *self.binding.ingress[::-1]), ("8", *self.binding.dial)})
+        flow.shared_checkpoint(self.first, (3, 2), (3, 2), flows)
+        caller = (("127.0.0.1", 6000), self.binding.ingress[1])
+        accepted = flow.Socket(9, 33, 2, 3)
+        active = flows | {("9", *caller[::-1])}
+        step = replace(self.last, opens=4)
+        flow.shared_checkpoint(step, (3, 2), (4, 3), active, (caller, accepted))
+        for counts, held in (((4, 3), flows), ((4, 4), active), ((5, 4), active),
+                             ((4, 3), active | {("10", ("127.0.0.1", 5002), self.edge)})):
+            with self.assertRaises(ValueError):
+                flow.shared_checkpoint(replace(step, opens=counts[0]), (3, 2), counts, held, (caller, accepted))
+        for wrong in (replace(accepted, inode=7), replace(accepted, cookie=32), replace(accepted, cookie=0)):
+            with self.assertRaises(ValueError):
+                flow.shared_checkpoint(step, (3, 2), (4, 3), active, (caller, wrong))
+        with self.assertRaises(ValueError):
+            flow.shared_checkpoint(step, (3, 2), (4, 3), active)
+
 
 if __name__ == "__main__":
     unittest.main()
