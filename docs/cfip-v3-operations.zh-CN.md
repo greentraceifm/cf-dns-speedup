@@ -197,6 +197,10 @@ CFIP-20261218-009 将 064 的错峰窗口从 60 至 112 秒扩展到 30 至 112 
 
 CFIP-20261218-001 起，`counter` 拒绝可附带 `edge_gaps`。`total` 是扣除本次拨号后的同址连接总数，`missing` 依次记录四次读取各自缺失的连接数，`missing_both_final` 是最后两次都未找到的连接数。只统计身份稳定、归属完整且没有计数变化的快照。末两次中任意一次缺失仍拒绝。缺少该诊断字段不能解释为零缺失。不同轮次的计数不可相加推算唯一连接数。
 
+## 三入口对照验收
+
+056 沿用 GitHub Linux 断网测试。每个工作流都须有四组 `ambient_layout` 回执，覆盖 `single`、`triple` 分别配合 `direct`、`bridge`。每组核对 `background_verified=2`、`target_peer_matches=1`、`production_pairs=0`、`cleanup=ok`，同时复查原有 `socks_stage`、并发拒绝和设备计数结果。这些回执可能描述同一个请求，不可累加为多次独立配对。回退时一起恢复 055 的实验模块、夹具、断言和单测，无需操作生产设备。
+
 ## 变更与回读
 
 CFIP-20261218-015 修正 `common_tick_projection` 漏报同址校准时点的问题。使用 Windows 现有时刻表查找本日下个共同计划时点，保留两端选择不一致的结果。半小时预测仍独立记录。

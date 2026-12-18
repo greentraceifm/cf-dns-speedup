@@ -145,12 +145,13 @@ class Ambient:
     generation: tuple[int, int]
     opens: tuple[int, int]
     sockets: dict[Connection, Socket]
+    listeners: frozenset[Endpoint]
 
 
 def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: Endpoint) -> Connection:
     """Identify one new handshake for a subsequent independent peer check.
 
-    This fixture has one listener, no multiplexing and a single remote edge.
+    This fixture has pinned local listeners, no multiplexing and a single remote edge.
     An old socket may move bytes but cannot disappear or change identity.
     Neither the counters nor the set difference alone prove attribution.
     """
@@ -161,8 +162,15 @@ def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: End
     old, now = base.sockets, current.sockets
     if not old or not old.keys() <= now.keys():
         raise ValueError("lost_baseline")
-    if (sum(src == ingress[1] for src, _ in old)*2 != len(old)
-            or any((src == ingress[1]) == (dst == peer) for src, dst in old)):
+    listeners = base.listeners
+    if (listeners != current.listeners or ingress[1] not in listeners
+            or any(ip != "127.0.0.1" or type(port) is not int or not 0 < port < 65536
+                   for ip, port in listeners)
+            or ingress[0] in listeners or peer in listeners):
+        raise ValueError("listener_scope")
+    if (sum(src in listeners for src, _ in old)*2 != len(old)
+            or any((src in listeners) == (dst == peer) or dst in listeners
+                   or (src in listeners and dst[0] != "127.0.0.1") for src, dst in old)):
         raise ValueError("unknown_background")
     for attr in ("inode", "cookie"):
         if len({getattr(s, attr) for s in now.values()}) != len(now):
@@ -175,7 +183,10 @@ def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: End
         if prior and (prior.inode != sock.inode or prior.cookie != sock.cookie
                       or prior.acked > sock.acked or prior.received > sock.received):
             raise ValueError("background_changed")
-    return private_dial(ingress, peer, now.keys() - old.keys())
+    dial = private_dial(ingress, peer, now.keys() - old.keys())
+    if dial[0] in listeners:
+        raise ValueError("listener_scope")
+    return dial
 
 
 def verify_socks_stage(base: Ambient, accepted: Ambient, ready: Ambient, ingress: Connection,
@@ -187,7 +198,7 @@ def verify_socks_stage(base: Ambient, accepted: Ambient, ready: Ambient, ingress
         if (any(type(n) is not int or not 0 <= n < 2**64 for n in vars(sock).values())
                 or not 0 < sock.inode < 2**32 or not 0 < sock.cookie < 2**64-1):
             raise ValueError("invalid_socket")
-    if (accepted.generation != base.generation or len(base.opens) != 2
+    if (accepted.generation != base.generation or accepted.listeners != base.listeners or len(base.opens) != 2
             or any(type(n) is not int for n in accepted.opens)
             or accepted.opens != (base.opens[0]+1, base.opens[1]+1)
             or inbound in base.sockets or accepted.sockets.keys() != base.sockets.keys() | {inbound}
@@ -228,6 +239,7 @@ def verify_local_open(bound: Frame, before: Ambient, after: Ambient, endpoints: 
     """Lab only. Account for a separate loopback pair held across an already bound transfer."""
     binding = bound.binding
     if (before.generation != binding.generation or after.generation != before.generation
+            or before.listeners != after.listeners or binding.ingress[1] not in before.listeners
             or bound.generation != binding.generation or before.sockets.keys() != after.sockets.keys()
             or len(before.opens) != 2 or len(after.opens) != 2
             or any(type(n) is not int or n < 0 for n in (*before.opens, *after.opens))

@@ -14,6 +14,7 @@ class Flow(unittest.TestCase):
         self.binding = flow.Binding("task", "lab", "abc", (501, 1000),
                                     (("127.0.0.1", 4000), ("127.0.0.1", 29080)),
                                     (("127.0.0.1", 5000), self.edge))
+        self.listeners = frozenset({self.binding.ingress[1]})
         self.first = flow.Frame(10, (501, 1000), flow.Socket(7, 31, 66000, 200),
                                 flow.Socket(8, 32, 500, 72000), 3, self.binding)
         self.last = flow.Frame(20, (501, 1000), flow.Socket(7, 31, 20972000, 200),
@@ -109,7 +110,8 @@ class Flow(unittest.TestCase):
     def test_post_binding_open_requires_both_independent_ends(self):
         inbound = self.binding.ingress[::-1]
         dial = self.binding.dial
-        before = flow.Ambient(self.binding.generation, (3, 2), {inbound: self.first.ingress, dial: self.first.dial})
+        before = flow.Ambient(self.binding.generation, (3, 2), {inbound: self.first.ingress, dial: self.first.dial},
+                              self.listeners)
         after = replace(before, opens=(4, 3), sockets={inbound: self.last.ingress, dial: self.last.dial})
         conn = (("127.0.0.1", 5101), ("127.0.0.1", 5102))
         client, server = flow.Socket(10, 61, 0, 0), flow.Socket(11, 62, 0, 0)
@@ -125,7 +127,7 @@ class Flow(unittest.TestCase):
                     {conn: client, conn[::-1]: replace(server, inode=10)}):
             with self.assertRaises(ValueError):
                 flow.verify_local_open(self.first, before, after, bad, prior, prior | set(bad))
-        for mutation in (dict(generation=(501, 1001)), dict(opens=(5, 4)), dict(opens=(4, 2)),
+        for mutation in (dict(generation=(501, 1001)), dict(listeners=frozenset()), dict(opens=(5, 4)), dict(opens=(4, 2)),
                          dict(opens=(4, 3.0)), dict(sockets={inbound: self.first.ingress}),
                          dict(sockets={**after.sockets, conn: client}),
                          dict(sockets={**after.sockets, dial: replace(self.last.dial, cookie=45)}),
@@ -137,7 +139,7 @@ class Flow(unittest.TestCase):
         inbound, dial = self.binding.ingress[::-1], self.binding.dial
         old = {(inbound[0], ("127.0.0.1", 4002)): flow.Socket(10, 55, 20, 40),
                (("127.0.0.1", 5002), self.edge): flow.Socket(11, 56, 10, 50)}
-        base = flow.Ambient(self.first.generation, (4, 2), old)
+        base = flow.Ambient(self.first.generation, (4, 2), old, self.listeners)
         initial = replace(self.first.ingress, acked=2, received=3)
         accept = replace(base, opens=(5, 3), sockets={**old, inbound: initial})
         ready = replace(base, opens=(6, 3), sockets={**old, inbound: self.first.ingress,
@@ -155,6 +157,7 @@ class Flow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "caller_identity"):
             check(inode=float(caller.inode))
         for stage in (base, ready, replace(accept, generation=(501, 1001)), replace(accept, opens=(6, 4)),
+                      replace(accept, listeners=frozenset()),
                       replace(accept, sockets=ready.sockets), replace(accept, sockets={inbound: initial})):
             with self.assertRaises(ValueError):
                 check(stage)
@@ -173,13 +176,40 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(now=now)
 
+    def test_three_inbounds_require_stable_listeners_and_one_unambiguous_new_dial(self):
+        local = "127.0.0.1"
+        a, b = (local, 29081), (local, 29082)
+        listeners = self.listeners | {a, b}
+        old = {(a, (local, 4021)): flow.Socket(10, 40, 20, 4),
+               (b, (local, 4022)): flow.Socket(11, 41, 20, 4),
+               ((local, 5021), self.edge): flow.Socket(12, 42, 4, 20),
+               ((local, 5022), self.edge): flow.Socket(13, 43, 4, 20)}
+        before = flow.Ambient(self.first.generation, (4, 2), old, listeners)
+        ready = replace(before, opens=(6, 3), sockets={
+            **old, self.binding.ingress[::-1]: self.first.ingress, self.binding.dial: self.first.dial})
+
+        def check(base=before, now=ready):
+            return flow.ambient_dial(base, now, self.binding.ingress, self.edge)
+
+        self.assertEqual(check(), self.binding.dial)
+        for invalid in (frozenset(), self.listeners, listeners - self.listeners, listeners - {a},
+                        listeners | {("0.0.0.0", 9999)}, listeners | {self.binding.dial[0]},
+                        listeners | {self.binding.ingress[0]}, listeners | {(local, True)}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check(replace(before, listeners=invalid), replace(ready, listeners=invalid))
+        with self.assertRaisesRegex(ValueError, "listener_scope"):
+            check(now=replace(ready, listeners=listeners | {(local, 29083)}))
+        for unexpected in ((a, (local, 4200)), ((local, 5044), self.edge)):
+            with self.assertRaises(ValueError):
+                check(now=replace(ready, sockets={**ready.sockets, unexpected: flow.Socket(14, 44, 0, 0)}))
+
     def test_unpaired_background_does_not_bind_by_byte_count(self):
         inbound = self.binding.ingress[::-1]
         dial = self.binding.dial
         entry = (inbound[0], ("127.0.0.1", 4002))
         exit_ = (("127.0.0.1", 5002), self.edge)
         old = {entry: flow.Socket(10, 55, 20, 40), exit_: flow.Socket(11, 56, 10, 50)}
-        base = flow.Ambient(self.first.generation, (4, 2), old)
+        base = flow.Ambient(self.first.generation, (4, 2), old, self.listeners)
         sockets = {entry: replace(old[entry], acked=flow.BODY),
                    exit_: replace(old[exit_], received=flow.BODY),
                    inbound: self.first.ingress, dial: self.first.dial}

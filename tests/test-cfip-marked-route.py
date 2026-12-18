@@ -179,7 +179,7 @@ def peer(stack) -> None:
             print(receipt(request, (arrival.upstream_source, EDGE)))
 
 
-def client(topology: str) -> None:
+def client(topology: str, layout: str) -> None:
     lab.verify_wss_listener(EDGE[0], CERT)
     tls = dict(serverName="cfip.test", alpn=["http/1.1"], disableSystemRoot=True,
                certificates=[dict(usage="verify", certificateFile=CERT)])
@@ -196,22 +196,29 @@ def client(topology: str) -> None:
     for race in (True, False):
         with contextlib.ExitStack() as stack:
             shared(stack, profiles[0], race)
+    ordinary = profiles[0]["inbounds"][0]
+    listeners = [ordinary]
+    if layout == "triple":
+        listeners += [dict(ordinary, tag=f"background-{i}", port=ordinary["port"] + i) for i in (1, 2)]
     with contextlib.ExitStack() as stack:
-        ambient(stack, profiles[0], topology)
+        ambient(stack, dict(profiles[0], inbounds=listeners), topology)
 
 
-def snapshot(pid: int) -> flow.Ambient:
+def snapshot(pid: int, expected: frozenset[flow.Endpoint]) -> flow.Ambient:
     initial = lab.quiet_frame(pid)
+    listeners = frozenset(local for local, _ in lab.owned_tcp(pid, "0A"))
+    if listeners != expected:
+        raise lab.EvidenceError("unexpected inbound scope")
     sockets = {}
     for inode, src, dst in initial.flows:
         sock = flow.lookup((src, dst), required_mark=MARK if dst == EDGE else None)
         if str(sock.inode) != inode or (src, dst) in sockets:
             raise lab.EvidenceError("unstable ambient socket")
         sockets[src, dst] = sock
-    if lab.quiet_frame(pid) != initial:
+    if lab.quiet_frame(pid) != initial or {local for local, _ in lab.owned_tcp(pid, "0A")} != listeners:
         raise lab.EvidenceError("changed ambient snapshot")
     stamp = initial.stamp
-    return flow.Ambient(stamp.generation, (stamp.active, stamp.passive), sockets)
+    return flow.Ambient(stamp.generation, (stamp.active, stamp.passive), sockets, listeners)
 
 
 def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Socket]:
@@ -233,6 +240,10 @@ def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Soc
 def ambient(stack, config: dict, topology: str) -> None:
     """Observe only after two unknown same-edge transfers have started."""
     port = config["inbounds"][0]["port"]
+    expected = frozenset((item["listen"], item["port"]) for item in config["inbounds"])
+    background_ports = [item["port"] for item in config["inbounds"][1:]] or [port, port]
+    if len(background_ports) != 2 or len(expected) != len(config["inbounds"]) or len(config["outbounds"]) != 1:
+        raise lab.EvidenceError("unexpected ambient profile")
     pid = start(stack, config, (lab.LOOPBACK, port))
     profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
     gates = threading.Barrier(3, timeout=10)
@@ -243,21 +254,25 @@ def ambient(stack, config: dict, topology: str) -> None:
         if not event.wait(12):
             raise lab.EvidenceError("background gate timeout")
 
-    def fetch(before, first=None, middle=None, observe=None):
-        return lab.download(port, PORT, lab.LOOPBACK, None, first_block=first, mid_body=middle,
+    def capture():
+        return snapshot(pid, expected)
+
+    def fetch(before, first=None, middle=None, observe=None, *, entry=port):
+        return lab.download(entry, PORT, lab.LOOPBACK, None, first_block=first, mid_body=middle,
                             tls_context=ssl.create_default_context(cafile=CERT), before_get=before,
                             observe_caller=observe)
 
-    def background():
-        return fetch(lambda _: True, lambda _: hold(move), lambda: hold(finish))
+    def background(entry):
+        return fetch(lambda _: True, lambda _: hold(move), lambda: hold(finish), entry=entry)
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        background_tasks = [pool.submit(background) for _ in range(2)]
+        background_tasks = [pool.submit(background, entry) for entry in background_ports]
         try:
             gates.wait()
             prior_control = local_control(stack)
-            prior = snapshot(pid)
-            if len(prior.sockets) != 4:
+            prior = capture()
+            callers = [conn[::-1] for conn in prior.sockets if conn[0] in expected]
+            if len(prior.sockets) != 4 or sorted(dst[1] for _, dst in callers) != sorted(background_ports):
                 raise lab.EvidenceError("missing background")
 
             stages = []
@@ -269,7 +284,9 @@ def ambient(stack, config: dict, topology: str) -> None:
                 if caller.inode != inode or inode != os.fstat(sock.fileno()).st_ino:
                     raise lab.EvidenceError("wrong request descriptor")
                 # Snapshot the proxy before the caller sends the SOCKS destination.
-                stages.append((conn, inode, caller, snapshot(pid) if not stages else None))
+                if conn[1] != (lab.LOOPBACK, port):
+                    raise lab.EvidenceError("probe reached a background listener")
+                stages.append((conn, inode, caller, capture() if not stages else None))
 
             def staged_dial(start, current, ingress, substitute=None):
                 (original, inode, caller, accepted), (final, last_inode, established, _) = stages
@@ -281,11 +298,8 @@ def ambient(stack, config: dict, topology: str) -> None:
                                                request_inode=inode)
 
             def reject_hidden(ingress):
-                before = snapshot(pid)
+                before = capture()
                 staged_dial(prior, before, ingress)
-                callers = [conn[::-1] for conn in prior.sockets if conn[0] == ingress[1]]
-                if len(callers) != 2:
-                    raise lab.EvidenceError("missing alternative callers")
                 for other in callers:
                     try:
                         staged_dial(prior, before, ingress, flow.lookup(other))
@@ -313,7 +327,7 @@ def ambient(stack, config: dict, topology: str) -> None:
                         raise
                 else:
                     raise lab.EvidenceError("old control accepted")
-                now = snapshot(pid)
+                now = capture()
                 if (before.generation != now.generation or now.opens != tuple(n+1 for n in before.opens)
                         or len(now.sockets) != 6 or now.sockets.keys() != before.sockets.keys()
                         or any((s.inode, s.cookie) != (now.sockets[c].inode, now.sockets[c].cookie)
@@ -333,7 +347,7 @@ def ambient(stack, config: dict, topology: str) -> None:
             until = time.monotonic()+2
             while (len(lab.owned_tcp(pid)) > 4 or lab.owned_tcp(pid, "08")) and time.monotonic() < until:
                 time.sleep(.01)
-            base = snapshot(pid)
+            base = capture()
             if base.sockets.keys() != prior.sockets.keys():
                 raise lab.EvidenceError("background disappeared")
             frames = []
@@ -342,7 +356,7 @@ def ambient(stack, config: dict, topology: str) -> None:
             task, session = uuid.uuid4().hex, uuid.uuid4().hex
 
             def inspect(ingress):
-                current = snapshot(pid)
+                current = capture()
                 dial = flow.ambient_dial(base, current, ingress, EDGE)
                 if dial[0][0] != CLIENT or ingress not in lab.owned_tcp(os.getpid()):
                     raise lab.EvidenceError("wrong caller or egress")
@@ -364,7 +378,7 @@ def ambient(stack, config: dict, topology: str) -> None:
                 # Let the target handshake's final ACK drain before the negative control.
                 time.sleep(.2)
                 device.begin(frames[-1])
-                paused = snapshot(pid)
+                paused = capture()
                 if staged_dial(base, paused, ingress) != frames[-1].binding.dial:
                     raise lab.EvidenceError("SOCKS dial changed")
                 move.set()
@@ -386,7 +400,7 @@ def ambient(stack, config: dict, topology: str) -> None:
                 # Keep both ends outside Xray and alive until the HTTP body is verified.
                 prior_local = lab.owned_tcp(os.getpid())
                 extra.update(local_control(stack))
-                after = snapshot(pid)
+                after = capture()
                 flow.verify_local_open(frames[-1], before, after, extra, prior_local, lab.owned_tcp(os.getpid()))
                 frames.append(flow.observe(frames[-1].binding, lab.tcp_stamp, required_mark=MARK))
 
@@ -562,7 +576,9 @@ def exercise(stack, config: dict, password: str | None, topology: str) -> None:
 
 
 if __name__ == "__main__":
-    role, topology = ("peer", "direct") if sys.argv[1:] == ["peer"] else sys.argv[1:]
+    role, topology, layout = ("peer", "direct", "single") if sys.argv[1:] == ["peer"] else sys.argv[1:]
+    if layout not in {"single", "triple"}:
+        raise SystemExit("unknown inbound layout")
     check_interfaces(role, topology)
     if hashlib.sha256(lab.XRAY.read_bytes()).hexdigest() != lab.XRAY_SHA:
         raise SystemExit("unexpected topology or binary")
@@ -570,4 +586,4 @@ if __name__ == "__main__":
         with contextlib.ExitStack() as resources:
             peer(resources)
     else:
-        client(topology)
+        client(topology, layout)

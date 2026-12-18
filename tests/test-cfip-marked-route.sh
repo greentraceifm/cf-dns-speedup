@@ -35,6 +35,7 @@ isolated_pid() {
 base=(--detach --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
       --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m' --memory 256m --pids-limit 96
       --mount "type=bind,src=$lab/marked,dst=/lab,readonly")
+for layout in single triple; do
 for topology in direct bridge; do
 peer=
 client=
@@ -77,7 +78,7 @@ for _ in {1..100}; do
     sleep .1
 done
 grep -qx READY "$lab/peer"
-timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client "$topology" >"$lab/client"
+timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client "$topology" "$layout" >"$lab/client"
 [[ $(timeout 5 docker wait "$counter") == 0 ]]
 timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
@@ -100,6 +101,7 @@ awk '
 cleanup
 trap - EXIT
 echo "LAB_OK topology=$topology peer_matches=5 port_flows=3 production_pairs=0 cleanup=ok"
+echo "LAB_OK ambient_layout=$layout topology=$topology background_verified=2 target_peer_matches=1 production_pairs=0 cleanup=ok"
 echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
@@ -107,4 +109,5 @@ echo 'LAB_OK socks_stage caller_verified=1 accept_only=1 new_edge=1 peer_matches
 echo 'LAB_OK device_witness matched_flows=3 wrong_device_bytes=0 wrong_port_bytes=0 peer_matches=3 production_pairs=0 cleanup=ok'
 echo 'LAB_OK link_counts matched_flows=3 same_peer_background=2 paused_delta=0 caps_dropped=1 raw_send_denied=1 wrong_device=0 wrong_port=0 drops=0 payload_copied=0 production_pairs=0 cleanup=ok'
 echo 'LAB_OK post_binding_open independent_ends=2 active_delta=1 passive_delta=1 stale_pair_rejected=1 midpoint=ok peer_matches=1 production_pairs=0 cleanup=ok'
+done
 done
