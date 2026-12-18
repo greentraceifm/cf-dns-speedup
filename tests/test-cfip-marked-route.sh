@@ -26,7 +26,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=cfip.test \
     -out "$lab/marked/cert.pem" -keyout "$lab/key.pem" 2>/dev/null
 chmod 0444 "$lab/key.pem"
 base=(--detach --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
-      --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m --memory 256m --pids-limit 96
+      --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m' --memory 256m --pids-limit 96
       --mount "type=bind,src=$lab/marked,dst=/lab,readonly")
 peer=$(docker run "${base[@]}" --user 65534:65534 \
     --mount "type=bind,src=$lab/key.pem,dst=/key.pem,readonly" "$image" sleep 120)
