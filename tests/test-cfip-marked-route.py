@@ -20,6 +20,8 @@ import native_lab as lab
 CLIENT = "192.0.2.1"
 EDGE = ("192.0.2.2", lab.UPSTREAM_PORT)
 PORT = 24444
+REDIRECT = lab.ORDINARY_PORT + 1
+UDP = lab.ORDINARY_PORT + 2
 MARK = 73
 CERT = "/lab/cert.pem"
 IDENTITY = str(uuid.uuid5(uuid.NAMESPACE_DNS, "cfip.fixture.invalid"))
@@ -201,24 +203,46 @@ def client(topology: str, layout: str) -> None:
     if layout == "triple":
         listeners += [dict(ordinary, tag=f"background-{i}", port=ordinary["port"] + i) for i in (1, 2)]
     with contextlib.ExitStack() as stack:
+        if layout == "mixed":
+            for network, port, mode in (("tcp", REDIRECT, "redirect"), ("udp", UDP, "tproxy")):
+                listeners.append(dict(ordinary, tag=f"background-{network}", protocol="tunnel", port=port,
+                                      settings=dict(network=network, followRedirect=True),
+                                      streamSettings=dict(sockopt=dict(tproxy=mode))))
+            # Only the fixed loopback origin in this network-none client. No host rules.
+            nft("-f", "-", rules=f"""
+create table ip cfip_redirect
+add chain ip cfip_redirect output {{ type nat hook output priority dstnat; }}
+add rule ip cfip_redirect output oifname "lo" ip daddr {lab.LOOPBACK} tcp dport {PORT} redirect to :{REDIRECT}
+""")
+            stack.callback(nft, "delete", "table", "ip", "cfip_redirect")
         ambient(stack, dict(profiles[0], inbounds=listeners), topology)
 
 
-def snapshot(pid: int, expected: frozenset[flow.Endpoint]) -> flow.Ambient:
+def listener_ids(pid: int, tcp: frozenset[flow.Endpoint], udp: frozenset[flow.Endpoint]) -> tuple:
+    ids = []
+    for protocol, state, expected in (("tcp", "0A", tcp), ("udp", "07", udp)):
+        sockets = lab.owned_ipv4(pid, protocol, state)
+        if sockets.keys() != {(addr, ("0.0.0.0", 0)) for addr in expected}:
+            raise lab.EvidenceError("unexpected inbound scope")
+        ids.extend((protocol, addr, inode) for (addr, _), inode in sockets.items())
+    return tuple(sorted(ids))
+
+
+def snapshot(pid: int, expected: frozenset[flow.Endpoint], udp: frozenset[flow.Endpoint],
+             pinned: tuple) -> flow.Ambient:
     initial = lab.quiet_frame(pid)
-    listeners = frozenset(local for local, _ in lab.owned_tcp(pid, "0A"))
-    if listeners != expected:
-        raise lab.EvidenceError("unexpected inbound scope")
+    if listener_ids(pid, expected, udp) != pinned:
+        raise lab.EvidenceError("inbound replaced")
     sockets = {}
     for inode, src, dst in initial.flows:
         sock = flow.lookup((src, dst), required_mark=MARK if dst == EDGE else None)
         if str(sock.inode) != inode or (src, dst) in sockets:
             raise lab.EvidenceError("unstable ambient socket")
         sockets[src, dst] = sock
-    if lab.quiet_frame(pid) != initial or {local for local, _ in lab.owned_tcp(pid, "0A")} != listeners:
+    if lab.quiet_frame(pid) != initial or listener_ids(pid, expected, udp) != pinned:
         raise lab.EvidenceError("changed ambient snapshot")
     stamp = initial.stamp
-    return flow.Ambient(stamp.generation, (stamp.active, stamp.passive), sockets, listeners)
+    return flow.Ambient(stamp.generation, (stamp.active, stamp.passive), sockets, expected)
 
 
 def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Socket]:
@@ -240,11 +264,23 @@ def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Soc
 def ambient(stack, config: dict, topology: str) -> None:
     """Observe only after two unknown same-edge transfers have started."""
     port = config["inbounds"][0]["port"]
-    expected = frozenset((item["listen"], item["port"]) for item in config["inbounds"])
-    background_ports = [item["port"] for item in config["inbounds"][1:]] or [port, port]
-    if len(background_ports) != 2 or len(expected) != len(config["inbounds"]) or len(config["outbounds"]) != 1:
+    def endpoints(network):
+        return frozenset((item["listen"], item["port"]) for item in config["inbounds"]
+                         if item.get("settings", {}).get("network", "tcp") == network)
+
+    expected, udp = endpoints("tcp"), endpoints("udp")
+    background_ports = [item["port"] for item in config["inbounds"][1:] if item["protocol"] == "socks"]
+    if udp:
+        if udp != {(lab.LOOPBACK, UDP)} or expected != {(lab.LOOPBACK, port), (lab.LOOPBACK, REDIRECT)}:
+            raise lab.EvidenceError("invalid mixed fixture")
+        background_ports = [port, PORT]
+    if not background_ports:
+        background_ports = [port, port]
+    if (len(background_ports) != 2 or len(expected)+len(udp) != len(config["inbounds"])
+            or len(config["outbounds"]) != 1):
         raise lab.EvidenceError("unexpected ambient profile")
     pid = start(stack, config, (lab.LOOPBACK, port))
+    pinned = listener_ids(pid, expected, udp)
     profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
     gates = threading.Barrier(3, timeout=10)
     move, finish = threading.Event(), threading.Event()
@@ -255,12 +291,12 @@ def ambient(stack, config: dict, topology: str) -> None:
             raise lab.EvidenceError("background gate timeout")
 
     def capture():
-        return snapshot(pid, expected)
+        return snapshot(pid, expected, udp, pinned)
 
     def fetch(before, first=None, middle=None, observe=None, *, entry=port):
         return lab.download(entry, PORT, lab.LOOPBACK, None, first_block=first, mid_body=middle,
                             tls_context=ssl.create_default_context(cafile=CERT), before_get=before,
-                            observe_caller=observe)
+                            observe_caller=observe, redirected=entry == PORT)
 
     def background(entry):
         return fetch(lambda _: True, lambda _: hold(move), lambda: hold(finish), entry=entry)
@@ -271,9 +307,9 @@ def ambient(stack, config: dict, topology: str) -> None:
             gates.wait()
             prior_control = local_control(stack)
             prior = capture()
-            callers = [conn[::-1] for conn in prior.sockets if conn[0] in expected]
-            if len(prior.sockets) != 4 or sorted(dst[1] for _, dst in callers) != sorted(background_ports):
-                raise lab.EvidenceError("missing background")
+            # REDIRECT changes the accepted endpoint, not getpeername() on the client.
+            callers = flow.background_callers(prior, lab.owned_tcp(os.getpid()), background_ports,
+                                              (PORT, REDIRECT) if udp else None)
 
             stages = []
 
@@ -419,7 +455,8 @@ def ambient(stack, config: dict, topology: str) -> None:
             request = fetch(admit, first_block, midpoint, observe_caller)
             device.finish(frames[0], frames[2])
             final = lab.tcp_stamp(pid)
-            if (not request or len(frames) != 5 or final.generation != base.generation
+            if (listener_ids(pid, expected, udp) != pinned or not request or len(frames) != 5
+                    or final.generation != base.generation
                     or (final.active, final.passive) != (base.opens[0]+3, base.opens[1]+2)):
                 raise lab.EvidenceError("unexpected activity during probe")
             result = flow.verify(frames[0].binding, frames[-1].binding, frames, EDGE, http=200,
@@ -577,7 +614,7 @@ def exercise(stack, config: dict, password: str | None, topology: str) -> None:
 
 if __name__ == "__main__":
     role, topology, layout = ("peer", "direct", "single") if sys.argv[1:] == ["peer"] else sys.argv[1:]
-    if layout not in {"single", "triple"}:
+    if layout not in {"single", "triple", "mixed"}:
         raise SystemExit("unknown inbound layout")
     check_interfaces(role, topology)
     if hashlib.sha256(lab.XRAY.read_bytes()).hexdigest() != lab.XRAY_SHA:

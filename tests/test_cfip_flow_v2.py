@@ -203,6 +203,32 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(now=replace(ready, sockets={**ready.sockets, unexpected: flow.Socket(14, 44, 0, 0)}))
 
+    def test_redirected_background_requires_both_original_callers(self):
+        local = "127.0.0.1"
+        socks = self.binding.ingress[1]
+        redirect, origin = (local, 21071), (local, 24444)
+        a, b = (local, 4101), (local, 4102)
+        sockets = {(socks, a): self.first.ingress, (redirect, b): flow.Socket(10, 40, 20, 4),
+                   ((local, 5021), self.edge): flow.Socket(12, 42, 4, 20),
+                   ((local, 5022), self.edge): flow.Socket(13, 43, 4, 20)}
+        prior = flow.Ambient(self.first.generation, (4, 2), sockets, self.listeners | {redirect})
+        owned = {(a, socks), (b, origin)}
+
+        def check(observed=owned, mapping=(24444, 21071), sample=prior):
+            return flow.background_callers(sample, observed, [socks[1], origin[1]], mapping)
+
+        self.assertEqual(check(), owned)
+        for incorrect in (set(), {(a, socks)}, {(a, socks), (b, redirect)}, {(b, socks), (a, origin)}):
+            with self.assertRaises(ValueError):
+                check(observed=incorrect)
+        for wrong in (None, (21071, 24444), (24444, socks[1]), (24444, 21072)):
+            with self.assertRaises(ValueError):
+                check(mapping=wrong)
+        with self.assertRaises(ValueError):
+            check(sample=replace(prior, listeners=prior.listeners | {origin}))
+        with self.assertRaises(ValueError):
+            check(sample=replace(prior, sockets={**sockets, self.binding.dial: self.first.dial}))
+
     def test_unpaired_background_does_not_bind_by_byte_count(self):
         inbound = self.binding.ingress[::-1]
         dial = self.binding.dial

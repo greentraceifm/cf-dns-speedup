@@ -148,6 +148,30 @@ class Ambient:
     listeners: frozenset[Endpoint]
 
 
+def background_callers(prior: Ambient, owned: set[Connection], ports: list[int],
+                       redirect: tuple[int, int] | None) -> set[Connection]:
+    """Recover only the two controlled lab callers for substitution tests, never a dial."""
+    local = "127.0.0.1"
+    if redirect:
+        original, translated = redirect
+        if (ports.count(original) != 1 or (local, original) in prior.listeners
+                or (local, translated) not in prior.listeners or translated in ports):
+            raise ValueError("redirect_scope")
+    accepted = {conn for conn in prior.sockets if conn[0] in prior.listeners}
+    if len(prior.sockets) != 4 or len(accepted) != 2:
+        raise ValueError("missing_background")
+    callers = set()
+    for listener, src in accepted:
+        if src[0] != local or listener[0] != local:
+            raise ValueError("nonlocal_background")
+        dst = (local, original) if redirect and listener[1] == translated else listener
+        callers.add((src, dst))
+    if (len(callers) != 2 or not callers <= owned
+            or sorted(dst[1] for _, dst in callers) != sorted(ports)):
+        raise ValueError("background_caller")
+    return callers
+
+
 def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: Endpoint) -> Connection:
     """Identify one new handshake for a subsequent independent peer check.
 

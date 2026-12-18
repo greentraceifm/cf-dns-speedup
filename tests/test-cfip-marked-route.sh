@@ -35,7 +35,7 @@ isolated_pid() {
 base=(--detach --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
       --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m' --memory 256m --pids-limit 96
       --mount "type=bind,src=$lab/marked,dst=/lab,readonly")
-for layout in single triple; do
+for layout in single triple mixed; do
 for topology in direct bridge; do
 peer=
 client=
@@ -102,6 +102,9 @@ cleanup
 trap - EXIT
 echo "LAB_OK topology=$topology peer_matches=5 port_flows=3 production_pairs=0 cleanup=ok"
 echo "LAB_OK ambient_layout=$layout topology=$topology background_verified=2 target_peer_matches=1 production_pairs=0 cleanup=ok"
+if [[ $layout == mixed ]]; then
+    echo "LAB_OK mixed_inbounds topology=$topology socks_background=1 redirected_background=1 udp_listener=1 udp_transfers=0 production_pairs=0 cleanup=ok"
+fi
 echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'

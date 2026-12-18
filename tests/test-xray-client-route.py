@@ -190,6 +190,12 @@ def read_exact(stream, length):
 
 
 def owned_tcp(pid, state="01"):
+    return set(owned_ipv4(pid, "tcp", state))
+
+
+def owned_ipv4(pid, protocol, state):
+    if protocol not in {"tcp", "udp"}:
+        raise EvidenceError("unexpected socket table")
     inodes = set()
     for fd in Path(f"/proc/{pid}/fd").iterdir():
         try:
@@ -203,11 +209,14 @@ def owned_tcp(pid, state="01"):
         address, port = raw.split(":")
         return socket.inet_ntoa(bytes.fromhex(address)[::-1]), int(port, 16)
 
-    flows = set()
-    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+    flows = {}
+    for line in Path("/proc/net", protocol).read_text().splitlines()[1:]:
         row = line.split()
         if row[3] == state and row[9] in inodes:
-            flows.add((endpoint(row[1]), endpoint(row[2])))
+            conn = endpoint(row[1]), endpoint(row[2])
+            if conn in flows:
+                raise EvidenceError("ambiguous owned IPv4 socket")
+            flows[conn] = row[9]
     return flows
 
 
@@ -450,7 +459,12 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
-             tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None):
+             tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None,
+             redirected=False):
+    if redirected and (port != origin_port or expected_peer != LOOPBACK or request is not None
+                       or password is not None or on_connect or observe_caller or curl_cert or not tls_context
+                       or not before_get or not first_block or not mid_body):
+        raise EvidenceError("redirect is limited to the fixed loopback TLS fixture")
     if observe_caller and (curl_cert or not tls_context or not before_get):
         raise EvidenceError("caller observations require both native socket checkpoints")
     if curl_cert:
@@ -460,24 +474,25 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
     with contextlib.ExitStack() as stack:
         sock = stack.enter_context(socket.create_connection((LOOPBACK, port), timeout=10))
         stream = stack.enter_context(sock.makefile("rb"))
-        expected_auth = b"\x01\x00" if password is not None else b"\x05\x00"
-        if socks_auth(sock, stream, password) != expected_auth:
-            raise ConnectionError("SOCKS negotiation failed")
-        if on_connect:
-            on_connect(sock.getsockname())
-        if observe_caller:
-            observe_caller(sock)
-        name = (FIXED_HOST if request is None else f"{request}.route.test").encode("ascii")
-        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", origin_port))
-        prefix = read_exact(stream, 4)
-        if prefix[:3] != b"\x05\x00\x00":
-            raise ConnectionError("SOCKS connect failed")
-        address_size = {1: 4, 4: 16}.get(prefix[3])
-        if address_size is None:
-            if prefix[3] != 3:
-                raise AssertionError("unexpected SOCKS address type")
-            address_size = read_exact(stream, 1)[0]
-        read_exact(stream, address_size + 2)
+        if not redirected:
+            expected_auth = b"\x01\x00" if password is not None else b"\x05\x00"
+            if socks_auth(sock, stream, password) != expected_auth:
+                raise ConnectionError("SOCKS negotiation failed")
+            if on_connect:
+                on_connect(sock.getsockname())
+            if observe_caller:
+                observe_caller(sock)
+            name = (FIXED_HOST if request is None else f"{request}.route.test").encode("ascii")
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", origin_port))
+            prefix = read_exact(stream, 4)
+            if prefix[:3] != b"\x05\x00\x00":
+                raise ConnectionError("SOCKS connect failed")
+            address_size = {1: 4, 4: 16}.get(prefix[3])
+            if address_size is None:
+                if prefix[3] != 3:
+                    raise AssertionError("unexpected SOCKS address type")
+                address_size = read_exact(stream, 1)[0]
+            read_exact(stream, address_size + 2)
         if tls_context:
             stream.close()
             sock = stack.enter_context(tls_context.wrap_socket(sock, server_hostname=FIXED_HOST))
