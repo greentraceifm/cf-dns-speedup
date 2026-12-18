@@ -78,7 +78,7 @@ compare_samples() {
 
 local_tuple() {
     # Match both directions on VM36 only. No claim about NAT at a later hop.
-    timeout 2 awk -v local_ip="$src" -v local_port="$port" -v remote_ip="$active" '
+    timeout 2 awk -v local_ip="$src" -v local_port="$port" -v remote_ip="$active" -f - "$1" <<'AWK'
       function count_of(v,key,    n) {
         if (index(v,key "=")!=1) return -1
         n=substr(v,length(key)+2)
@@ -104,7 +104,8 @@ local_tuple() {
       END {
         if (seen!=1 || bad) exit 1
         printf "%.0f %.0f %.0f %.0f\n",packets[11],bytes[11],packets[17],bytes[17]
-      }'
+      }
+AWK
 }
 
 compare_tuples() {
@@ -137,11 +138,11 @@ audit_socket() {
     port=$((16#$hex))
     first=$(sample_socket) || return $?
     if [[ $mode == local_tuple ]]; then
-        before=$(local_tuple </proc/net/nf_conntrack) || return 1
+        before=$(local_tuple /proc/net/nf_conntrack) || return 1
     fi
     sleep 1 || return 1
     if [[ $mode == local_tuple ]]; then
-        after=$(local_tuple </proc/net/nf_conntrack) || return 1
+        after=$(local_tuple /proc/net/nf_conntrack) || return 1
         compare_tuples "$before" "$after" || return 1
     fi
     last=$(sample_socket) || return $?

@@ -212,7 +212,12 @@ class SocketAudit(unittest.TestCase):
             self.assertNotEqual(self.shell(f"compare_samples 17 '{row}' '{row}'").returncode, 0)
 
     def test_local_reverse_tuple_is_unique_and_exact(self):
-        program = "PATH=/usr/bin:$PATH\nsrc=192.0.2.1 port=8000 active=192.0.2.2 local_tuple"
+        program = """PATH=/usr/bin:$PATH
+fixture=$(mktemp)
+trap 'rm -f "$fixture"' EXIT
+cat >"$fixture"
+src=192.0.2.1 port=8000 active=192.0.2.2 local_tuple "$fixture"
+"""
         row = LocalAccounting().frame().splitlines()[-1] + "\n"
         unrelated = row.replace("8000", "8001")
         good = self.shell(program, unrelated + row)
@@ -248,12 +253,14 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                                             ("return 1", data, "INCONCLUSIVE\n"),
                                             ("kill -TERM $$", data, ""),
                                             ("return 0", b"altered", "")):
-                command = fixture + f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d"
-                result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
-                                        timeout=5, capture_output=True)
-                self.assertEqual(result.stdout.decode(), expected)
-                self.assertEqual(result.returncode == 0, bool(expected))
-                self.assertEqual(list(Path(temp).iterdir()), [])
+                for mode in ("", " local_tuple"):
+                    reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TUPLE_OBSERVED") if mode else expected
+                    command = fixture + f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d{mode}"
+                    result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
+                                            timeout=5, capture_output=True)
+                    self.assertEqual(result.stdout.decode(), reply)
+                    self.assertEqual(result.returncode == 0, bool(reply))
+                    self.assertEqual(list(Path(temp).iterdir()), [])
 
 
 class LocalAccounting(unittest.TestCase):
