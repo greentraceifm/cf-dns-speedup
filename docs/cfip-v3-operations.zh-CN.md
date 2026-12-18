@@ -2,6 +2,10 @@
 
 ## V3.4 只读路径复核
 
+044 起先检查 `status` 和 `trusted_reasons`。v1 观察器无法签发会话级证据，结构完整的阻断报告输出 JSON 并返回 1。若只收到 `CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot`，丢弃本轮，不能把缺失快照计成零样本。`legacy_status`、`legacy_reasons`、`legacy_pairs` 和 `legacy_missing_pairs` 单独描述旧统计。`trusted_pairs` 和 `trusted_missing_pairs` 才用于可信进度。`review_snapshot_changed` 要求重新核对新增材料。来源真实性和独立性均须另行核实。
+
+`windows_capacity.minimum_shortfall` 假设以后所有可用时点都能产生可信配对。`legacy_minimum_shortfall` 仅供对照。现有观察器下可新增可信对数看 `trusted_additional_pairs_with_current_observer`，实际仍缺的数量看 `trusted_shortfall_with_current_observer`。不以日程容量推断资格或延长计划。回退时停用新版只读报告，保留账本，旧版状态与退出码禁止用于准入。
+
 042 仅在单次人工诊断中运行 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-socket`。默认关闭。先核对固定环境、五槽及原厂配置投影。在 `.140` 临时编译固定摘要制品，经本机再次校验后传送到 VM36 私有 tmpfs 目录。目标主机检查内核和挂载选项，逐次复核制品。只读现有一个 IPv4 套接字，检查后立即删除制品和空目录。禁止加入定时任务。该选项会写入临时文件，不变更安装目录或持久配置。
 
 `SOCKET_OBSERVED` 表示内核身份及标记可核实。`MARK_ABSENT`、`MARK_MISMATCH` 或 `INCONCLUSIVE` 分别表示缺标记、标记不一致或检查无定论。检查中断、异常输出或退出失败时不采信结果。检查 `.140` 的 `/tmp/cfip-compat.*` 和 VM36 的 `/tmp/cfip-kdiag.*` 有无本次遗留。确认临时目录归属及摘要后仅移除本次文件及空目录。停用该参数即回退，保留原始账本和所有保护。
@@ -53,7 +57,7 @@
 
 在具备现有受限读取权限的维护机运行 `python -B tools/cfip_path_review.py --environment-pin ENV_SHA256`。使用独立核准的环境摘要，禁止从本次输出自动更新。工具读取原有生产审计、库存、资格和预算。前后快照不一致时丢弃本轮。命令不调用下载、修改仓库外账本或签发资格。
 
-`BLOCKED` 且有 `coverage` 表示样本不足，`deviation` 表示偏差或趋势超限。`PENDING_REVIEW` 仅表示统计条件已满足。`session_pairs=null` 表示当前来源无会话级观察能力。`other_reserved_bytes` 是总预扣减去本机可核对预扣。`forecast` 仅模拟当天剩余时段，不承诺待测任务已经执行。
+`coverage` 表示样本或时段覆盖不足，`deviation` 表示偏差或趋势超限。`legacy_status=PENDING_REVIEW` 仅表示历史统计条件已满足。`session_pairs=null` 表示当前来源无会话级观察能力。`other_reserved_bytes` 是总预扣减去本机可核对预扣。`forecast` 仅模拟当天剩余时段，不承诺待测任务已经执行。
 
 评审人从独立来源取得原始材料，检查[八项条件](cfip-v34-path-review.zh-CN.md)，按 `cfip.path.review.v1` 提供 `schema`、`evidence_sha256`、`checks` 和 `review`。内层 `cfip.review.v2` 绑定批准时间、有效期、环境、校准回执和配对。使用 `--review PRIVATE_JSON --review-pin APPROVED_SHA256` 同时传入文件和独立渠道已核准的规范摘要。`REVIEW_ONLY` 只确认材料一致。`newer_evidence=true` 时核对新增样本，不把历史审批扩大到新材料。
 

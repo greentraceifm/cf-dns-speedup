@@ -12,6 +12,7 @@ import cfip_rotation as rotation
 import cfip_schedule as schedule
 
 SCHEMA = "cfip.path.dossier.v1"
+REQUIRED_PAIRS = 20
 CHECKS = ("request_binding", "verified_tcp_peer", "egress", "transport", "target",
           "dialer_difference", "sample_order", "independent_observation")
 
@@ -134,9 +135,13 @@ def dossier(records: list[dict], now: int, current: dict, pin: str) -> dict:
                     receipts=[r["source_sha256"] for r in group], pairs_sha256=fingerprint(pairs),
                     flows_sha256=fingerprint(sorted(flows)), required_checks=list(CHECKS),
                     by_order=by_order)
-    return dict(schema=SCHEMA, status="BLOCKED" if reasons else "PENDING_REVIEW", reasons=reasons,
-                evidence=evidence, evidence_sha256=fingerprint(evidence), production_samples=0,
-                apply=False, production_authorized=False)
+    report = dict(schema=SCHEMA, legacy_status="BLOCKED" if reasons else "PENDING_REVIEW",
+                  legacy_reasons=reasons, legacy_observer="v1", legacy_pairs=stats["pairs"],
+                  legacy_missing_pairs=stats["missing_pairs"], session_observer="UNAVAILABLE",
+                  session_pairs=None, evidence=evidence, evidence_sha256=fingerprint(evidence),
+                  production_samples=0, apply=False, production_authorized=False)
+    gate_v1(report)
+    return report
 
 
 def check_witness(records: list[dict], report: dict, witness: dict, witness_pin: str) -> dict:
@@ -226,7 +231,7 @@ def check_review(records: list[dict], current: dict, now: int, pin: str, attesta
     snapshot = [r for r in records if r["start"] <= approved]
     original = dossier(snapshot, approved, current, pin)
     latest = dossier(records, now, current, pin)
-    if (latest["status"] != "PENDING_REVIEW" or original["status"] != "PENDING_REVIEW"
+    if (latest["legacy_status"] != "PENDING_REVIEW" or original["legacy_status"] != "PENDING_REVIEW"
             or attestation["evidence_sha256"] != original["evidence_sha256"]
             or original["evidence"]["receipts"] != review["calibration_receipts"]):
         raise ValueError("inconsistent evidence")
@@ -297,7 +302,7 @@ def windows_capacity(now: int, through: date, attempts: list[dict], missing: int
                      *, since: int | None = None) -> dict:
     """Optimistic ceiling only. Never extend the owner, reserve traffic or credit future pairs."""
     if (type(now) is not int or now <= 0 or type(through) is not date or type(attempts) is not list
-            or type(missing) is not int or not 0 <= missing <= 20 or type(reserved) is not int
+            or type(missing) is not int or not 0 <= missing <= REQUIRED_PAIRS or type(reserved) is not int
             or not 0 <= reserved <= schedule.LIMIT
             or since is not None and (type(since) is not int or not 0 < since <= now)):
         raise ValueError("windows snapshot")
@@ -355,6 +360,29 @@ def windows_capacity(now: int, through: date, attempts: list[dict], missing: int
                 daily=daily, simulated=True, apply=False, production_samples=0)
 
 
+def gate_v1(report: dict) -> None:
+    """Keep v1 statistics reproducible without giving them session-level credit."""
+    metrics = report["evidence"]["metrics"]
+    if (report["legacy_observer"] != "v1" or report["legacy_pairs"] != metrics["pairs"]
+            or report["session_observer"] != "UNAVAILABLE" or report["session_pairs"] is not None):
+        raise ValueError("unexpected observer or pair count")
+    review = report.get("review")
+    witness = review["witness"] if review else report.get("witness")
+    # A pinned comparison checks consistency only. Its source and independence
+    # cannot be authenticated by this version of the observer.
+    missing = ["session_observer_unavailable"]
+    if witness is None:
+        missing.extend(("request_binding_missing", "egress_evidence_missing"))
+    else:
+        missing.extend(("source_authenticity_unverified", "source_independence_unverified"))
+    if not review or review["scope"] != "bound_observations":
+        missing.append("bound_review_missing")
+    elif review["newer_evidence"]:
+        missing.append("review_snapshot_changed")
+    report.update(trusted_pairs=0, trusted_missing_pairs=REQUIRED_PAIRS, trusted_status="BLOCKED",
+                  trusted_reasons=missing, status="BLOCKED", reasons=[*report["legacy_reasons"], *missing])
+
+
 def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None, *,
           witness: dict | None = None, witness_pin: str | None = None,
           observe_hooks: bool = False, windows_through: date | None = None,
@@ -401,17 +429,17 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     series, diagnostics = executor_series(state, records, current)
     summary = q.compare(series, stock, slots, now, live["final"], current=current)
     report = dossier(series, now, current, pin)
+    if summary["current_pairs"] != report["legacy_pairs"]:
+        raise ValueError("calibration count disagreement")
     if observe_hooks:
         report["device_hooks"] = hooks
-    if windows_through is not None:
-        report["windows_capacity"] = windows_capacity(
-            now, windows_through, attempts, report["evidence"]["metrics"]["missing_pairs"], reserved,
-            since=windows_since)
     if attestation is not None:
         report["review"] = check_review(series, current, now, pin, attestation, review_pin,
                                         witness=witness, witness_pin=witness_pin)
     elif witness is not None:
         report["witness"] = check_witness(series, report, witness, witness_pin)
+    if attestation is not None or witness is not None:
+        gate_v1(report)
     # Cooldown and debits survive a change of executor. Replay uses the full
     # ledger with a break at the last excluded task.
     excluded = len(records) - len(series)
@@ -419,15 +447,24 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     report.update(epoch=now, layout=live["layout"], verified_hot=live["final"], inventory=len(stock),
                   calibration_attempts=diagnostics,
                   isolated=summary["isolated"], screens=summary["replay"],
-                  legacy_observer="v1", session_observer="UNAVAILABLE", legacy_pairs=summary["current_pairs"],
-                  session_pairs=None, **accounting(records, now, reserved),
+                  **accounting(records, now, reserved),
                   forecast=dict(planned_bytes=plan["planned_bytes"],
                   combined_bytes=plan["combined_bytes"], counts=dict(Counter(j["reason"] for j in plan["jobs"])),
                   gaps=dict(Counter(plan["cross_day_gaps"].values())), simulated=True))
+    if windows_through is not None:
+        capacity = windows_capacity(now, windows_through, attempts, report["trusted_missing_pairs"],
+                                    reserved, since=windows_since)
+        # Calendar slots are a hypothetical upper bound even if every future
+        # attempt could be witnessed. The installed v1 cannot do that.
+        capacity.update(legacy_minimum_shortfall=max(
+            0, report["legacy_missing_pairs"] - capacity["additional_pairs_at_most"]),
+            trusted_additional_pairs_with_current_observer=0,
+            trusted_shortfall_with_current_observer=report["trusted_missing_pairs"])
+        report["windows_capacity"] = capacity
     return report
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--environment-pin", required=True)
     parser.add_argument("--review", type=Path)
@@ -439,7 +476,7 @@ if __name__ == "__main__":
                         help="Last authorized Beijing date for the Windows forecast only")
     parser.add_argument("--windows-since", type=int, metavar="EPOCH",
                         help="First applicable schedule time (Unix seconds). Does not reset cooldown or budget.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         verified = audit(args.environment_pin, load_private(args.review) if args.review else None,
                          args.review_pin, witness=load_private(args.witness) if args.witness else None,
@@ -448,4 +485,8 @@ if __name__ == "__main__":
     except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, ArithmeticError):
         raise SystemExit("CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot") from None
     print(json.dumps(verified, sort_keys=True, allow_nan=False))
-    raise SystemExit(int(verified["status"] == "BLOCKED"))
+    return int(verified["status"] == "BLOCKED")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

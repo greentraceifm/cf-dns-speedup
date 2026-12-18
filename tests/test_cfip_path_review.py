@@ -1,4 +1,5 @@
 import copy
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
@@ -389,20 +390,95 @@ class Review(unittest.TestCase):
         with self.assertRaises(ValueError):
             path.dossier(self.records, NOW, dict(ENV, profile="a"*64), PIN)
 
-    def test_readback_rejects_budget_or_fingerprint_change(self):
+    @contextmanager
+    def snapshot(self, records, now=NOW):
         rot = path.rotation
-        raw = f"{NOW} 0\n".encode()
-        with patch.object(rot, "preflight", return_value=({"layout": "absent", "final": 0}, NOW, SLOTS)), \
+        used = sum(r["reserved"] for r in records if r["start"] >= path.planner.midnight(now))
+        raw = f"{now} {used}\n".encode()
+        with patch.object(rot, "preflight", return_value=({"layout": "absent", "final": 0}, now, SLOTS)), \
                 patch.object(rot, "current_environment", return_value=ENV) as environment, \
                 patch.object(rot, "read_budget", return_value=raw) as budget, \
                 patch.object(rot, "candidates", return_value=("test", "inventory", [])), \
                 patch.object(rot.collector, "verified_history", return_value=[
                     ({"receipt": {"cycle": "test"}}, {"inventory": {}})]), \
                 patch.object(rot, "previous_runs", return_value=[]), \
-                patch.object(path.q, "history", return_value=[]), \
+                patch.object(path.q, "history", return_value=records), \
                 patch.object(path.q.shadow, "pool", return_value={"retained": []}), \
-                patch.object(rot.source, "read_live_slots", return_value=(None, NOW, SLOTS)), \
-                patch.object(path.time, "time", return_value=NOW):
+                patch.object(rot.source, "read_live_slots", return_value=(None, now, SLOTS)), \
+                patch.object(path.time, "time", return_value=now):
+            yield environment, budget, raw
+
+    def test_legacy_coverage_never_clears_dossier_or_cli(self):
+        report = path.dossier(self.records, NOW, ENV, PIN)
+        self.assertEqual(report["legacy_status"], "PENDING_REVIEW")
+        # Frozen from reviewed_fixture() at 638d291a (043), before the status split.
+        self.assertEqual(report["evidence_sha256"], "f43be73c4eb5410e41d4ff171bd928ca17f15fbe6f344514521a7021735ed39b")
+        self.assertEqual((report["status"], report["trusted_status"]), ("BLOCKED", "BLOCKED"))
+        self.assertEqual((report["legacy_pairs"], report["legacy_missing_pairs"]), (20, 0))
+        with self.snapshot(self.records), patch("builtins.print") as output:
+            self.assertEqual(path.main(["--environment-pin", PIN]), 1)
+            result = json.loads(output.call_args.args[0])
+        self.assertEqual((result["trusted_pairs"], result["trusted_missing_pairs"]), (0, 20))
+        self.assertEqual(result["trusted_reasons"], ["session_observer_unavailable",
+                         "request_binding_missing", "egress_evidence_missing", "bound_review_missing"])
+        self.assertIsNone(result["session_pairs"])
+        self.assertFalse(result["production_authorized"] or result["apply"] or result["production_samples"])
+
+    def test_consistent_witness_and_legacy_review_cannot_authenticate_sources(self):
+        witness = self.observations(self.records)
+        digest = path.fingerprint(witness)
+        bound = dict(self.attestation, schema="cfip.path.review.v2", witness_sha256=digest)
+        later = path.q.receipt(*fixture(calibration=True))
+        for att, observed, changed in ((self.attestation, False, False), (None, True, False),
+                                       (bound, True, False), (bound, True, True)):
+            records = self.records + ([later] if changed else [])
+            with self.subTest(bound=att == bound, observed=observed, changed=changed), self.snapshot(records):
+                report = path.audit(PIN, att, path.fingerprint(att) if att else None,
+                                    witness=witness if observed else None, witness_pin=digest if observed else None)
+                self.assertEqual((report["status"], report["trusted_pairs"]), ("BLOCKED", 0))
+                self.assertEqual(report["legacy_pairs"], 22 if changed else 20)
+                self.assertFalse(report["production_authorized"] or report["apply"] or report["verified_hot"])
+                reasons = report["trusted_reasons"]
+                self.assertEqual(report["reasons"], reasons)
+                self.assertEqual("bound_review_missing" in reasons, att != bound)
+                self.assertEqual("review_snapshot_changed" in reasons, changed)
+                self.assertEqual("source_authenticity_unverified" in reasons, observed)
+                self.assertEqual("source_independence_unverified" in reasons, observed)
+                self.assertEqual("request_binding_missing" in reasons, not observed)
+
+    def test_three_legacy_pairs_plus_seventeen_windows_are_not_twenty_trusted_pairs(self):
+        now = WindowCapacity.start + 12*3600 + 1200
+        records = [path.q.receipt(*fixture(now-86400, calibration=True))]
+        intent, result = fixture(now-82800, calibration=True)
+        intent["calibration_layout"] = result["calibration_layout"] = path.schedule.PAIR
+        result.update(samples=result["samples"][:2], observed_legs=2, complete_legs=2,
+                      reserved_bytes=41943040, observed_bytes=41943040, response_sha256="d"*64)
+        records.append(path.q.receipt(intent, result))
+        with self.snapshot(records, now):
+            report = path.audit(PIN, windows_through=WindowCapacity.day + timedelta(days=2))
+        capacity = report["windows_capacity"]
+        self.assertEqual((report["legacy_pairs"], report["trusted_pairs"]), (3, 0))
+        self.assertEqual((report["legacy_missing_pairs"], report["trusted_missing_pairs"]), (17, 20))
+        self.assertEqual((capacity["additional_pairs_at_most"], capacity["legacy_minimum_shortfall"]), (17, 0))
+        self.assertEqual(capacity["minimum_shortfall"], 3)
+        self.assertEqual(capacity["trusted_additional_pairs_with_current_observer"], 0)
+        self.assertEqual(capacity["trusted_shortfall_with_current_observer"], 20)
+
+    def test_changed_environment_discards_legacy_series_and_mismatches_block(self):
+        drift = dict(self.records[-1], environment=dict(ENV, profile="a"*64))
+        with self.snapshot(self.records[:-1] + [drift]):
+            report = path.audit(PIN)
+            self.assertEqual((report["legacy_pairs"], report["trusted_pairs"]), (0, 0))
+            self.assertIn("coverage", report["reasons"])
+            with patch.object(path.q, "compare", return_value={"current_pairs": 1}):
+                with self.assertRaisesRegex(ValueError, "count disagreement"):
+                    path.audit(PIN)
+        for change in (dict(legacy_observer="v2"), dict(session_observer="v2"), dict(session_pairs=1)):
+            with self.assertRaisesRegex(ValueError, "unexpected observer"):
+                path.gate_v1(dict(report, **change))
+
+    def test_readback_rejects_budget_or_fingerprint_change(self):
+        with self.snapshot([]) as (environment, budget, raw):
             report = path.audit(PIN)
             self.assertEqual(report["session_observer"], "UNAVAILABLE")
             self.assertIsNone(report["session_pairs"])
