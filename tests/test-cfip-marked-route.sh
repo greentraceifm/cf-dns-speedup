@@ -58,6 +58,7 @@ for _ in {1..100}; do
 done
 grep -qx READY "$lab/peer"
 timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client >"$lab/client"
+timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
 [[ $(wc -l <"$lab/peer") == 5 && $(wc -l <"$lab/client") == 4 ]]
 [[ $(grep -Ec '^[0-9a-f]{64}$' "$lab/client") == 4 && $(sort -u "$lab/client" | wc -l) == 4 ]]

@@ -59,8 +59,15 @@ def peer(stack) -> None:
     start(stack, dict(inbounds=[inbound], outbounds=[dict(protocol="blackhole", tag="deny"), outbound],
                       routing=dict(rules=[route])), EDGE)
     print("READY", flush=True)
-    deadline = time.monotonic() + 55
-    while len(origin.tls_outcomes) < 6 and time.monotonic() < deadline and not origin.handler_failed.is_set():
+    # A completed origin write can still be buffered in either proxy. The
+    # controller signals only after the client verified every body and EOF.
+    deadline = time.monotonic() + 60
+    drained = Path("/tmp/client-verified")
+    while not origin.handler_failed.is_set():
+        if drained.is_file() and len(origin.tls_outcomes) >= 6:
+            break
+        if time.monotonic() >= deadline:
+            raise lab.EvidenceError("missing client verification or peer completion")
         time.sleep(.05)
     with origin.arrival_lock:
         if (origin.handler_failed.is_set() or len(origin.arrivals) != 4 or len(origin.tls_outcomes) != 6
