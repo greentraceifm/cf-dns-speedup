@@ -56,6 +56,40 @@ class WindowCapacity(unittest.TestCase):
             self.assertEqual(result["additional_pairs_at_most"], left+7)
             self.assertEqual(result["daily"][0]["remaining"], 7)
 
+    def test_schedule_revision_excludes_earlier_ticks_but_keeps_history(self):
+        tick = self.start+6*3600+2400
+        attempts = [dict(start=tick+45, mode="isolated"), dict(start=self.start+1589)]
+        now = self.start+11*3600
+        snapshot = path.windows_capacity(now, self.day, attempts, 20, 0)
+        self.assertEqual(snapshot["today_elapsed"][0]["status"], "cooldown_entire_window")
+        revised = path.windows_capacity(now, self.day, attempts, 20, 0, since=self.start+12450)
+        self.assertEqual([(r["hour"], r["status"]) for r in revised["today_elapsed"]],
+                         [(6, "in_window_intent"), (7, "unexplained"), (9, "unexplained"), (10, "unexplained")])
+        self.assertFalse(revised["scheduler_wake_verified"])
+        self.assertEqual([r["hour"] for r in revised["today_windows_without_intent"]], [7, 9, 10])
+        self.assertEqual(revised["daily"], snapshot["daily"])
+        previous = [dict(start=tick-1500)]
+        replay = path.windows_capacity(tick+300, self.day, previous, 20, 0, since=tick)
+        self.assertEqual(replay["today_elapsed"][0]["status"], "cooldown_entire_window")
+        previous[0]["start"] -= 1
+        replay = path.windows_capacity(tick+300, self.day, previous, 20, 0, since=tick)
+        self.assertEqual(replay["today_elapsed"][0]["status"], "unexplained")
+
+    def test_off_window_and_other_mode_do_not_certify_wakeup(self):
+        tick = self.start+2400
+        for delta, mode, status in ((-1, "calibration", "other_in_interval"),
+                                    (300, "calibration", "other_in_interval"),
+                                    (0, "isolated", "mode_unverified"),
+                                    (299, "calibration", "in_window_intent")):
+            result = path.windows_capacity(tick+300, self.day, [dict(start=tick+delta, mode=mode)], 20, 0)
+            self.assertEqual(result["today_elapsed"], [dict(hour=0, task="calibrate", status=status)])
+            self.assertFalse(result["scheduler_wake_verified"])
+        for bad in (True, 0, tick+1, 1.5):
+            with self.assertRaises(ValueError):
+                path.windows_capacity(tick, self.day, [], 20, 0, since=bad)
+        with self.assertRaisesRegex(ValueError, "missing Windows horizon"):
+            path.audit(PIN, windows_since=tick)
+
     def test_reject_invalid_windows(self):
         settings = dict(now=self.start, through=self.day, attempts=[], missing=20, reserved=0)
         self.assertEqual(len(path.windows_capacity(**dict(settings, through=self.day+timedelta(days=6)))["daily"]), 7)

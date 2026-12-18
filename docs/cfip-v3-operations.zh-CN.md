@@ -2,6 +2,10 @@
 
 ## V3.4 只读路径复核
 
+040 增加 `--windows-through 2026-12-20 --windows-since 1797535650`。第二项是本轮已核对的配置更新时间，单位为 Unix 秒。它只限定当日历史统计，不改变冷却、预算、未来容量或原截止时间。下一版按实际更新时间核验后另行指定。省略 `--windows-since` 可回放全天。回退时恢复路径评审工具与对应测试，保留原始账本。
+
+`today_elapsed` 对已关闭的五分钟窗口逐项分类。`in_window_intent` 表示时间和模式相符，`other_in_interval` 表示同一半小时内有窗外意图，`mode_unverified` 表示任务类型不符或未知。无意图时仅在既有记录能覆盖全部五分钟时标为 `cooldown_entire_window`，其余为 `unexplained`。各类均无法证明调度器曾经唤醒。判断实际下载须另查完整回执。禁止根据缺项补跑。
+
 039 在双端断网实验中检查 `post_binding_open`。核对独立持有两个端点、主动和被动各新增一次、旧连接拒绝、中段复核、接收端匹配、清理成功和生产配对零增量。需与 `ambient_marked_veth` 的短连接拒绝及 `device_witness` 的双向计数同时通过。只在隔离 CI 中运行，回退时一并恢复实验客户端、核验模块、负例及断言。保持生产观察器不变。
 
 038 在 `cfip_path_review.py --environment-pin ENV_SHA256` 上增加两个可选项。`--observe-hooks` 使用 VM36 现有的 `timeout`、`nft -j list chains` 和 `jq`，只返回 `netdev` 收发钩子数量。缺少 `nft` 时报告 `UNAVAILABLE`，缺少任一方向时报告 `MISSING_HOOK`。即使 `PRESENT_UNVERIFIED` 也不能确认请求或出口。格式错误、读取失败和数量漂移会阻断检查。数量相同无法检测同数量的规则替换。

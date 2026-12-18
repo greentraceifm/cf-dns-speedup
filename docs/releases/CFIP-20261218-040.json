@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-040",
+  "reason": "Separate the current schedule revision from earlier calendar slots and distinguish full cooldown, off-window or mismatched intents and unexplained gaps without claiming a scheduler wake.",
+  "scope": ["read-only Windows schedule audit", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the previous path review and its tests. Keep all original attempts, cooldowns, and byte reservations.",
+  "pending": "Wake and preflight outcomes remain unavailable for three slots. No new downloads, migration, or production approval."
+}

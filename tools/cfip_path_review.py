@@ -205,25 +205,28 @@ timeout 4 nft -j list chains 2>/dev/null | jq -ces '""" + HOOK_FILTER.encode("as
     return result
 
 
-def windows_capacity(now: int, through: date, attempts: list[dict], missing: int, reserved: int) -> dict:
+def windows_capacity(now: int, through: date, attempts: list[dict], missing: int, reserved: int,
+                     *, since: int | None = None) -> dict:
     """Optimistic ceiling only. Never extend the owner, reserve traffic or credit future pairs."""
     if (type(now) is not int or now <= 0 or type(through) is not date or type(attempts) is not list
             or type(missing) is not int or not 0 <= missing <= 20 or type(reserved) is not int
-            or not 0 <= reserved <= schedule.LIMIT):
+            or not 0 <= reserved <= schedule.LIMIT
+            or since is not None and (type(since) is not int or not 0 < since <= now)):
         raise ValueError("windows snapshot")
     today = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
     days = (through-today).days + 1
     if days > 7:
         raise ValueError("windows horizon")
-    used = set()
-    last = 0
+    used = {}
     for row in attempts:
         stamp = row["start"]
         if type(stamp) is not int or not 0 < stamp <= now or stamp//1800 in used:
             raise ValueError("windows attempt")
-        used.add(stamp//1800)
-        last = max(last, stamp)
+        used[stamp//1800] = row
+    starts = sorted(r["start"] for r in attempts)
+    last = starts[-1] if starts else 0
     gaps = []
+    elapsed = []
     free = 0
     daily = []
     for offset in range(days):
@@ -233,11 +236,26 @@ def windows_capacity(now: int, through: date, attempts: list[dict], missing: int
         for hour in range(24):
             tick = midnight + hour*3600 + 40*60
             task = schedule.windows_task(tick)
-            if not task or tick//1800 in used:
+            if not task:
                 continue
+            row = used.get(tick//1800)
             if now >= tick+300:
-                gaps.append(dict(hour=hour, task=task))
-            elif task == "calibrate" and last+1800 < tick+300:
+                # The half-hour lock is wider than the authorized start window.
+                # Even an on-time intent does not identify the calling scheduler.
+                if since is not None and tick < since:
+                    continue
+                prior = max((s for s in starts if s < tick), default=0)
+                if row is None:
+                    gaps.append(dict(hour=hour, task=task))
+                    status = "cooldown_entire_window" if prior+1800 >= tick+300 else "unexplained"
+                elif not tick <= row["start"] < tick+300:
+                    status = "other_in_interval"
+                elif row.get("mode") != ("calibration" if task == "calibrate" else "isolated"):
+                    status = "mode_unverified"
+                else:
+                    status = "in_window_intent"
+                elapsed.append(dict(hour=hour, task=task, status=status))
+            elif row is None and task == "calibrate" and last+1800 < tick+300:
                 remaining += 1
         possible = min(remaining, capacity)
         daily.append(dict(day=(today+timedelta(days=offset)).isoformat(), remaining=remaining,
@@ -245,12 +263,16 @@ def windows_capacity(now: int, through: date, attempts: list[dict], missing: int
         free += possible
     return dict(through_beijing=through.isoformat(), additional_pairs_at_most=free,
                 minimum_shortfall=max(0, missing-free), today_windows_without_intent=gaps,
+                today_elapsed=elapsed, since_epoch=since, scheduler_wake_verified=False,
                 daily=daily, simulated=True, apply=False, production_samples=0)
 
 
 def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None, *,
-          observe_hooks: bool = False, windows_through: date | None = None) -> dict:
+          observe_hooks: bool = False, windows_through: date | None = None,
+          windows_since: int | None = None) -> dict:
     """Recheck live identity, archived deliveries and budget around the immutable receipts."""
+    if windows_since is not None and windows_through is None:
+        raise ValueError("missing Windows horizon")
     live, stamp, slots = rotation.preflight()
     current = rotation.current_environment(slots["auto"])
     if fingerprint(current) != pin:
@@ -290,7 +312,8 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
         report["device_hooks"] = hooks
     if windows_through is not None:
         report["windows_capacity"] = windows_capacity(
-            now, windows_through, attempts, report["evidence"]["metrics"]["missing_pairs"], reserved)
+            now, windows_through, attempts, report["evidence"]["metrics"]["missing_pairs"], reserved,
+            since=windows_since)
     if attestation is not None or review_pin is not None:
         if not attestation or not review_pin:
             raise ValueError("incomplete review")
@@ -318,10 +341,13 @@ if __name__ == "__main__":
     parser.add_argument("--observe-hooks", action="store_true", help="Read netdev hook counts only")
     parser.add_argument("--windows-through", type=date.fromisoformat, metavar="YYYY-MM-DD",
                         help="Last authorized Beijing date for the Windows forecast only")
+    parser.add_argument("--windows-since", type=int, metavar="EPOCH",
+                        help="First applicable schedule time (Unix seconds). Does not reset cooldown or budget.")
     args = parser.parse_args()
     try:
         verified = audit(args.environment_pin, json.loads(q.inv.bounded(args.review)) if args.review else None,
-                         args.review_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through)
+                         args.review_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through,
+                         windows_since=args.windows_since)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, ArithmeticError):
         raise SystemExit("CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot") from None
     print(json.dumps(verified, sort_keys=True, allow_nan=False))
