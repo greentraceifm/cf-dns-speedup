@@ -19,6 +19,47 @@ def fingerprint(data: object) -> str:
     return q.inv.digest(q.inv.encode(data))
 
 
+def executor_series(state: Path, records: list[dict], current: dict) -> tuple[list[dict], dict]:
+    """Recover the executor of failed v1 attempts without rewriting their receipts."""
+    series = []
+    totals, recent = Counter(), Counter()
+    versions = set()
+    unbound = 0
+    seen = set()
+    for row in records:
+        # A version boundary must not hide replayed evidence.
+        for sample in row.get("samples", []):
+            if sample["flow_sha256"] in seen:
+                raise ValueError("reused flow")
+            seen.add(sample["flow_sha256"])
+        if "environment" in row:
+            executor = row["environment"]["executor"]
+        else:
+            key = row["start"] // 1800
+            intent, result = (json.loads(q.inv.bounded(state / f"{kind}-{key}.json"))
+                              for kind in ("attempt", "result"))
+            if q.receipt(intent, result) != row:
+                raise ValueError("changed attempt")
+            executor = intent["executor"]
+        calibration = row["mode"] == "calibration"
+        if calibration:
+            versions.add(executor)
+            status = row["status"]
+            bucket = status if status in ("busy", "budget", "calibration_complete") else "rejected"
+            totals[bucket] += 1
+        if executor != current["executor"] or q.environment_break(row, current):
+            series.clear()
+            recent.clear()
+            unbound = 0
+            continue
+        series.append(row)
+        if calibration:
+            recent[bucket] += 1
+            unbound += int("environment" not in row)
+    return series, dict(seven_day_counts=dict(totals), calibration_executors=len(versions),
+                        current_series_counts=dict(recent), without_full_environment=unbound)
+
+
 def dossier(records: list[dict], now: int, current: dict, pin: str) -> dict:
     """Use the entire uninterrupted calibration window, including failed attempts."""
     if type(now) is not int or not q.calibration.valid_environment(current) or fingerprint(current) != pin:
@@ -160,14 +201,19 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
         raise ValueError("unstable snapshot")
     reserved = schedule.ledger(raw, now)
     stock = q.shadow.pool([p["inventory"] for _, p in deliveries], slots, now, dynamic=True)["retained"]
-    summary = q.compare(records, stock, slots, now, live["final"], current=current)
-    report = dossier(records, now, current, pin)
+    series, diagnostics = executor_series(state, records, current)
+    summary = q.compare(series, stock, slots, now, live["final"], current=current)
+    report = dossier(series, now, current, pin)
     if attestation is not None or review_pin is not None:
         if not attestation or not review_pin:
             raise ValueError("incomplete review")
-        report["review"] = check_review(records, current, now, pin, attestation, review_pin)
-    plan = planner.replay(now, slots, stock, records, current, reserved)
+        report["review"] = check_review(series, current, now, pin, attestation, review_pin)
+    # Cooldown and debits survive a change of executor. Replay uses the full
+    # ledger with a break at the last excluded task.
+    excluded = len(records) - len(series)
+    plan = planner.replay(now, slots, stock, records, current, reserved, series_start=excluded)
     report.update(epoch=now, layout=live["layout"], verified_hot=live["final"], inventory=len(stock),
+                  calibration_attempts=diagnostics,
                   isolated=summary["isolated"], screens=summary["replay"],
                   legacy_observer="v1", session_observer="UNAVAILABLE", legacy_pairs=summary["current_pairs"],
                   session_pairs=None, **accounting(records, now, reserved),

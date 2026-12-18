@@ -70,6 +70,17 @@ class Plan(unittest.TestCase):
         for opts in (dict(busy=True), dict(reserved=schedule.SHADOW_LIMIT)):
             self.assertFalse(self.replay(**opts)["jobs"])
 
+    def test_executor_change_keeps_last_tick_and_debits(self):
+        rows = [self.seed, q.receipt(*fixture(DAY-300, calibration=True))]
+        report = self.replay(records=rows, series_start=2, reserved=schedule.GROUP)
+        self.assertFalse(report["cross_day_due"])
+        self.assertEqual(report["reserved_bytes"], schedule.GROUP)
+        self.assertGreaterEqual(report["jobs"][0]["start"], DAY-300+1800)
+        self.assertEqual(report["skipped"]["cooldown"], 1)
+        for invalid in (True, 1.0, -1, 3):
+            with self.assertRaises(ValueError):
+                self.replay(records=rows, series_start=invalid)
+
     def test_calibration_without_candidates(self):
         result = self.replay(retained=[], records=[])
         self.assertEqual([j["ip"] for j in result["jobs"]], [OLD]*7)

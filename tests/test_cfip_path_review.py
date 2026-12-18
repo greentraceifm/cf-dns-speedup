@@ -1,6 +1,7 @@
 import copy
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -79,6 +80,42 @@ class Review(unittest.TestCase):
                     dict(reserved=None), dict(observed=False), dict(reserved=2*group)):
             with self.assertRaises(ValueError):
                 path.accounting([dict(today, **bad)], NOW, group)
+
+    def test_failed_attempt_identifies_executor_but_not_environment(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            rows = []
+            for i, executor in enumerate((ENV["executor"], "a"*64, ENV["executor"])):
+                stamp = NOW-7200+i*1800
+                intent, result = fixture(stamp, calibration=True)
+                intent.update(executor=executor)
+                result.update(executor=executor, status="rejected", reason="calibration_byte_attribution")
+                for field in ("samples", "environment"):
+                    result.pop(field)
+                for name, raw in (("attempt", intent), ("result", result)):
+                    file = state / f"{name}-{stamp//1800}.json"
+                    file.write_bytes(path.q.inv.encode(raw))
+                rows.append(path.q.receipt(intent, result))
+            series, audit = path.executor_series(state, rows, ENV)
+            self.assertEqual(series, rows[-1:])
+            self.assertEqual(audit, dict(seven_day_counts={"rejected": 3}, calibration_executors=2,
+                                         current_series_counts={"rejected": 1}, without_full_environment=1))
+            self.assertNotIn("environment", series[0])
+            self.assertEqual(path.dossier(series, NOW, ENV, PIN)["evidence"]["metrics"]["pairs"], 0)
+            file.write_bytes(path.q.inv.encode(dict(result, observed_bytes=123)))
+            with self.assertRaisesRegex(ValueError, "changed attempt"):
+                path.executor_series(state, rows, ENV)
+
+    def test_other_executor_interrupts_review_even_after_switching_back(self):
+        old = self.records[-1]
+        change = dict(old, environment=dict(ENV, executor="a"*64))
+        rows = self.records[:-1]+[change, path.q.receipt(*fixture(calibration=True))]
+        current, _ = path.executor_series(Path(), rows, ENV)
+        self.assertEqual(current, rows[-1:])
+        with self.assertRaises(ValueError):
+            self.check(current, self.attestation)
+        with self.assertRaisesRegex(ValueError, "reused flow"):
+            path.executor_series(Path(), rows+[old], ENV)
 
     def test_no_calibration_or_environment_break(self):
         changed = dict(self.records[-1], reason="calibration_environment")

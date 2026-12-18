@@ -11,10 +11,11 @@ def midnight(stamp: int) -> int:
 
 
 def replay(now: int, slots: dict, retained: list[dict], records: list[dict], current: dict,
-           reserved: int, *, busy: bool = False) -> dict:
+           reserved: int, *, busy: bool = False, series_start: int = 0) -> dict:
     """Replay today's remaining ticks. No future wins, budget resets or new inventory."""
     q.validated_slots(slots)
     if (type(now) is not int or now <= 0 or type(reserved) is not int or not 0 <= reserved <= schedule.LIMIT
+            or type(series_start) is not int or not 0 <= series_start <= len(records)
             or type(busy) is not bool or not q.calibration.valid_environment(current) or len(retained) > 25):
         raise ValueError("snapshot")
     active = slots["auto"]
@@ -22,13 +23,13 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
     last = 0
     births = {row["ip"]: row["expires"]-2*schedule.DAY for row in retained}
     latest, roots, covered = {}, {}, set()
-    for item in sorted(records, key=lambda r: r["start"]):
+    for index, item in enumerate(sorted(records, key=lambda r: r["start"])):
         stamp = item["start"]
         if (item["schema"] != q.SCHEMA or type(stamp) is not int or not 0 <= now-stamp < 7*schedule.DAY
                 or stamp//1800 <= last//1800 or item.get("end", stamp) > now):
             raise ValueError("ledger")
         last = stamp
-        if q.environment_break(item, current):
+        if index < series_start or q.environment_break(item, current):
             roots.clear()
             covered.clear()
             latest.clear()
