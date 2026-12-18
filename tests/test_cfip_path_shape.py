@@ -373,6 +373,8 @@ class SocketAudit(unittest.TestCase):
             server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.load_cert_chain(cert, key)
             server.set_alpn_protocols(["http/1.1"])
+            # Keep the zero-HTTP EOF check independent of unread TLS 1.3 tickets.
+            server.num_tickets = 0
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             listener.settimeout(5)
@@ -424,7 +426,14 @@ esac
                         self.assertEqual(peer.recv(len(req), socket.MSG_WAITALL), req)
                         peer.sendall(bytes.fromhex("05 00 00 01 7f 00 00 01 04 2e"))
                         if case == "truncated":
-                            self.assertTrue(peer.recv(4096))
+                            header = peer.recv(5, socket.MSG_WAITALL)
+                            self.assertEqual(len(header), 5)
+                            self.assertEqual(header[0], 22)
+                            size = int.from_bytes(header[3:], "big")
+                            self.assertTrue(4 < size <= 2043)
+                            hello = peer.recv(size, socket.MSG_WAITALL)
+                            self.assertEqual(len(hello), size)
+                            self.assertEqual(hello[:4], b"\x01" + (size-4).to_bytes(3, "big"))
                             peer.sendall(b"\x16\x03\x03\x00\x20\x00")
                             peer.shutdown(socket.SHUT_WR)
                             self.assertEqual(peer.recv(1), b"")
