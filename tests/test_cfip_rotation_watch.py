@@ -12,6 +12,7 @@ from test_cfip_qualification import ENV, fixture
 ROT = watch.rotation
 PIN = ROT.inv.digest(ROT.inv.encode(ENV))
 TICK = watch.LAST_TICK - 86400
+REAL_HISTORY = ROT.previous_runs
 
 
 class Invocations(unittest.TestCase):
@@ -133,6 +134,146 @@ class Invocations(unittest.TestCase):
         ROT.previous_runs.return_value = [{"status": "unconfirmed"}]
         self.assertEqual(watch.run_once(self.home, PIN)["reason"], "prior_unresolved")
         ROT.run.assert_not_called()
+
+    def test_transient_preflight_rechecks_only_next_window(self):
+        for index, code in enumerate(sorted(watch.TRANSIENT)):
+            tick = TICK-(3-index)*3*3600
+            watch.time.time.return_value = tick
+            ROT.run.side_effect = ROT.PreflightError(code)
+            self.assertEqual(watch.run_once(self.home, PIN)["reason"], code)
+            self.assertFalse(watch.read_day(self.home, tick)[-1]["requires_review"])
+            with self.assertRaisesRegex(ValueError, "existing terminal"):
+                watch.run_once(self.home, PIN)
+        ROT.run.side_effect = None
+        watch.time.time.return_value = TICK
+        self.assertEqual(watch.run_once(self.home, PIN)["status"], "skip")
+        self.assertEqual(ROT.run.call_count, len(watch.TRANSIENT)+1)
+
+    def test_preflight_with_side_effects_and_pin_changes_stop(self):
+        ROT.run.side_effect = ROT.PreflightError("snapshot_transport")
+        watch.run_once(self.home, PIN)
+        self.assertTrue(watch.prior_unresolved(self.journal, self.state, TICK+10800, TICK+10800, "1"*64))
+        ROT.inv.save(self.state/f"attempt-{TICK//1800}.json", {})
+        self.assertTrue(watch.read_day(self.home, TICK)[-1]["requires_review"])
+        watch.time.time.return_value = TICK+10800
+        self.assertEqual(watch.run_once(self.home, PIN)["reason"], "prior_unresolved")
+        ROT.run.assert_called_once()
+
+    def test_reparse_point_and_record_aliases(self):
+        original = Path.lstat
+        def reparse(path):
+            info = original(path)
+            if path == self.state:
+                return type("Junction", (), dict(st_mode=info.st_mode, st_file_attributes=0x400))
+            return info
+        with patch.object(Path, "lstat", reparse), self.assertRaises(ValueError):
+            watch.run_once(self.home, PIN)
+        self.assertFalse(self.journal.exists())
+        self.journal.mkdir()
+        for path in (self.journal / f"Start-{TICK}.json", self.journal / f"end-{TICK}.JSON"):
+            ROT.inv.save(path, {})
+            with self.assertRaises(ValueError):
+                watch.read_day(self.home, TICK)
+            path.unlink()
+        for name in ("AtTempt-10.json", "result-10.json", "attempt-010.json", "qualification-v1-10.JSON"):
+            path = self.state / name
+            ROT.inv.save(path, {})
+            with self.assertRaises(ValueError):
+                watch.check_record_paths(self.state)
+            path.unlink()
+        ROT.run.assert_not_called()
+
+    def test_failure_codes_from_executor(self):
+        for rc, http, size, expected in ((28, 0, 0, "curl_timeout"), (56, 0, 0, "curl_failed"),
+                                        (0, 404, 12, "http_status"), (0, 200, 33, "byte_count"),
+                                        (0, 200, 20971520, "body_digest")):
+            with self.subTest(code=expected):
+                raw = (f"RETEST_RESERVED=83886080\nleg=1 mode=isolated_fixed_incumbent transfer=rejected "
+                       f"rc={rc} http={http:03d} bytes={size} file_bytes={size} elapsed=1.000000 \nDRILL_RC=1\n")
+                result = dict(start=TICK, mode="isolated")
+                ROT.record_response(result, raw.encode(), TICK+5)
+                self.assertEqual(result["reason"], expected)
+                self.assertTrue(watch.resolved(result))
+                for bad in (dict(reason="curl_error"), dict(reason="body_size"), dict(drill_rc=90),
+                            dict(reserved_bytes=0), dict(complete_legs=False), dict(observed_bytes=-1),
+                        dict(failed_leg=True), dict(failed_leg=2), dict(role="candidate"),
+                        dict(observed_legs=0), dict(received=size+1), dict(complete_legs=1),
+                            dict(status="cleanup_failed"), dict(status="transport_unknown"), dict(end=TICK-1)):
+                    self.assertFalse(watch.resolved(dict(result, **bad)))
+
+    def test_failed_transfer_counts_prior_full_legs(self):
+        result = dict(start=TICK, mode="isolated", status="transfer_failed", end=TICK+45, drill_rc=1,
+                      reason="curl_timeout", failed_leg=2, role="candidate", received=77, complete_legs=1,
+                      reserved_bytes=83886080, reservation_seen=True, observed_bytes=20971520+77,
+                      observed_legs=2, response_sha256="a"*64)
+        self.assertTrue(watch.resolved(result))
+        self.assertFalse(watch.resolved(dict(result, observed_bytes=77)))
+        self.assertFalse(watch.resolved(dict(result, observed_bytes=20971520+78)))
+
+    def add_history(self, stamp, *, legacy=False, status=None):
+        intent, result = fixture(stamp)
+        if legacy:
+            intent = {k: intent[k] for k in ("cycle", "ip", "script", "slots", "source", "start", "mode")}
+            result = dict(intent, incumbent=result["incumbent"], task_id=result["task_id"], task_reason="test",
+                          end=stamp+40, status="rejected", production_samples=0, reason="invalid_receipt",
+                          response_sha256="a"*64, drill_rc=0, complete_legs=4, reservation_seen=True)
+        if status:
+            result.update(status=status)
+        ROT.inv.save(self.state/f"attempt-{stamp//1800}.json", intent)
+        ROT.inv.save(self.state/f"result-{stamp//1800}.json", result)
+        if not legacy:
+            ROT.qualification.publish(self.state, intent, result)
+        return intent, result
+
+    def history_blocked(self, pin=PIN):
+        with patch.object(ROT, "executor_digest", return_value=ENV["executor"]):
+            return watch.rotation_unresolved(self.state, REAL_HISTORY(self.state, TICK), TICK, pin)
+
+    def test_legacy_requires_later_verified_full_cleanup(self):
+        intent, result = self.add_history(TICK-7200, legacy=True)
+        self.assertTrue(self.history_blocked())
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, task_id="changed")))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, drill_rc=None)))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, status="cleanup_failed")))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, incumbent=intent["ip"])))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, mode="calibration")))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, script="0"*64)))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, status="isolated_complete", complete_legs=2)))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, status="busy", reservation_seen=False, drill_rc=1)))
+        self.add_history(TICK-3600)
+        contents = {p: p.read_bytes() for p in self.state.iterdir()}
+        self.assertFalse(self.history_blocked())
+        self.assertTrue(self.history_blocked("a"*64))
+        with patch.object(ROT, "executor_digest", return_value="b"*64):
+            self.assertTrue(watch.rotation_unresolved(self.state, REAL_HISTORY(self.state, TICK), TICK, PIN))
+        self.assertEqual(contents, {p: p.read_bytes() for p in self.state.iterdir()})
+        self.add_history(TICK-1800, legacy=True)
+        self.assertTrue(self.history_blocked())
+
+    def test_legacy_exit_code_absent_only_in_earliest_schema(self):
+        intent, result = self.add_history(TICK-7200, legacy=True)
+        del intent["mode"]
+        for k in ("drill_rc", "reason", "task_id", "task_reason", "reservation_seen"):
+            del result[k]
+        self.assertTrue(watch.legacy_terminal(intent, result))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, status="transport_unknown")))
+        self.assertFalse(watch.legacy_terminal(intent, dict(result, response_sha256="invalid")))
+        self.assertFalse(watch.legacy_terminal(dict(intent, mode="isolated"), result))
+
+    def test_clean_run_cannot_supersede_v1_failure_or_unconfirmed_intent(self):
+        self.add_history(TICK-7200, status="rejected")
+        self.add_history(TICK-3600)
+        self.assertTrue(self.history_blocked())
+        self.assertTrue(watch.rotation_unresolved(self.state, [{"status": "unconfirmed"}], TICK, PIN))
+        for status in ("cleanup_failed", "transport_unknown"):
+            self.assertTrue(watch.rotation_unresolved(self.state, [{"status": status}], TICK, PIN))
+
+    def test_outcome_end_must_be_within_invocation(self):
+        self.add_history(TICK)
+        start = dict(tick=TICK, task="candidate", started=TICK, environment_sha256=PIN)
+        with self.assertRaises(ValueError):
+            watch.checked_outcome(self.state, start, TICK+39)
+        self.assertEqual(watch.checked_outcome(self.state, start, TICK+40)["end"], TICK+40)
 
     def test_slow_history_cannot_enter_late_window(self):
         watch.time.time.side_effect = [TICK+10800, TICK+11100, TICK+11101]

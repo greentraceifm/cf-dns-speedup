@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import stat
 import time
 
 import cfip_rotation as rotation
@@ -19,6 +20,9 @@ PREFLIGHT = {"environment_changed", "inventory_cycle_stale", "layout_unverified"
              "snapshot_input", "slot_dns_auto", *(f"slot_dns_auto{i}" for i in range(1, 5))}
 NORMAL = {"busy", "budget", "isolated_complete", "calibration_complete", "candidate_only", "renewed"}
 FAILED = {"cleanup_failed", "transfer_failed", "transport_unknown", "rejected"}
+TRANSIENT = {"audit_transport", "snapshot_transport", "inventory_cycle_stale"}
+TRANSFER_REASONS = {"curl_timeout", "curl_failed", "http_status", "byte_count", "body_digest"}
+BLOCKS = PREFLIGHT | {"preflight", "history", "prior_unresolved", "execution", "inconsistent_outcome"}
 
 
 def window(now: int) -> tuple[int, str | None]:
@@ -26,7 +30,27 @@ def window(now: int) -> tuple[int, str | None]:
     return tick, rotation.schedule.windows_task(now) if tick <= LAST_TICK else None
 
 
+def redirected(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def directories(home: Path) -> tuple[Path, Path]:
+    root, state = home / "invocations", home / "rotation"
+    if (home != rotation.HOME or not home.is_dir() or redirected(home)
+            or any(redirected(path) or path.resolve() != home.resolve() / path.name
+                   for path in (root, state))):
+        raise ValueError("private state")
+    return root, state
+
+
 def load(path: Path) -> dict:
+    if redirected(path):
+        raise ValueError("redirected record")
     raw = rotation.inv.bounded(path)
     item = json.loads(raw)
     if type(item) is not dict or raw != rotation.inv.encode(item) + b"\n":
@@ -34,7 +58,7 @@ def load(path: Path) -> dict:
     return item
 
 
-def checked_outcome(state: Path, entry: dict) -> dict:
+def checked_outcome(state: Path, entry: dict, ended: int) -> dict:
     """A completed invocation must have the original executor's three matching records."""
     key = entry["tick"] // 1800
     intent = load(state / f"attempt-{key}.json")
@@ -42,6 +66,7 @@ def checked_outcome(state: Path, entry: dict) -> dict:
     receipt = load(state / f"qualification-v1-{key}.json")
     cal = entry["task"] == "calibrate"
     if (not entry["started"] <= intent["start"] < entry["tick"] + 300
+            or type(result.get("end")) is not int or not intent["start"] <= result["end"] <= ended
             or intent["mode"] != ("calibration" if cal else "isolated")
             or (cal and intent.get("calibration_layout") != rotation.schedule.PAIR)
             or ("environment" in result and rotation.inv.digest(
@@ -52,20 +77,178 @@ def checked_outcome(state: Path, entry: dict) -> dict:
     return result
 
 
-def prior_unresolved(root: Path, state: Path, tick: int, now: int) -> bool:
-    """Validate earlier journal entries and stop after interruption or blocked work."""
-    # Inspect both halves. A lost start must not hide an unresolved terminal.
+def resolved(result: dict) -> bool:
+    status = result["status"]
+    if status in rotation.qualification.COMPLETE:
+        # The caller has already reconstructed and verified the v1 receipt.
+        return True
+    if (type(result.get("drill_rc")) is not int or result["drill_rc"] not in (1, 75)
+            or type(result.get("end")) is not int or not 0 <= result["end"]-result["start"] <= 350
+            or type(result.get("complete_legs")) is not int
+            or not rotation.qualification.HASH.fullmatch(result.get("response_sha256", ""))):
+        return False
+    if status in {"busy", "budget"}:
+        return (result.get("reservation_seen") is False and result.get("complete_legs") == 0
+                and not {"samples", "observed_bytes", "observed_legs", "reserved_bytes"}.intersection(result))
+    legs = 2 if result.get("renewal") or result.get("calibration_layout") == rotation.schedule.PAIR else 4
+    if (result["drill_rc"] != 1 or result.get("reservation_seen") is not True
+            or type(result.get("reserved_bytes")) is not int or result["reserved_bytes"] != legs*20971520
+            or type(result.get("observed_bytes")) is not int or type(result.get("observed_legs")) is not int
+            or not 0 <= result["observed_bytes"] <= result["reserved_bytes"]
+            or not 0 <= result["complete_legs"] <= result["observed_legs"] <= legs):
+        return False
+    if status == "transfer_failed":
+        failed = result.get("failed_leg")
+        received = result.get("received")
+        order = (rotation.CAL_ORDER if result.get("mode") == "calibration" else
+                 rotation.ORDER[1:3] if result.get("renewal") else rotation.ORDER)
+        return (result.get("reason") in TRANSFER_REASONS and type(failed) is int
+                and failed == result["observed_legs"] and 1 <= failed <= legs
+                and result["complete_legs"] < failed and result.get("role") == order[failed-1]
+                and type(received) is int and 0 <= received <= 20971520
+                and result["complete_legs"]*20971520 + received <= result["observed_bytes"]
+                <= (failed-1)*20971520 + received)
+    return (status == "rejected" and result.get("mode") == "calibration"
+            and result.get("reason") in {"calibration_byte_attribution", "calibration_flow_identity"})
+
+
+def legacy_terminal(intent: dict, result: dict) -> bool:
+    """Recognize only the pre-observer formats. These cannot establish cleanup themselves."""
+    fields = {"cycle", "ip", "script", "slots", "source", "start"}
+    if (intent.keys() not in (fields, fields | {"mode"})
+            or {"observer_version", "renewal"}.intersection(result)
+            or result.get("incumbent") != intent["slots"]["auto"]
+            or result.get("mode") != intent.get("mode", "isolated")
+            or any(result[k] != intent[k] for k in ("script", "slots") if k in result)
+            or not rotation.qualification.HASH.fullmatch(intent["script"])
+            or type(result.get("complete_legs")) is not int or not 0 <= result["complete_legs"] <= 4
+            or not rotation.qualification.HASH.fullmatch(result.get("response_sha256", ""))):
+        return False
+    # 294644e introduced task identifiers on isolated results before v1 intents.
+    if {"task_id", "task_reason"}.intersection(result) and (
+            intent.get("mode") != "isolated" or result.get("task_reason") not in {"test", "renew"}
+            or result.get("task_id") != f"l2:{intent['start']//1800}:{intent['ip']}"):
+        return False
+    status, reason = result["status"], result.get("reason")
+    if "drill_rc" not in result:
+        # 27affa3 persisted the decoded response hash but not the remote exit code.
+        return ("mode" not in intent and "reservation_seen" not in result and "reason" not in result
+                and status in {"isolated_complete", "rejected"} and result["mode"] == "isolated")
+    rc = result["drill_rc"]
+    if type(rc) is not int or type(result.get("reservation_seen")) is not bool:
+        return False
+    if status == "isolated_complete":
+        return rc == 0 and result["reservation_seen"] and result["complete_legs"] == 4
+    if status in {"busy", "budget"}:
+        return rc in (1, 75) and (result["reservation_seen"] or result["complete_legs"] == 0)
+    if not result["reservation_seen"]:
+        return False
+    if status == "transfer_failed":
+        return rc == 1 and (reason is None or reason in TRANSFER_REASONS)
+    return status == "rejected" and (
+        rc == 0 and reason == "invalid_receipt"
+        or rc == 1 and result["mode"] == "calibration"
+        and reason in {"calibration_production_peer", "calibration_byte_attribution"})
+
+
+def rotation_unresolved(state: Path, attempts: list[dict], now: int, pin: str) -> bool:
+    """A clean current full run may close a legacy prefix, never a gap or v1 failure."""
+    if any(row.get("status") not in NORMAL | {"transfer_failed", "rejected"} for row in attempts):
+        return True
+    executor = rotation.executor_digest()
+    checkpoint_needed = versioned = current = False
+    last_end = 0
+    for row in sorted(attempts, key=lambda item: item["start"]):
+        key = row["start"]//1800
+        intent = load(state / f"attempt-{key}.json")
+        result = load(state / f"result-{key}.json")
+        receipt = state / f"qualification-v1-{key}.json"
+        if (type(intent["start"]) is not int or type(result["start"]) is not int
+                or intent["start"] != row["start"] or result["start"] != row["start"]
+                or result["status"] != row["status"] or type(result.get("end")) is not int
+                or not last_end <= row["start"] <= result["end"] <= min(now, row["start"]+350)):
+            return True
+        last_end = result["end"]
+        if "observer_version" not in intent:
+            if versioned or redirected(receipt) or receipt.exists() or not legacy_terminal(intent, result):
+                return True
+            checkpoint_needed = True
+            continue
+        versioned = True
+        expected = rotation.qualification.receipt(intent, result)
+        if rotation.inv.encode(load(receipt)) != rotation.inv.encode(expected) or not resolved(result):
+            return True
+        if intent["executor"] != executor:
+            if current:
+                return True
+            continue
+        current = True
+        if "environment" in result:
+            if rotation.inv.digest(rotation.inv.encode(result["environment"])) != pin:
+                return True
+            if result["status"] in {"isolated_complete", "calibration_complete"}:
+                checkpoint_needed = False
+    return checkpoint_needed or (versioned and not current)
+
+
+def check_record_paths(state: Path) -> None:
+    """Check aliases before previous_runs opens any records, including on Windows."""
+    for path in state.iterdir():
+        kind, _, suffix = path.stem.rpartition("-")
+        if kind.casefold() not in {"attempt", "result", "qualification-v1"}:
+            continue
+        if (path.name != f"{kind.casefold()}-{int(suffix)}.json" or redirected(path)
+                or not path.is_file() or not (state / f"attempt-{suffix}.json").is_file()):
+            raise ValueError("invalid rotation record")
+
+
+def journal_entries(root: Path) -> dict[int, set[str]]:
     entries: dict[int, set[str]] = {}
+    if not root.exists():
+        return entries
     for path in root.iterdir():
         part, _, suffix = path.stem.partition("-")
-        if part not in {"start", "end"}:
+        if part.casefold() not in {"start", "end"}:
             continue
         previous = int(suffix)
-        if (previous > tick or path.is_symlink() or not path.is_file()
+        if (part not in {"start", "end"} or redirected(path) or not path.is_file()
                 or path.name != f"{part}-{previous}.json"):
             raise ValueError("invalid invocation history")
         entries.setdefault(previous, set()).add(part)
-    for previous, parts in entries.items():
+    return entries
+
+
+def checked_terminal(state: Path, start: dict, final: dict, now: int) -> bool:
+    """Return whether another window may run. A blocked preflight never consumed a tick's budget."""
+    if (final.keys() != start.keys() | {"ended", "intent_present", "status", "reason"}
+            or any(type(final[k]) is not type(v) or final[k] != v for k, v in start.items())
+            or type(final["ended"]) is not int or not start["started"] <= final["ended"] <= now
+            or type(final["intent_present"]) is not bool
+            or type(final["status"]) is not str or type(final["reason"]) is not str):
+        raise ValueError("invalid invocation terminal")
+    status, reason = final["status"], final["reason"]
+    files = [state / f"{part}-{start['tick']//1800}.json" for part in ("attempt", "result", "qualification-v1")]
+    if status == "blocked" and reason in BLOCKS:
+        # A dependent stop is re-evaluated against the original cause on every pass.
+        return (reason in TRANSIENT | {"prior_unresolved"} and not final["intent_present"]
+                and not any(path.exists() or redirected(path) for path in files))
+    if status == "skip" and reason in SKIPS and not final["intent_present"]:
+        if any(path.exists() or redirected(path) for path in files):
+            raise ValueError("unexpected records for skipped invocation")
+        return True
+    if status in NORMAL | FAILED and reason == "rotation_receipt" and final["intent_present"]:
+        result = checked_outcome(state, start, final["ended"])
+        if result["status"] != status:
+            raise ValueError("changed invocation outcome")
+        return resolved(result)
+    raise ValueError("invalid outcome")
+
+
+def prior_unresolved(root: Path, state: Path, tick: int, now: int, pin: str | None = None) -> bool:
+    """Validate earlier journal entries and stop after interruption or blocked work."""
+    for previous, parts in journal_entries(root).items():
+        if previous > tick:
+            raise ValueError("future invocation")
         if previous == tick:
             if parts != {"start"}:
                 raise ValueError("unexpected current terminal")
@@ -83,28 +266,8 @@ def prior_unresolved(root: Path, state: Path, tick: int, now: int) -> bool:
                 or not rotation.qualification.HASH.fullmatch(start["environment_sha256"])):
             raise ValueError("invalid invocation start")
         final = load(root / f"end-{previous}.json")
-        if (final.keys() != start.keys() | {"ended", "intent_present", "status", "reason"}
-                or any(type(final[k]) is not type(v) or final[k] != v for k, v in start.items())
-                or type(final["ended"]) is not int or not start["started"] <= final["ended"] <= now
-                or type(final["intent_present"]) is not bool
-                or type(final["status"]) is not str or type(final["reason"]) is not str):
-            raise ValueError("invalid invocation terminal")
-        status, reason = final["status"], final["reason"]
-        files = [state / f"{part}-{previous//1800}.json"
-                 for part in ("attempt", "result", "qualification-v1")]
-        if status == "blocked":
+        if not checked_terminal(state, start, final, now) or (pin is not None and start["environment_sha256"] != pin):
             return True
-        if status == "skip" and reason in SKIPS and not final["intent_present"]:
-            if any(item.exists() or item.is_symlink() for item in files):
-                raise ValueError("unexpected records for skipped invocation")
-            continue
-        if status in NORMAL | FAILED and reason == "rotation_receipt" and final["intent_present"]:
-            if checked_outcome(state, start)["status"] != status:
-                raise ValueError("changed invocation outcome")
-            if status in {"cleanup_failed", "transport_unknown"}:
-                return True
-            continue
-        raise ValueError("unresolved invocation terminal")
     return False
 
 
@@ -115,15 +278,11 @@ def run_once(home: Path, pin: str) -> dict:
         return dict(status="skip", reason="expired" if tick > LAST_TICK else "off_tick")
     if not rotation.qualification.HASH.fullmatch(pin):
         raise ValueError("pin")
-    root = home / "invocations"
-    state = home / "rotation"
-    if (home != rotation.HOME or not home.is_dir() or home.is_symlink() or root.is_symlink() or state.is_symlink()
-            or root.resolve().parent != home.resolve() or state.resolve().parent != home.resolve()):
-        raise ValueError("private state")
+    root, state = directories(home)
     root.mkdir(mode=0o700, exist_ok=True)
     start = dict(schema=SCHEMA, tick=tick, task=task, started=now, environment_sha256=pin)
     end_path = root / f"end-{tick}.json"
-    if end_path.exists() or end_path.is_symlink():
+    if end_path.exists() or redirected(end_path):
         raise ValueError("existing terminal")
     # Atomic create-only publication also excludes a second caller before preflight.
     rotation.inv.save(root / f"start-{tick}.json", start)
@@ -133,13 +292,13 @@ def run_once(home: Path, pin: str) -> dict:
     try:
         if not state.is_dir():
             raise ValueError("missing rotation history")
-        attempts = rotation.previous_runs(state, now)
         try:
-            unresolved = prior_unresolved(root, state, tick, now)
+            check_record_paths(state)
+            unresolved = prior_unresolved(root, state, tick, now, pin)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             unresolved = True
-        if unresolved or any(path.exists() or path.is_symlink() for path in files) or any(
-                r["status"] not in (NORMAL | FAILED) - {"cleanup_failed", "transport_unknown"} for r in attempts):
+        if (unresolved or any(path.exists() or redirected(path) for path in files)
+                or rotation_unresolved(state, rotation.previous_runs(state, now), now, pin)):
             terminal["reason"] = "prior_unresolved"
         elif window(int(time.time())) != (tick, task):
             terminal.update(status="skip", reason="off_tick")
@@ -148,11 +307,11 @@ def run_once(home: Path, pin: str) -> dict:
             result = rotation.run(True, scheduled=pin)
             status = result["status"]
             if status == "skip" and result["reason"] in SKIPS and not any(
-                    path.exists() or path.is_symlink() for path in files):
+                    path.exists() or redirected(path) for path in files):
                 terminal.update(status=status, reason=result["reason"])
             elif status in NORMAL | FAILED:
                 terminal["reason"] = "inconsistent_outcome"
-                saved = checked_outcome(state, start)
+                saved = checked_outcome(state, start, int(time.time()))
                 # The executor adds shadow_after to the return value after committing the receipt.
                 if rotation.inv.encode(saved) == rotation.inv.encode(
                         {k: v for k, v in result.items() if k != "shadow_after"}):
@@ -171,11 +330,8 @@ def run_once(home: Path, pin: str) -> dict:
 
 def read_day(home: Path, now: int) -> list[dict]:
     """Do not infer that the scheduler failed to wake from missing local files."""
-    root = home / "invocations"
-    state = home / "rotation"
-    if (home.is_symlink() or root.is_symlink() or root.resolve().parent != home.resolve()
-            or state.is_symlink() or state.resolve().parent != home.resolve()):
-        raise ValueError("private state")
+    root, state = directories(home)
+    journal_entries(root)
     day = (now+28800)//86400*86400-28800
     rows = []
     for hour in range(24):
@@ -200,23 +356,9 @@ def read_day(home: Path, now: int) -> list[dict]:
         if not end.exists():
             continue
         final = load(end)
-        if (final.keys() != start.keys() | {"ended", "intent_present", "status", "reason"}
-                or any(type(final[k]) is not type(v) or final[k] != v for k, v in start.items())
-                or type(final["ended"]) is not int or not start["started"] <= final["ended"] <= now
-                or type(final["intent_present"]) is not bool):
-            raise ValueError("invalid terminal")
-        status, reason = final["status"], final["reason"]
-        if not (status == "skip" and reason in SKIPS and not final["intent_present"]
-                or status == "blocked" and reason in PREFLIGHT | {"preflight", "history", "prior_unresolved",
-                                                                 "execution", "inconsistent_outcome"}
-                or status in NORMAL | FAILED and reason == "rotation_receipt" and final["intent_present"]):
-            raise ValueError("invalid outcome")
-        if reason == "rotation_receipt" and checked_outcome(state, start)["status"] != status:
-            raise ValueError("changed outcome")
-        if status == "skip" and any((state / f"{part}-{tick//1800}.json").exists()
-                                    for part in ("attempt", "result", "qualification-v1")):
-            raise ValueError("unexpected rotation records")
-        row.update(status=status, reason=reason, intent_present=final["intent_present"])
+        cleared = checked_terminal(state, start, final, now)
+        row.update(status=final["status"], reason=final["reason"], intent_present=final["intent_present"],
+                   requires_review=not cleared)
     return rows
 
 
