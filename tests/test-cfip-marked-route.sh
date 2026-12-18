@@ -59,9 +59,11 @@ done
 grep -qx READY "$lab/peer"
 timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client >"$lab/client"
 wait "$worker"
-[[ $(wc -l <"$lab/peer") == 3 && $(wc -l <"$lab/client") == 2 ]]
-[[ $(grep -Ec '^[0-9a-f]{64}$' "$lab/client") == 2 && $(sort -u "$lab/client" | wc -l) == 2 ]]
-tail -n +2 "$lab/peer" | cmp -s - "$lab/client"
+[[ $(wc -l <"$lab/peer") == 5 && $(wc -l <"$lab/client") == 4 ]]
+[[ $(grep -Ec '^[0-9a-f]{64}$' "$lab/client") == 4 && $(sort -u "$lab/client" | wc -l) == 4 ]]
+tail -n +2 "$lab/peer" | sort >"$lab/peer-receipts"
+sort "$lab/client" | cmp -s - "$lab/peer-receipts"
 cleanup
 trap - EXIT
 echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
+echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'

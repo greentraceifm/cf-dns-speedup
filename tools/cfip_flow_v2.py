@@ -82,6 +82,51 @@ def private_dial(ingress: Connection, peer: Endpoint, sockets: set[Connection]) 
     return dial
 
 
+def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
+                      held: frozenset[tuple[str, Endpoint, Endpoint]],
+                      first: list[Frame], latest: list[Frame]) -> None:
+    """Disconnected veth only, starting empty with one TLS handshake at a time.
+
+    One local TCP accept and two active opens per caller. Each earlier caller
+    must already have its own witnessed pre-GET binding. Never infer a pairing
+    from an arbitrary set of existing sockets or their byte deltas.
+    """
+    if (len(first) not in (1, 2) or len(first) != len(latest)
+            or any(type(v) is not int or v < 0 for v in (*baseline, *current))
+            or current != (baseline[0]+2*len(first), baseline[1]+len(first))):
+        raise ValueError("unexpected_opens")
+    base = first[0].binding
+    identities, cookies, expected = set(), set(), set()
+    previous = 0
+    for i, (pre, frame) in enumerate(zip(first, latest), 1):
+        b = pre.binding
+        if (pre.opens != baseline[0]+2*i or frame.opens != current[0]
+                or not previous < pre.stamp <= frame.stamp or frame.stamp < first[-1].stamp
+                or pre.generation != base.generation or frame.generation != base.generation
+                or pre.binding != frame.binding or b.generation != base.generation
+                or not b.task or not b.session or not b.environment or b.environment != base.environment
+                or b.ingress[1] != base.ingress[1] or b.dial[1] != base.dial[1]
+                or b.dial[0][0] != base.dial[0][0]):
+            raise ValueError("binding_changed")
+        previous = pre.stamp
+        for original, now, conn in ((pre.ingress, frame.ingress, b.ingress[::-1]),
+                                    (pre.dial, frame.dial, b.dial)):
+            if (original.cookie != now.cookie or original.inode != now.inode
+                    or not 0 < now.cookie < 2**64-1 or now.inode <= 0
+                    or now.inode in identities or now.cookie in cookies
+                    or original.received > now.received or original.acked > now.acked):
+                raise ValueError("socket_changed")
+            identities.add(now.inode)
+            cookies.add(now.cookie)
+            expected.add((str(now.inode), *conn))
+    for values in ((f.binding.task for f in first), (f.binding.session for f in first),
+                   (f.binding.ingress for f in first), (f.binding.dial for f in first)):
+        if len(set(values)) != len(first):
+            raise ValueError("reused_binding")
+    if held != expected:
+        raise ValueError("unaccounted_activity")
+
+
 def lookup(connection: Connection, *, required_mark: int | None = None) -> Socket:
     args = [str(v) for endpoint in connection for v in endpoint]
     if required_mark is not None:

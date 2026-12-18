@@ -103,6 +103,39 @@ class Flow(unittest.TestCase):
         with self.assertRaises(ValueError):
             flow.shared_checkpoint(step, (3, 2), (4, 3), active)
 
+    def test_marked_shared_requires_ordered_independent_handshakes(self):
+        other = replace(self.binding, task="second", session="other",
+                        ingress=(("127.0.0.1", 4001), self.binding.ingress[1]),
+                        dial=(("127.0.0.1", 5001), self.edge))
+        second = replace(self.first, binding=other, opens=5, stamp=15,
+                         ingress=flow.Socket(11, 35, 3000, 200), dial=flow.Socket(12, 36, 500, 4000))
+        old = replace(self.last, opens=5)
+        new = replace(second, stamp=21)
+        held = frozenset({("7", *self.binding.ingress[::-1]), ("8", *self.binding.dial),
+                          ("11", *other.ingress[::-1]), ("12", *other.dial)})
+
+        def check(initial=self.first, pre=second, prior=old, current=new, counts=(5, 4), sockets=held):
+            flow.marked_checkpoint((1, 2), counts, sockets, [initial, pre], [prior, current])
+
+        check()
+        for bad in (dict(initial=replace(self.first, opens=5)), dict(counts=(6, 5)),
+                    dict(counts=(5, 5)), dict(pre=replace(second, stamp=10)),
+                    dict(sockets=held - {("8", *self.binding.dial)}),
+                    dict(sockets=held | {("13", ("127.0.0.1", 5002), self.edge)}),
+                    dict(prior=replace(old, dial=replace(old.dial, cookie=81))),
+                    dict(current=replace(new, generation=(501, 1001))),
+                    dict(current=replace(new, dial=replace(new.dial, received=100))),
+                    dict(current=replace(new, binding=self.binding))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(**bad)
+        for change in (dict(session=self.binding.session), dict(task=self.binding.task),
+                       dict(environment="different"), dict(dial=self.binding.dial)):
+            modified = replace(other, **change)
+            with self.assertRaises(ValueError):
+                check(pre=replace(second, binding=modified), current=replace(new, binding=modified))
+        with self.assertRaises(ValueError):
+            flow.marked_checkpoint((1, 2), (5, 4), held, [self.first, second], [new])
+
 
 if __name__ == "__main__":
     unittest.main()
