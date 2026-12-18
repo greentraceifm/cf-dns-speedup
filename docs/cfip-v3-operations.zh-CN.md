@@ -2,6 +2,8 @@
 
 ## V3.4 只读路径复核
 
+039 在双端断网实验中检查 `post_binding_open`。核对独立持有两个端点、主动和被动各新增一次、旧连接拒绝、中段复核、接收端匹配、清理成功和生产配对零增量。需与 `ambient_marked_veth` 的短连接拒绝及 `device_witness` 的双向计数同时通过。只在隔离 CI 中运行，回退时一并恢复实验客户端、核验模块、负例及断言。保持生产观察器不变。
+
 038 在 `cfip_path_review.py --environment-pin ENV_SHA256` 上增加两个可选项。`--observe-hooks` 使用 VM36 现有的 `timeout`、`nft -j list chains` 和 `jq`，只返回 `netdev` 收发钩子数量。缺少 `nft` 时报告 `UNAVAILABLE`，缺少任一方向时报告 `MISSING_HOOK`。即使 `PRESENT_UNVERIFIED` 也不能确认请求或出口。格式错误、读取失败和数量漂移会阻断检查。数量相同无法检测同数量的规则替换。
 
 `--windows-through 2026-12-20` 按北京时间估算截至指定日的单对校准上限，最长覆盖含今天的七个自然日。扣除已占用的半小时、已过 45 分及冷却后无机会的时点，按当日预扣和 780 MiB 计划限额限制。后续日期按满额度估算，未预判其他任务占用、失败、证据过期或环境变化。`minimum_shortfall` 仅是数量缺口下界。`today_windows_without_intent` 只表示没有对应半小时意图，无法判定调度原因。两项均不参与证据摘要、下载、调度或审批。移除参数即可回退。

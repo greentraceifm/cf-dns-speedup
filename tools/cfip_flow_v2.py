@@ -158,6 +158,43 @@ def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: End
     return private_dial(ingress, peer, now.keys() - old.keys())
 
 
+def new_local_pair(prior: set[Connection], current: set[Connection], endpoints: dict[Connection, Socket]) -> None:
+    """The lab owns both descriptors. An older pair cannot explain a later short open."""
+    if len(endpoints) != 2 or not prior <= current or current - prior != endpoints.keys():
+        raise ValueError("local_pair")
+    left, right = endpoints
+    if (len(left) != 2 or left != right[::-1]
+            or any(addr != "127.0.0.1" or type(port) is not int or not 0 < port < 65536 for addr, port in left)):
+        raise ValueError("local_pair")
+
+
+def verify_local_open(bound: Frame, before: Ambient, after: Ambient, endpoints: dict[Connection, Socket],
+                      prior: set[Connection], current: set[Connection]) -> None:
+    """Lab only. Account for a separate loopback pair held across an already bound transfer."""
+    binding = bound.binding
+    if (before.generation != binding.generation or after.generation != before.generation
+            or bound.generation != binding.generation or before.sockets.keys() != after.sockets.keys()
+            or len(before.opens) != 2 or len(after.opens) != 2
+            or any(type(n) is not int or n < 0 for n in (*before.opens, *after.opens))
+            or before.opens[0] != bound.opens or after.opens != (before.opens[0]+1, before.opens[1]+1)):
+        raise ValueError("unaccounted_activity")
+    new_local_pair(prior, current, endpoints)
+    if set(next(iter(endpoints))).intersection(ep for conn in before.sockets for ep in conn):
+        raise ValueError("local_pair")
+    all_sockets = [*endpoints.values(), *after.sockets.values()]
+    if (any(type(s.inode) is not int or not 0 < s.inode < 2**32
+            or type(s.cookie) is not int or not 0 < s.cookie < 2**64-1 for s in all_sockets)
+            or len({s.inode for s in all_sockets}) != len(all_sockets)
+            or len({s.cookie for s in all_sockets}) != len(all_sockets)):
+        raise ValueError("local_identity")
+    for conn, original in ((binding.ingress[::-1], bound.ingress), (binding.dial, bound.dial),
+                           *before.sockets.items()):
+        observed = after.sockets.get(conn)
+        if (not observed or original.inode != observed.inode or original.cookie != observed.cookie
+                or original.acked > observed.acked or original.received > observed.received):
+            raise ValueError("proxy_changed")
+
+
 def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
                       held: frozenset[tuple[str, Endpoint, Endpoint]],
                       first: list[Frame], latest: list[Frame]) -> None:

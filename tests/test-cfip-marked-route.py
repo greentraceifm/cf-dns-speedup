@@ -182,6 +182,22 @@ def snapshot(pid: int) -> flow.Ambient:
     return flow.Ambient(stamp.generation, (stamp.active, stamp.passive), sockets)
 
 
+def local_control(stack: contextlib.ExitStack) -> dict[flow.Connection, flow.Socket]:
+    listener = stack.enter_context(socket.socket())
+    listener.settimeout(2)
+    listener.bind((lab.LOOPBACK, 0))
+    listener.listen(1)
+    caller = stack.enter_context(socket.create_connection(listener.getsockname(), timeout=2))
+    accepted = stack.enter_context(listener.accept()[0])
+    extra = {}
+    for sock in (caller, accepted):
+        conn = sock.getsockname(), sock.getpeername()
+        extra[conn] = flow.lookup(conn)
+        if extra[conn].inode != os.fstat(sock.fileno()).st_ino:
+            raise lab.EvidenceError("wrong control owner")
+    return extra
+
+
 def ambient(stack, config: dict) -> None:
     """Observe only after two unknown same-edge transfers have started."""
     port = config["inbounds"][0]["port"]
@@ -206,19 +222,31 @@ def ambient(stack, config: dict) -> None:
         background_tasks = [pool.submit(background) for _ in range(2)]
         try:
             gates.wait()
+            prior_control = local_control(stack)
             prior = snapshot(pid)
             if len(prior.sockets) != 4:
                 raise lab.EvidenceError("missing background")
 
             def reject_hidden(ingress):
-                # No surviving socket in either snapshot, but the namespace
-                # counters must still expose the extra connection.
+                # An older held pair and a vanished short connection must not
+                # be mistaken for a newly witnessed independent pair.
+                prior_local = lab.owned_tcp(os.getpid())
                 with socket.socket() as listener:
                     listener.bind((lab.LOOPBACK, 0))
                     listener.listen(1)
                     listener.settimeout(2)
                     with socket.create_connection(listener.getsockname(), timeout=2):
                         listener.accept()[0].close()
+                current_local = lab.owned_tcp(os.getpid())
+                if not prior_control.keys() <= prior_local or prior_local != current_local:
+                    raise lab.EvidenceError("unstable negative control")
+                try:
+                    flow.new_local_pair(prior_local, current_local, prior_control)
+                except ValueError as exc:
+                    if str(exc) != "local_pair":
+                        raise
+                else:
+                    raise lab.EvidenceError("old control accepted")
                 now = snapshot(pid)
                 if not prior.sockets.keys() <= now.sockets.keys() or len(now.sockets) != 6:
                     raise lab.EvidenceError("hidden-open control changed topology")
@@ -239,6 +267,7 @@ def ambient(stack, config: dict) -> None:
             if base.sockets.keys() != prior.sockets.keys():
                 raise lab.EvidenceError("background disappeared")
             frames = []
+            extra = {}
             device = DeviceWitness(stack)
             task, session = uuid.uuid4().hex, uuid.uuid4().hex
 
@@ -271,18 +300,37 @@ def ambient(stack, config: dict) -> None:
                 return True
 
             def first_block(ingress):
-                inspect(ingress)
+                before = inspect(ingress)
                 device.sample(frames[-1])
+                # Keep both ends outside Xray and alive until the HTTP body is verified.
+                prior_local = lab.owned_tcp(os.getpid())
+                extra.update(local_control(stack))
+                after = snapshot(pid)
+                flow.verify_local_open(frames[-1], before, after, extra, prior_local, lab.owned_tcp(os.getpid()))
+                frames.append(flow.observe(frames[-1].binding, lab.tcp_stamp, required_mark=MARK))
 
-            request = fetch(admit, first_block)
-            device.finish(frames[-2], frames[-1])
+            def midpoint():
+                frame = flow.observe(frames[-1].binding, lab.tcp_stamp, required_mark=MARK)
+                if (frame.ingress.acked <= frames[-1].ingress.acked
+                        or frame.dial.received <= frames[-1].dial.received
+                        or frame.opens != frames[-1].opens):
+                    raise lab.EvidenceError("missing mid-body progression")
+                for conn, sock in extra.items():
+                    seen = flow.lookup(conn)
+                    if (seen.inode, seen.cookie) != (sock.inode, sock.cookie):
+                        raise lab.EvidenceError("control pair changed")
+                frames.append(frame)
+
+            request = fetch(admit, first_block, midpoint)
+            device.finish(frames[1], frames[2])
             final = lab.tcp_stamp(pid)
-            if (not request or len(frames) != 3 or final.generation != base.generation
-                    or (final.active, final.passive) != (base.opens[0]+2, base.opens[1]+1)):
+            if (not request or len(frames) != 5 or final.generation != base.generation
+                    or (final.active, final.passive) != (base.opens[0]+3, base.opens[1]+2)):
                 raise lab.EvidenceError("unexpected activity during probe")
             result = flow.verify(frames[0].binding, frames[-1].binding, frames, EDGE, http=200,
                                  received=len(lab.OBJECT), digest=lab.OBJECT_SHA, expected=lab.OBJECT_SHA)
-            if result["status"] != "LAB_ONLY" or result["production_samples"] or result["apply"]:
+            if (result["status"] != "LAB_ONLY" or result["production_samples"] or result["apply"]
+                    or result["global_quiet"] or result["opens_delta"] != 1):
                 raise lab.EvidenceError("invalid ambient observation")
             print(receipt(request, frames[0].binding.dial))
         finally:

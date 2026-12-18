@@ -82,3 +82,4 @@ echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK device_witness matched_flows=3 wrong_device_bytes=0 wrong_port_bytes=0 peer_matches=3 production_pairs=0 cleanup=ok'
+echo 'LAB_OK post_binding_open independent_ends=2 active_delta=1 passive_delta=1 stale_pair_rejected=1 midpoint=ok peer_matches=1 production_pairs=0 cleanup=ok'

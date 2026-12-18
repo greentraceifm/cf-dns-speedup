@@ -86,6 +86,33 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flow.private_dial(self.binding.ingress, self.edge, snapshot)
 
+    def test_post_binding_open_requires_both_independent_ends(self):
+        inbound = self.binding.ingress[::-1]
+        dial = self.binding.dial
+        before = flow.Ambient(self.binding.generation, (3, 2), {inbound: self.first.ingress, dial: self.first.dial})
+        after = replace(before, opens=(4, 3), sockets={inbound: self.last.ingress, dial: self.last.dial})
+        conn = (("127.0.0.1", 5101), ("127.0.0.1", 5102))
+        client, server = flow.Socket(10, 61, 0, 0), flow.Socket(11, 62, 0, 0)
+        pair = {conn: client, conn[::-1]: server}
+        prior = {self.binding.ingress}
+        current = prior | set(pair)
+        flow.verify_local_open(self.first, before, after, pair, prior, current)
+        for old, new in ((current, current), (prior, set(pair)), (prior, current | {dial})):
+            with self.assertRaisesRegex(ValueError, "local_pair"):
+                flow.verify_local_open(self.first, before, after, pair, old, new)
+        for bad in ({}, {conn: client}, {conn: client, inbound: server}, {dial: client, dial[::-1]: server},
+                    {inbound: client, inbound[::-1]: server}, {conn: client, conn[::-1]: replace(server, cookie=32)},
+                    {conn: client, conn[::-1]: replace(server, inode=10)}):
+            with self.assertRaises(ValueError):
+                flow.verify_local_open(self.first, before, after, bad, prior, prior | set(bad))
+        for mutation in (dict(generation=(501, 1001)), dict(opens=(5, 4)), dict(opens=(4, 2)),
+                         dict(opens=(4, 3.0)), dict(sockets={inbound: self.first.ingress}),
+                         dict(sockets={**after.sockets, conn: client}),
+                         dict(sockets={**after.sockets, dial: replace(self.last.dial, cookie=45)}),
+                         dict(sockets={**after.sockets, dial: replace(self.last.dial, received=1)})):
+            with self.assertRaises(ValueError):
+                flow.verify_local_open(self.first, before, replace(after, **mutation), pair, prior, current)
+
     def test_unpaired_background_does_not_bind_by_byte_count(self):
         inbound = self.binding.ingress[::-1]
         dial = self.binding.dial
