@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Linux CI only. Join two network-none namespaces directly, with no host end.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_OS:-} == Linux && $# == 1 ]]
+lab=$1
+image=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+peer=
+client=
+cleanup() {
+    local id failed=0
+    for id in "$client" "$peer"; do
+        if [[ -n $id ]]; then
+            docker rm -f "$id" >/dev/null || failed=1
+            if docker inspect "$id" >/dev/null 2>&1; then failed=1; fi
+        fi
+    done
+    return "$failed"
+}
+trap cleanup EXIT
+mkdir -p "$lab/marked/curl"
+cp "$lab/xray" "$lab/cfip-diag-v2" tools/cfip_flow_v2.py lib/cfip-direct-v1.jq \
+    tests/test-cfip-marked-route.py "$lab/marked/"
+cp tests/test-xray-client-route.py "$lab/marked/native_lab.py"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=cfip.test \
+    -addext 'subjectAltName=DNS:cfip.test,DNS:object.route.test' \
+    -out "$lab/marked/cert.pem" -keyout "$lab/key.pem" 2>/dev/null
+chmod 0444 "$lab/key.pem"
+base=(--detach --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+      --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m --memory 256m --pids-limit 96
+      --mount "type=bind,src=$lab/marked,dst=/lab,readonly")
+peer=$(docker run "${base[@]}" --user 65534:65534 \
+    --mount "type=bind,src=$lab/key.pem,dst=/key.pem,readonly" "$image" sleep 120)
+client=$(docker run "${base[@]}" --cap-add NET_ADMIN \
+    --mount "type=bind,src=$lab/curl,dst=/lab/curl,readonly" "$image" sleep 120)
+isolated_pid() {
+    local pid target host
+    pid=$(docker inspect -f '{{if eq .HostConfig.NetworkMode "none"}}{{.State.Pid}}{{end}}' "$1")
+    [[ $pid =~ ^[1-9][0-9]+$ ]] || return 1
+    target=$(sudo readlink "/proc/$pid/ns/net") || return 1
+    host=$(readlink /proc/self/ns/net) || return 1
+    [[ -n $target && -n $host && $target != "$host" ]] || return 1
+    printf '%s' "$pid"
+}
+a=$(isolated_pid "$client")
+b=$(isolated_pid "$peer")
+[[ $a != "$b" ]]
+sudo nsenter -t "$a" -n ip link add cfip0 type veth peer name cfip1
+sudo nsenter -t "$a" -n ip link set cfip1 netns "$b"
+sudo nsenter -t "$a" -n ip addr add 192.0.2.1/30 dev cfip0
+sudo nsenter -t "$b" -n ip addr add 192.0.2.2/30 dev cfip1
+sudo nsenter -t "$a" -n ip link set cfip0 up
+sudo nsenter -t "$b" -n ip link set cfip1 up
+timeout 70 docker exec "$peer" python -B /lab/test-cfip-marked-route.py peer >"$lab/peer" &
+worker=$!
+for _ in {1..100}; do
+    if grep -qx READY "$lab/peer"; then break; fi
+    sleep .1
+done
+grep -qx READY "$lab/peer"
+timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client >"$lab/client"
+wait "$worker"
+[[ $(wc -l <"$lab/peer") == 3 && $(wc -l <"$lab/client") == 2 ]]
+[[ $(grep -Ec '^[0-9a-f]{64}$' "$lab/client") == 2 && $(sort -u "$lab/client" | wc -l) == 2 ]]
+tail -n +2 "$lab/peer" | cmp -s - "$lab/client"
+cleanup
+trap - EXIT
+echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body_bytes_each=20971520 production_pairs=0 cleanup=ok'

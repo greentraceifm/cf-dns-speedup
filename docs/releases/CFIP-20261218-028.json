@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-028",
+  "reason": "Check the real socket mark in the exact TCP identity reply and cross-check each native dial against an independent receiver over a disconnected veth pair.",
+  "scope": ["offline socket observer", "isolated Xray fixture", "CI dependencies", "documentation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-xray-client-route.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the diagnostic option, disconnected test and CI changes together. The existing Windows schedule, VM36 and sidecar have no state migration.",
+  "pending": "The test observes two separate synthetic single-request processes only. VM36 egress and request ownership under shared traffic require independent production evidence and review."
+}

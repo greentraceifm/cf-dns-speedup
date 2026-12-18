@@ -23,7 +23,8 @@ def check(name: str) -> str:
         return "BLOCKED"
     args = {"bash": ["-c", "(( BASH_VERSINFO[0] >= 4 ))"],
             "flock": ["-n", ".", "true"], "awk": ["BEGIN {exit 0}"],
-            "xray": ["version"], "unzip": ["-v"], "docker": ["version"]}
+            "xray": ["version"], "unzip": ["-v"], "docker": ["version"],
+            "ip": ["-V"], "openssl": ["version"]}
     try:
         subprocess.run([path, *args.get(name, ["--version"])], check=True, timeout=10,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

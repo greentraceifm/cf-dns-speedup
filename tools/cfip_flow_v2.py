@@ -82,15 +82,21 @@ def private_dial(ingress: Connection, peer: Endpoint, sockets: set[Connection]) 
     return dial
 
 
-def lookup(connection: Connection) -> Socket:
+def lookup(connection: Connection, *, required_mark: int | None = None) -> Socket:
     args = [str(v) for endpoint in connection for v in endpoint]
+    if required_mark is not None:
+        if type(required_mark) is not int or not 0 < required_mark < 2**32:
+            raise ValueError("invalid_mark")
+        args.append(str(required_mark))
     proc = subprocess.run(["/lab/cfip-diag-v2", *args], timeout=2, capture_output=True)
-    if proc.returncode or not proc.stdout.endswith(b"\n") or len(proc.stdout) > 96:
+    if proc.returncode in (8, 9):
+        raise ValueError("mark_unavailable" if proc.returncode == 8 else "mark_mismatch")
+    if proc.returncode or not re.fullmatch(rb"[1-9]\d{0,9} [1-9]\d{0,19} \d{1,20} \d{1,20}\n", proc.stdout):
         raise ValueError("socket_unavailable")
     return Socket(*map(int, proc.stdout.split()))
 
 
-def observe(binding: Binding, stamp) -> Frame:
+def observe(binding: Binding, stamp, *, required_mark: int | None = None) -> Frame:
     """Check both owners around the exact inet_diag queries, including PID reuse."""
     pid = binding.generation[0]
 
@@ -107,7 +113,7 @@ def observe(binding: Binding, stamp) -> Frame:
     before = stamp(pid)
     prior = owners()
     ingress = lookup(binding.ingress[::-1])
-    dial = lookup(binding.dial)
+    dial = lookup(binding.dial, required_mark=required_mark)
     present = owners() & prior
     after = stamp(pid)
     if (before.generation != binding.generation or after.generation != binding.generation

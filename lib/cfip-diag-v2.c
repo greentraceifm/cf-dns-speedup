@@ -37,9 +37,17 @@ int main(int argc, char **argv)
                   .id.idiag_cookie = {INET_DIAG_NOCOOKIE, INET_DIAG_NOCOOKIE}}
     };
     struct inet_diag_sockid *id = &req.query.id;
-    if (argc != 5 || inet_pton(AF_INET, argv[1], id->idiag_src) != 1 ||
+    if ((argc != 5 && argc != 6) || inet_pton(AF_INET, argv[1], id->idiag_src) != 1 ||
         inet_pton(AF_INET, argv[3], id->idiag_dst) != 1 ||
         !port(argv[2], &id->idiag_sport) || !port(argv[4], &id->idiag_dport)) return 2;
+    uint32_t expected = 0, mark = 0;
+    if (argc == 6) {
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(argv[5], &end, 10);
+        if (errno || *end || !v || v > UINT32_MAX || argv[5][0] < '1' || argv[5][0] > '9') return 2;
+        expected = (uint32_t)v;
+    }
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
     struct timeval timeout = {.tv_sec = 1};
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
@@ -61,8 +69,12 @@ int main(int argc, char **argv)
     uint64_t cookie = m->id.idiag_cookie[0] | ((uint64_t)m->id.idiag_cookie[1] << 32);
     int left = NLMSG_PAYLOAD(h, sizeof(*m));
     struct tcp_info info = {0};
-    int found = 0;
+    int found = 0, marked = 0;
     for (struct rtattr *a = (void *)(m + 1); RTA_OK(a, left); a = RTA_NEXT(a, left)) {
+        if (a->rta_type == INET_DIAG_MARK) {
+            if (marked++ || RTA_PAYLOAD(a) != sizeof(mark)) return 6;
+            memcpy(&mark, RTA_DATA(a), sizeof(mark));
+        }
         if (a->rta_type != INET_DIAG_INFO) continue;
         size_t size = RTA_PAYLOAD(a);
         if (found++ || size < offsetof(struct tcp_info, tcpi_bytes_received) + sizeof(info.tcpi_bytes_received))
@@ -70,6 +82,9 @@ int main(int argc, char **argv)
         memcpy(&info, RTA_DATA(a), size < sizeof(info) ? size : sizeof(info));
     }
     if (left || !cookie || cookie == UINT64_MAX || !found || info.tcpi_state != 1) return 7;
+    /* Compare the mark in the same kernel reply as the cookie. Do not emit it. */
+    if (expected && !marked) return 8;
+    if (expected && mark != expected) return 9;
     printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", m->idiag_inode, cookie,
            (uint64_t)info.tcpi_bytes_acked, (uint64_t)info.tcpi_bytes_received);
     return 0;

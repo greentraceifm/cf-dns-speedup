@@ -2,6 +2,7 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_flow_v2 as flow
@@ -62,6 +63,27 @@ class Flow(unittest.TestCase):
                          {inbound, (self.binding.dial[0], ("127.0.0.3", 24443))}):
             with self.assertRaises(ValueError):
                 flow.private_dial(self.binding.ingress, self.edge, snapshot)
+
+    @patch.object(flow.subprocess, "run")
+    def test_exact_mark_required_in_same_reply(self, run):
+        for bad in (False, True, 0, -1, 2**32, "17", 17.0):
+            with self.assertRaisesRegex(ValueError, "invalid_mark"):
+                flow.lookup(self.binding.dial, required_mark=bad)
+        run.assert_not_called()
+        result = run.return_value
+        result.stdout = b"8 32 500 72000\n"
+        for code, reason in ((8, "mark_unavailable"), (9, "mark_mismatch"), (4, "socket_unavailable")):
+            result.returncode = code
+            with self.assertRaisesRegex(ValueError, reason):
+                flow.lookup(self.binding.dial, required_mark=17)
+        result.returncode = 0
+        self.assertEqual(flow.lookup(self.binding.dial, required_mark=17), self.first.dial)
+        self.assertEqual(run.call_args.args[0][-1], "17")
+        self.assertEqual(flow.lookup(self.binding.dial), self.first.dial)
+        self.assertEqual(len(run.call_args.args[0]), 5)
+        result.stdout += b"8 32 500 72000\n"
+        with self.assertRaisesRegex(ValueError, "socket_unavailable"):
+            flow.lookup(self.binding.dial, required_mark=17)
 
     def test_shared_window_requires_exact_open_accounting(self):
         flows = frozenset({("7", *self.binding.ingress[::-1]), ("8", *self.binding.dial)})

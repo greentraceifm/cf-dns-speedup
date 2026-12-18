@@ -71,8 +71,9 @@ class Arrival:
 
 
 class LabOrigin(http.server.ThreadingHTTPServer):
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), Origin)
+    def __init__(self, port=0, upstream_ip=LOOPBACK):
+        super().__init__((LOOPBACK, port), Origin)
+        self.upstream_ip = upstream_ip
         self.arrivals = []
         self.arrival_lock = threading.Lock()
         self.body_gates = {}
@@ -102,10 +103,11 @@ class Origin(http.server.BaseHTTPRequestHandler):
         # Freedom writes its inbound TCP source, then its origin destination.
         # This is read before HTTP on the very same accepted stream.
         header = self.rfile.readline(108)
-        match = re.fullmatch(rb"PROXY TCP4 127\.0\.0\.1 127\.0\.0\.1 (\d{1,5}) (\d{1,5})\r\n", header)
+        source = re.escape(self.server.upstream_ip.encode("ascii"))
+        match = re.fullmatch(rb"PROXY TCP4 " + source + rb" 127\.0\.0\.1 (\d{1,5}) (\d{1,5})\r\n", header)
         if not match or int(match[2]) != self.server.server_port or not 0 < int(match[1]) <= 65535:
             return
-        self.upstream_source = (LOOPBACK, int(match[1]))
+        self.upstream_source = (self.server.upstream_ip, int(match[1]))
         context = getattr(self.server, "tls_context", None)
         if context:
             self.rfile.close()
@@ -1007,12 +1009,12 @@ def verify_wss_listener(ip, cert):
                         raise AssertionError("wrong WebSocket handshake challenge response")
 
 
-def restricted_pair(baseline, origin_port, secret):
-    """Synthetic profile only. Keep both arms unprivileged and in the loopback namespace."""
+def restricted_pair(baseline, origin_port, secret, *, edge=NORMAL, mark=0):
+    """Synthetic profile only. The original loopback fixture uses no socket mark."""
     ordinary = dict(baseline["inbounds"][0], sniffing=dict(
         enabled=True, destOverride=["http", "tls"], domainsExcluded=["excluded.invalid"]))
     main = baseline["outbounds"][0]
-    stream = dict(main["streamSettings"], sockopt=dict(mark=0, domainStrategy="UseIP"))
+    stream = dict(main["streamSettings"], sockopt=dict(mark=mark, domainStrategy="UseIP"))
     reference = dict(
         log={"loglevel": "none", "access": "none", "error": "none"},
         env={"XRAY_LOCATION_ASSET": "/lab"}, version={"min": "26.11.9"},
@@ -1020,7 +1022,7 @@ def restricted_pair(baseline, origin_port, secret):
         inbounds=[ordinary], outbounds=[dict(main, streamSettings=stream)],
         routing={"domainStrategy": "AsIs", "rules": [
             {"ruleTag": "normal", "network": "tcp,udp", "outboundTag": main["tag"]}]})
-    spec = dict(source=ORDINARY_PORT, port=TEST_PORT, ip=NORMAL, host=FIXED_HOST, target_port=origin_port,
+    spec = dict(source=ORDINARY_PORT, port=TEST_PORT, ip=edge, host=FIXED_HOST, target_port=origin_port,
                 account={"user": "lab", "pass": secret})
     program = Path("/lab/cfip-direct-v1.jq").read_text("ascii") + "\n.spec as $s | .base | cfip_child($s)"
     raw = subprocess.run(["/lab/curl/ld-linux-x86-64.so.2", "--library-path", "/lab/curl",
@@ -1093,6 +1095,14 @@ def shared_native_window(observer, pid, upstream_pid, origin, cert, profile, sce
                 binding = observer.Binding(uuid.uuid4().hex, profile, "shared-tls", initial.stamp.generation,
                                            ingress, dial)
                 pre = observer.observe(binding, tcp_stamp)
+                if scenario == "witnessed":
+                    try:
+                        observer.lookup(dial, required_mark=73)
+                    except ValueError as exc:
+                        if str(exc) != "mark_unavailable":
+                            raise
+                    else:
+                        raise EvidenceError("missing socket mark accepted")
                 confirmed = quiet_frame(pid)
                 quiet_peer(None, ingress, edge, baseline, initial, confirmed, confirmed.stamp)
                 checkpoint(pre, confirmed)
@@ -1332,7 +1342,7 @@ def exercise_transport(transport):
                         stop_control()
                         assert_closed(ORDINARY_PORT)
                 print("LAB_OK shared_native_tls competing_http_bytes=0 witnessed_socks_open=1 "
-                      "unknown_open_rejected=1 oracle_mismatches=0 production_pairs=0")
+                      "unknown_open_rejected=1 oracle_mismatches=0 production_pairs=0 missing_mark_rejected=1")
                 for direct, curl_cert, separate in ((True, None, False), (False, None, False),
                                                     (True, cert, False), (False, cert, False),
                                                     (True, cert, "plain"), (True, cert, "restricted")):

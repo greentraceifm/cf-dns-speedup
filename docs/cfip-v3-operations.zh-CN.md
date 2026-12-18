@@ -2,6 +2,8 @@
 
 ## V3.4 只读路径复核
 
+028 的 `tests/test-cfip-marked-route.sh` 在 Linux CI 使用固定摘要镜像和原版 Xray，需 `ip`、`nsenter`、`openssl`。仅在两个新建且与主机隔离的网络命名空间之间建立临时 veth。客户端受限于 `NET_ADMIN`，不挂载生产资料。检查 `marked_native_veth` 的两端回执、错误标记拒绝、生产配对零增量和清理结果，并核对无特权组的 `missing_mark_rejected`。回退时一并撤回测试、依赖及观察器变更，无需操作生产服务。
+
 027 的 Linux 断网检查在 `shared_native_tls` 中输出同址竞争的 HTTP 请求字节数、独立握手核验、漏观测拒绝及源站差异数。三次使用独立进程，只有已核实握手的实验允许保留观察结果。生产配对增量须为零。回退时一并撤回离线观察器及对应测试，无需调整定时任务或生产程序。
 
 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256` 核对已审核的轮测程序、环境、五槽和生产配置，使用 VM36 本机 `jq` 在内存中比较受限原生直拨方案。`ip -j -4 route get` 只查询当前地址的标记与无标记路由。`SAME` 和 `DIFFERENT` 均只说明两次复核的选路结果，不能替代真实连接。`STATIC_ONLY` 不启动执行器、不下载、不晋级。环境漂移、配置结构不符、选路不稳定或输出不完整会阻断本次核验。停止使用该命令即可回退。
