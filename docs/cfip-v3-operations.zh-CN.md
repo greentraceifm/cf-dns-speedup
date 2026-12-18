@@ -2,6 +2,10 @@
 
 ## V3.4 只读路径复核
 
+036 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-accounting` 在已核准的环境下进行一次被动核对。需要支持 `pipefail` 的 shell、`cat`、`awk`、`timeout`、可读的 `/proc` 表及已开启的 `nf_conntrack_acct`。工具不会开启内核选项或修改服务。两帧各读四遍连接跟踪表，约间隔两秒。只回传计数。不要接入生产定时器。
+
+`warmup_gaps` 统计每帧前两次读取至少缺过一次的同址连接数。`missing` 统计后两次的同类缺口。存在后两次缺口时 `complete=false` 且 `moving=null`。`moving` 只比较两帧中端点及 inode 都相同的连接，双向任一计数增长即计入。不同端点的新增与消失单列。数据冲突、端点复用时 inode 变化、进程变化、计数倒退或读取失败则拒绝整次检查。`complete` 仅表示计数可对照，不证明请求归属、套接字 cookie 或出口。移除该参数即可停用检查。
+
 035 的 `ambient_marked_veth` 是 Linux 断网用例。检查两条背景连接传输、一次新请求独立匹配、一次短连接干扰拒绝及清理。接收端须等客户端确认后退出。任一检查失败时保留日志，暂停采信实验结果。回退需一起恢复实验脚本、下载夹具、观察模块和单测。无需更新生产轮测组件。
 
 033 在 `cfip_path_shape.py` 增加可选参数 `--observe-shared`。与 `--environment-pin` 合用，前后复核 `26.12.13-1` 的三个原厂文件、进程代次、环境和五槽。VM36 读取 `/proc` 并仅返回两帧汇总与命名空间打开计数增量。需要 `awk`、`sha256sum`、`timeout` 及可读的进程描述符信息。`DIAGNOSTIC_ONLY` 始终不允许下载、晋级或变更服务。摘要不符、读数缺失或计数倒退时阻断本次观测，按发布标签重新审核，不自动接受新值。停用该参数即可恢复原静态核对。不得把该选项加入下载调度。

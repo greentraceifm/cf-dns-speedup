@@ -10,6 +10,7 @@ import cfip_path_review as review
 import cfip_rotation as rotation
 
 FILTER = Path(__file__).resolve().parents[1] / "lib/cfip-direct-v1.jq"
+ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
 FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_options",
          "transport", "fixed_address", "restricted"}
@@ -23,11 +24,31 @@ PASSWALL = {
 }
 
 
-def shared_baseline(active: str) -> dict:
+def shared_baseline(active: str, *, accounting: bool = False) -> dict:
     """Count ambient TCP activity on the router. Never export socket identities."""
     address = rotation.source.project_ip(active)
     edge = address.packed[::-1].hex().upper() + ":01BB"
     paths = " ".join(PASSWALL)
+    sample = """first=$(counts)
+sleep 2
+last=$(counts)
+frames=$(printf '%s\\n' "$first" "$last")"""
+    if accounting:
+        sample = r"""set -o pipefail
+read_frames() {
+    for n in 1 2; do
+        if [ "$n" = 2 ]; then sleep 2 || return 1; fi
+        [ "$(cat /proc/sys/net/netfilter/nf_conntrack_acct)" = 1 ] || return 1
+        printf 'CFIP_FRAME\n'
+        timeout 3 cat /proc/"$pid"/fdinfo/[0-9]* /proc/net/tcp /proc/net/tcp6 || return 1
+        for pass in 1 2 3 4; do
+            printf 'CFIP_TRACK\n'
+            timeout 2 cat /proc/net/nf_conntrack || return 1
+        done
+    done
+}
+frames=$(read_frames | timeout 10 awk -v edge="$edge" -v active=ACTIVE PROGRAM) || exit 1
+""".replace("ACTIVE", str(address)).replace("PROGRAM", shlex.quote(ACCOUNTING.read_text("ascii")))
     payload = r"""set -eu
 export LC_ALL=C
 edge=EDGE_HEX
@@ -67,30 +88,29 @@ hashes=$(files)
 before=$(identity)
 pid=${before%% *}
 start=$(opens)
-first=$(counts)
-sleep 2
-last=$(counts)
+SAMPLE
 finish=$(opens)
 after=$(identity)
 checked=$(files)
 [ "$before" = "$after" ] && [ "$hashes" = "$checked" ] || exit 1
-printf '%s\n' "$hashes" "$start" "$first" "$last" "$finish"
-""".replace("EDGE_HEX", edge).replace("PINNED_FILES", paths)
+printf '%s\n' "$hashes" "$start" "$frames" "$finish"
+""".replace("EDGE_HEX", edge).replace("PINNED_FILES", paths).replace("SAMPLE", sample)
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin",
                                       payload=payload.encode("ascii"), timeout=20)
     header = ("\n".join(PASSWALL.values()) + "\n").encode("ascii")
     if not raw.startswith(header):
         raise ValueError("unreviewed passwall files")
     rows = raw[len(header):].split(b"\n")
-    if len(rows) != 5 or rows[-1]:
+    widths = (2, 3, 3, 6, 2) if accounting else (2, 3, 3, 2)
+    if len(rows) != len(widths)+1 or rows[-1]:
         raise ValueError("counter framing")
     result = []
-    for line, width in zip(rows[:4], (2, 3, 3, 2), strict=True):
+    for line, width in zip(rows[:-1], widths, strict=True):
         numbers = line.split(b" ")
         if len(numbers) != width or any(not re.fullmatch(rb"0|[1-9][0-9]{0,19}", n) for n in numbers):
             raise ValueError("counter format")
         result.append(list(map(int, numbers)))
-    start, first, last, finish = result
+    start, first, last, *extra, finish = result
     if (any(a > b or b >= 2**64 for a, b in zip(start, finish))
             or any(match > total or total + changing > 2**24 for total, match, changing in (first, last))):
         raise ValueError("counter drift")
@@ -98,10 +118,22 @@ printf '%s\n' "$hashes" "$start" "$first" "$last" "$finish"
     def summary(row: list[int]) -> dict:
         return dict(established=row[0], same_peer=row[1], transitional=row[2])
 
+    details = {}
+    if accounting:
+        common, moving, warm1, warm2, missing1, missing2 = extra[0]
+        complete = missing1 == missing2 == 0
+        if (not 0 <= moving <= common <= min(first[1], last[1]) or max(first[1], last[1]) > 1024
+                or max(warm1, missing1) > first[1] or max(warm2, missing2) > last[1]
+                or not complete and moving):
+            raise ValueError("inconsistent accounting")
+        details["accounting"] = dict(complete=complete, warmup_gaps=[warm1, warm2],
+                                     missing=[missing1, missing2], common=common,
+                                     moving=moving if complete else None, appeared=last[1]-common,
+                                     disappeared=first[1]-common, cookie_verified=False)
     return dict(status="DIAGNOSTIC_ONLY", passwall_release="26.12.13-1", verified_files=len(PASSWALL),
                 first=summary(first), last=summary(last), namespace_active_opens=finish[0]-start[0],
                 namespace_passive_opens=finish[1]-start[1], request_binding_verified=False,
-                egress_verified=False, production_samples=0)
+                egress_verified=False, production_samples=0, **details)
 
 
 def inspect_profile(source: str, profile: str, active: str) -> dict:
@@ -164,7 +196,7 @@ printf '%s\\n' "$flags"
     return dict(projection=flags, marked_vs_unmarked_lookup=route.decode("ascii"))
 
 
-def audit(pin: str, *, observe_shared: bool = False) -> dict:
+def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False) -> dict:
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
     _, stamp, slots = rotation.preflight()
@@ -174,8 +206,8 @@ def audit(pin: str, *, observe_shared: bool = False) -> dict:
         raise ValueError("environment")
     source = FILTER.read_text("ascii")
     comparison = inspect_profile(source, current["profile"], slots["auto"])
-    if observe_shared:
-        comparison["shared_baseline"] = shared_baseline(slots["auto"])
+    if observe_shared or observe_accounting:
+        comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -195,9 +227,12 @@ if __name__ == "__main__":
     parser.add_argument("--environment-pin", required=True)
     parser.add_argument("--observe-shared", action="store_true",
                         help="Check pinned PassWall files and count ambient TCP opens without any test traffic")
+    parser.add_argument("--observe-accounting", action="store_true",
+                        help="Compare Xray sockets with VM36 conntrack counters locally, returning counts only")
     args = parser.parse_args()
     try:
-        result = audit(args.environment_pin, observe_shared=args.observe_shared)
+        result = audit(args.environment_pin, observe_shared=args.observe_shared,
+                       observe_accounting=args.observe_accounting)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
         raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
     print(json.dumps(result, sort_keys=True))

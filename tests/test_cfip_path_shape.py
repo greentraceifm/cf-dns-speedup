@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -93,6 +94,32 @@ class PathShape(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shape.shared_baseline(SLOTS["auto"])
 
+    def test_accounting_is_optional_and_diagnostic_only(self):
+        header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
+        valid = header + b"11 22\n53 39 0\n51 37 2\n35 6 2 0 0 0\n14 27\n"
+        self.mocks["_read_bytes"].side_effect = [b"SAME\n"+reply(FLAGS), valid]
+        report = shape.audit(PIN, observe_accounting=True)
+        baseline = report["shared_baseline"]
+        self.assertEqual(baseline["accounting"], dict(complete=True, warmup_gaps=[2, 0], missing=[0, 0],
+                                                       common=35, moving=6, appeared=2,
+                                                       disappeared=4, cookie_verified=False))
+        self.assertFalse(baseline["request_binding_verified"] or baseline["egress_verified"]
+                         or report["production_samples"] or report["apply"] or report["production_authorized"])
+        self.assertNotIn(SLOTS["auto"], str(report))
+        payload = self.mocks["_read_bytes"].call_args.kwargs["payload"]
+        self.assertIn(b"/proc/net/nf_conntrack", payload)
+        for denied in (b"curl ", b"xray run", b"sysctl ", b"opkg ", b"apk "):
+            self.assertNotIn(denied, payload)
+        self.mocks["_read_bytes"].side_effect = None
+        self.mocks["_read_bytes"].return_value = valid.replace(b"35 6 2 0 0 0", b"35 0 2 0 1 0")
+        gap = shape.shared_baseline(SLOTS["auto"], accounting=True)["accounting"]
+        self.assertFalse(gap["complete"])
+        self.assertIsNone(gap["moving"])
+        for bad in (b"38 0", b"34 35", b"0 1", b"2", b"-1 1", b"1 1\n0 0"):
+            self.mocks["_read_bytes"].return_value = valid.replace(b"35 6", bad)
+            with self.assertRaises(ValueError):
+                shape.shared_baseline(SLOTS["auto"], accounting=True)
+
     def test_reject_ambiguous_unsigned_fields(self):
         for raw in (reply(dict(FLAGS, unknown=True)), reply({}), reply(FLAGS)*2,
                     b'{"native_dial":false,' + reply(FLAGS)[1:],
@@ -101,6 +128,50 @@ class PathShape(unittest.TestCase):
             self.mocks["_read_bytes"].return_value = b"SAME\n" + raw
             with self.assertRaises(ValueError):
                 shape.audit(PIN)
+
+
+class LocalAccounting(unittest.TestCase):
+    def run_awk(self, data):
+        awk = shutil.which("awk") or r"C:\Program Files\Git\usr\bin\awk.exe"
+        return subprocess.run([awk, "-v", "active=192.0.2.2", "-v", "edge=020200C0:01BB",
+                               "-f", str(shape.ACCOUNTING)], text=True, input=data,
+                              timeout=5, capture_output=True)
+
+    def frame(self, port=8000, inode=17, count=20, mapped=False):
+        prefix = "0000000000000000FFFF0000" if mapped else ""
+        row = (f"ipv4 2 tcp 6 10 ESTABLISHED src=192.0.2.1 dst=192.0.2.2 sport={port} dport=443 "
+               f"packets=1 bytes=10 src=192.0.2.2 dst=192.0.2.1 sport=443 dport={port} "
+               f"packets=2 bytes={count} [ASSURED] zone=0\n")
+        return (f"CFIP_FRAME\nino: {inode}\nsl local_address rem_address\n"
+                f"0: {prefix}010200C0:{port:04X} {prefix}020200C0:01BB 01 0 0 0 0 0 {inode}\n"
+                "1: 010200C0:1200 020200C0:01BB 01 0 0 0 0 0 99\n"
+                "sl local_address remote_address\n"+("CFIP_TRACK\n"+row)*4)
+
+    def test_progress_and_replacement_are_different(self):
+        for second, counts in ((self.frame(), "1 0"), (self.frame(count=25, mapped=True), "1 1"),
+                               (self.frame(port=8001, inode=18), "0 0")):
+            result = self.run_awk(self.frame()+second)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, f"1 1 0\n1 1 0\n{counts} 0 0 0 0\n")
+
+    def test_partial_reads_report_missing_instead_of_idle(self):
+        frame = self.frame(count=25)
+        for passes, expected in ((2, "1 1 0 1 0 0"), (3, "1 0 0 1 0 1")):
+            partial = frame.replace("dst=192.0.2.2", "dst=192.0.2.3", passes)
+            result = self.run_awk(self.frame()+partial)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], expected)
+
+    def test_bad_counter_tuple_or_identity_rejects_whole_observation(self):
+        frame = self.frame()
+        for bad in ("", self.frame(inode=18), self.frame(count=19), self.frame(count=10**16),
+                    frame.replace("dport=8000", "dport=8001"), frame.replace("zone=0", "zone=1"),
+                    frame.replace("bytes=10", "bytes=x"), frame.replace("CFIP_TRACK\n", "", 1),
+                    frame.replace("ESTABLISHED", "TIME_WAIT"), frame.replace("bytes=20", "bytes=21", 1),
+                    frame+frame.splitlines()[-1]+"\n", frame+frame):
+            result = self.run_awk(frame+bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux jq projection")
