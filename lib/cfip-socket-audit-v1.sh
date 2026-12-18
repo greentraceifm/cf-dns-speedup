@@ -156,7 +156,7 @@ check_ingress() (
     caller=$(readlink "/proc/$client_pid/fd/$client") || return 1
     [[ $caller =~ ^socket:\[([1-9][0-9]*)\]$ ]] || return 1
     caller=${BASH_REMATCH[1]}
-    row=$(timeout 2 awk -v caller="$caller" '
+    row=$(timeout 2 awk -v caller="$caller" -f - /proc/net/tcp <<'AWK'
         $4=="01" && $10==caller && $2~/^0100007F:[0-9A-F]+$/ && $3=="0100007F:042E" {
             endpoint=$2; n++
         }
@@ -164,13 +164,17 @@ check_ingress() (
         END {
             if(n!=1 || count[endpoint]!=1 || server[endpoint]==caller || server[endpoint]!~/^[1-9][0-9]*$/)exit 1
             print substr(endpoint,10),server[endpoint]
-        }' /proc/net/tcp) || return 1
+        }
+AWK
+    ) || return 1
     read -r hex inode <<<"$row"
     [[ $hex =~ ^[A-F0-9]{4}$ ]] || return 1
     sport=$((16#$hex))
-    fd=$(timeout 2 awk -v target="$inode" '
+    fd=$(timeout 2 awk -v target="$inode" -f - /proc/"$pid"/fdinfo/[0-9]* <<'AWK'
         $1=="ino:" && $2==target {i=split(FILENAME,a,"/");fd=a[i];n++}
-        END{if(n!=1)exit 1;print fd}' /proc/"$pid"/fdinfo/[0-9]*) || return 1
+        END{if(n!=1)exit 1;print fd}
+AWK
+    ) || return 1
     [[ $fd =~ ^[0-9]+$ ]] && ingress_frame || return 1
     printf '\x05\x01\x00' >&"$client" || return 1
     IFS= read -r -t 2 -n 2 -d '' reply <&"$client" || return 1

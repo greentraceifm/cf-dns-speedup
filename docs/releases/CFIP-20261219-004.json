@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-004",
+  "reason": "Both governance runs for 003 reported SC2016 on the awk field references in the loopback observer.",
+  "scope": ["loopback socket audit awk input", "implementation tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit the optional ingress observation and use the verified 002 path checks.",
+  "pending": "Live ingress verification requires successful CI for this revision. No production attribution or qualification."
+}
