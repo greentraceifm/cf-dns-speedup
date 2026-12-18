@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Passive capability check. Only the caller's final status may leave VM36.
+# Passive by default. Ingress mode only negotiates a loopback SOCKS method.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -118,6 +118,66 @@ compare_tuples() {
     (( e >= a && f >= b && g >= c && h >= d ))
 }
 
+lock_ingress() {
+    local file handle
+    for file in /root/cfip-health/vm36-health.sh /tmp/{cfip-sidecar-auto-sync,cfip-candidate-gate,cf-dns-speedup,cf-dns-speedup-passwall-node-observe}.lock; do
+        [[ -f $file && ! -L $file ]] || return 1
+        exec {handle}<"$file" || return 1
+        flock -n "$handle" || return 1
+        [[ ! -L $file && $file -ef /proc/$BASHPID/fd/$handle ]] || return 1
+    done
+}
+
+ingress_frame() {
+    local local_row accepted_row client_cookie server_cookie sent got returned read_count
+    still_owned && [[ $(readlink "/proc/$client_pid/fd/$client") == "socket:[$caller]" ]] || return 1
+    check_file "$work/diag" "$artifact" || return 1
+    local_row=$(timeout 2 "$work/diag" 127.0.0.1 "$sport" 127.0.0.1 1070) || return 1
+    accepted_row=$(timeout 2 "$work/diag" 127.0.0.1 1070 127.0.0.1 "$sport") || return 1
+    still_owned && [[ $(readlink "/proc/$client_pid/fd/$client") == "socket:[$caller]" ]] || return 1
+    compare_samples "$caller" "${initial_local:-$local_row}" "$local_row" || return 1
+    compare_samples "$inode" "${initial_server:-$accepted_row}" "$accepted_row" || return 1
+    read -r _ client_cookie sent got <<<"$local_row"
+    read -r _ server_cookie returned read_count <<<"$accepted_row"
+    [[ $client_cookie != "$server_cookie" ]] || return 1
+    if [[ -z $initial_local ]]; then
+        (( sent <= 1 && returned <= 1 && got == 0 && read_count == 0 )) || return 1
+        initial_local=$local_row initial_server=$accepted_row
+        local_acks=$sent server_acks=$returned
+    else
+        (( sent == local_acks + 3 && got == 2 && returned == server_acks + 2 && read_count == 3 ))
+    fi
+}
+
+# This subshell owns the caller and closes it on every exit. No SOCKS CONNECT.
+check_ingress() (
+    local client_pid=$BASHPID client caller row hex sport inode fd reply initial_local='' initial_server='' local_acks server_acks
+    exec {client}<>/dev/tcp/127.0.0.1/1070 || return 1
+    caller=$(readlink "/proc/$client_pid/fd/$client") || return 1
+    [[ $caller =~ ^socket:\[([1-9][0-9]*)\]$ ]] || return 1
+    caller=${BASH_REMATCH[1]}
+    row=$(timeout 2 awk -v caller="$caller" '
+        $4=="01" && $10==caller && $2~/^0100007F:[0-9A-F]+$/ && $3=="0100007F:042E" {
+            endpoint=$2; n++
+        }
+        $4=="01" && $2=="0100007F:042E" {count[$3]++; server[$3]=$10}
+        END {
+            if(n!=1 || count[endpoint]!=1 || server[endpoint]==caller || server[endpoint]!~/^[1-9][0-9]*$/)exit 1
+            print substr(endpoint,10),server[endpoint]
+        }' /proc/net/tcp) || return 1
+    read -r hex inode <<<"$row"
+    [[ $hex =~ ^[A-F0-9]{4}$ ]] || return 1
+    sport=$((16#$hex))
+    fd=$(timeout 2 awk -v target="$inode" '
+        $1=="ino:" && $2==target {i=split(FILENAME,a,"/");fd=a[i];n++}
+        END{if(n!=1)exit 1;print fd}' /proc/"$pid"/fdinfo/[0-9]*) || return 1
+    [[ $fd =~ ^[0-9]+$ ]] && ingress_frame || return 1
+    printf '\x05\x01\x00' >&"$client" || return 1
+    IFS= read -r -t 2 -n 2 -d '' reply <&"$client" || return 1
+    [[ $reply == $'\x05' ]] || return 1
+    ingress_frame
+)
+
 audit_socket() {
     local config=/tmp/etc/passwall/acl/default/global.json
     local active=$1 edge=$2 profile=$3 binary=$4
@@ -130,6 +190,12 @@ audit_socket() {
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     generation=$(identity) || return 1
     check_file "/proc/$pid/exe" "$binary" || return 1
+    if [[ $mode == ingress ]]; then
+        check_ingress || return 1
+        check_file "$config" "$profile" && check_file "/proc/$pid/exe" "$binary" &&
+            [[ $(identity) == "$generation" ]]
+        return
+    fi
     selected=$(select_socket "$edge") || return 1
     read -r fd inode ip hex <<<"$selected" || return 1
     [[ $fd =~ ^[0-9]+$ && $inode =~ ^[1-9][0-9]*$ &&
@@ -158,11 +224,15 @@ cleanup_socket_audit() {
 
 run_socket_audit() {
     local rc=0 mode=${6:-socket}
-    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && $mode == local_tuple ) ]]
+    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && ( $mode == local_tuple || $mode == ingress ) ) ]]
     [[ $(uname -m) == x86_64 && $(uname -r) == 6.12.94 ]]
     local artifact=aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3
     [[ $1 == "$artifact" ]]
     shift
+    if [[ $mode == ingress ]] && ! lock_ingress; then
+        echo INGRESS_LOCK_UNAVAILABLE
+        return
+    fi
     [[ -d /tmp && ! -L /tmp ]]
     awk '$2=="/tmp" && $3=="tmpfs" && $4!~/(^|,)noexec(,|$)/ {ok++} END{exit ok!=1}' /proc/mounts
     work=$(mktemp -d /tmp/cfip-kdiag.XXXXXXXX)
@@ -175,7 +245,11 @@ run_socket_audit() {
     cleanup_socket_audit || exit 1
     trap - EXIT HUP INT TERM
     case $rc in
-        0) if [[ $mode == local_tuple ]]; then echo LOCAL_TUPLE_OBSERVED; else echo SOCKET_OBSERVED; fi ;;
+        0) case $mode in
+               ingress) echo LOCAL_GREETING_OBSERVED ;;
+               local_tuple) echo LOCAL_TUPLE_OBSERVED ;;
+               socket) echo SOCKET_OBSERVED ;;
+           esac ;;
         8) echo MARK_ABSENT ;;
         9) echo MARK_MISMATCH ;;
         *) echo INCONCLUSIVE ;;

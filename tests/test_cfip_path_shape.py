@@ -1,8 +1,10 @@
 import base64
 import gzip
 import json
+import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -148,6 +150,30 @@ class PathShape(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "socket receipt"):
                     shape.socket_capability(SLOTS["auto"], CURRENT, image, local_tuple=flag)
 
+    def test_loopback_greeting_cannot_attest_a_dial(self):
+        reader = self.mocks["_read_bytes"]
+        image = b"test"
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
+            for raw in (b"LOCAL_GREETING_OBSERVED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"INCONCLUSIVE\n"):
+                reader.side_effect = [b"SAME\n"+reply(FLAGS), image, raw]
+                report = shape.audit(PIN, observe_ingress=True)
+                check = report["socket_capability"]
+                self.assertIn(b" ingress", reader.call_args.kwargs["payload"])
+                self.assertEqual(check["caller_and_inbound_verified"], raw == b"LOCAL_GREETING_OBSERVED\n")
+                self.assertFalse(check["request_binding_verified"] or check["egress_verified"]
+                                 or check["connect_requested"] or report["production_authorized"]
+                                 or report["production_samples"] or report["apply"])
+            for raw in (b"LOCAL_TUPLE_OBSERVED\n", b"SOCKET_OBSERVED\n", b"LOCAL_GREETING_OBSERVED\n1\n"):
+                reader.side_effect = [raw]
+                with self.assertRaises(ValueError):
+                    shape.socket_capability(SLOTS["auto"], CURRENT, image, ingress=True)
+            with self.assertRaises(ValueError):
+                shape.audit(PIN, observe_ingress=True, observe_local_tuple=True)
+            reader.side_effect = [b"SAME\n"+reply(FLAGS), image]
+            with patch.object(shape.rotation.schedule, "protected_time", return_value=True), \
+                    self.assertRaisesRegex(ValueError, "protected window"):
+                shape.audit(PIN, observe_ingress=True)
+
     def test_shared_diagnostic_never_qualifies_or_exports_connections(self):
         header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
         for counts in (b"53 39 0\n51 37 2\n", b"0 0 0\n0 0 0\n"):
@@ -217,7 +243,8 @@ class PathShape(unittest.TestCase):
 class SocketAudit(unittest.TestCase):
     def shell(self, program, data=""):
         bash = shutil.which("bash") if sys.platform == "linux" else r"C:\Program Files\Git\bin\bash.exe"
-        return subprocess.run([bash, "-c", shape.SOCKET_AUDIT.read_text("ascii") + "\n" + program],
+        return subprocess.run([bash, "-c", 'source "$1" || exit 1\nshift\n' + program,
+                               "socket-test", shape.SOCKET_AUDIT.as_posix()],
                               text=True, input=data, timeout=10, capture_output=True)
 
     def test_same_inode_and_cookie_with_monotonic_counters(self):
@@ -231,6 +258,32 @@ class SocketAudit(unittest.TestCase):
         for cookie in ("0", "18446744073709551615", "18446744073709551616", "99999999999999999999"):
             row = f"17 {cookie} 1 1"
             self.assertNotEqual(self.shell(f"compare_samples 17 '{row}' '{row}'").returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux TCP identity and process ownership")
+    def test_loopback_greeting_never_sends_destination(self):
+        with tempfile.TemporaryDirectory() as work, socket.socket() as listener:
+            subprocess.run(["cc", "-Wall", "-Werror", "-O2", str(shape.DIAG), "-o", work+"/diag"],
+                           timeout=15, check=True)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            port = listener.getsockname()[1]
+            code = shape.SOCKET_AUDIT.read_text("ascii").replace("1070", str(port)).replace("042E", f"{port:04X}")
+            digest = shape.rotation.inv.digest(Path(work, "diag").read_bytes())
+            code += f'\nwork="{work}" pid={os.getpid()} artifact={digest} generation=fixed'
+            code += '\nidentity() { echo fixed; }\ncheck_ingress'
+            for response in (b"\x05\x00", b"\x05\xff", b"\x04\x00", b"\x05", b""):
+                with subprocess.Popen(["bash", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(4)
+                        self.assertEqual(peer.recv(3, socket.MSG_WAITALL), b"\x05\x01\x00")
+                        peer.sendall(response)
+                        if response != b"\x05\x00":
+                            peer.shutdown(socket.SHUT_WR)
+                        self.assertEqual(peer.recv(1), b"")
+                    out, err = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode == 0, response == b"\x05\x00", err)
+                    self.assertEqual(out, b"")
 
     def test_local_reverse_tuple_is_unique_and_exact(self):
         program = """PATH=/usr/bin:$PATH
@@ -274,14 +327,43 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                                             ("return 1", data, "INCONCLUSIVE\n"),
                                             ("kill -TERM $$", data, ""),
                                             ("return 0", b"altered", "")):
-                for mode in ("", " local_tuple"):
+                for mode in ("", " local_tuple", " ingress"):
                     reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TUPLE_OBSERVED") if mode else expected
-                    command = fixture + f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d{mode}"
+                    if mode == " ingress":
+                        reply = expected.replace("SOCKET_OBSERVED", "LOCAL_GREETING_OBSERVED")
+                    command = fixture + "lock_ingress() { return 0; }\n" + \
+                        f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d{mode}"
                     result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
                                             timeout=5, capture_output=True)
                     self.assertEqual(result.stdout.decode(), reply)
                     self.assertEqual(result.returncode == 0, bool(reply))
                     self.assertEqual(list(Path(temp).iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux flock")
+    def test_all_locks_held_until_exit_and_busy_lock_blocks_staging(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as temp:
+            locks = [Path(temp, name) for name in ("health", "cfip-sidecar-auto-sync.lock",
+                     "cfip-candidate-gate.lock", "cf-dns-speedup.lock", "cf-dns-speedup-passwall-node-observe.lock")]
+            for path in locks:
+                path.touch()
+            source = shape.SOCKET_AUDIT.read_text("ascii").replace("/tmp/{", temp+"/{")
+            source = source.replace("/root/cfip-health/vm36-health.sh", str(locks[0]))
+            program = source + f"""
+uname() {{ if [[ $1 == -m ]]; then echo x86_64; else echo 6.12.94; fi; }}
+mktemp() {{ exit 5; }}
+run_socket_audit {shape.DIAG_ARTIFACT} a b c d ingress
+"""
+            for path in locks:
+                with path.open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = subprocess.run(["bash", "-c", program], timeout=3, capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout), (0, b"INGRESS_LOCK_UNAVAILABLE\n"))
+            held = source + '\nlock_ingress\nfor file in "$@"; do flock -n "$file" true && exit 1; done\nexit 0'
+            subprocess.run(["bash", "-c", held, "test", *locks], check=True, timeout=3)
+            for path in locks:
+                with path.open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class LocalAccounting(unittest.TestCase):
