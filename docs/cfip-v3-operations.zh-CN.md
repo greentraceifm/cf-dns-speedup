@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261219-007 的只读复测回放先核对完整跨日复测是否有可用时点。排除保护期、校准时点、库存截止前不足 350 秒或仅剩 350 秒的窗口，并保留当日后续校准预算。次日只核对时点，不预支额度。若同一候选无法安排完整复测，当前仍有续测窗口和预算，可规划一次两段试验。`renewal_only` 表示已规划试验但跨日验证仍缺失。已有 `inventory_deadline` 的记录保留原原因。每次回放按当前快照估计，未来任务竞争仍会影响排期。
+
 CFIP-20261219-006 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-connect` 仅用于单次诊断。先核对环境、五槽及原有任务时间保护。沿用入口检查的五把锁及临时目录清理。请求限于现役回环 SOCKS 和项目固定下载域名的 443 端口，发出一次 CONNECT 后不发送内层 TLS 或 HTTP。不得作为自动重试或其他目标的通用入口。
 
 `LOCAL_CONNECT_DELTA_OBSERVED` 表示本机观测到与预期相符的连接变化。`PRECONNECT_UNSTABLE` 在请求目标前停止，`CONNECT_UNCONFIRMED` 表示回复或入口计数不符，`OUTBOUND_DELTA_AMBIGUOUS` 表示进程连接变化不唯一或无法复核，`OUTBOUND_TUPLE_UNCONFIRMED` 表示内核身份、标记或跟踪信息不完整，`OPEN_COUNT_AMBIGUOUS` 表示存在未解释的打开计数。全部结果对资格贡献为零。回退时停用该选项并一起恢复 005 版客户端与诊断脚本。

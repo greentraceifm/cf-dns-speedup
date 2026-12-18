@@ -41,6 +41,44 @@ class Plan(unittest.TestCase):
         row = dict(self.row, expires=DAY+5*3600+schedule.FINISH)
         self.assertEqual(self.replay(retained=[row])["cross_day_gaps"][IP], "inventory_deadline")
 
+    def test_protected_retest_cannot_suppress_the_last_renewal(self):
+        now = DAY+190*60
+        seed = q.receipt(*fixture(now-19800))
+        for extra in (0, 1, 5400, 5401):
+            with self.subTest(extra=extra):
+                row = dict(self.row, expires=seed["expires"]+schedule.FINISH+extra)
+                r = self.replay(now=now, records=[seed], retained=[row], reserved=2*schedule.GROUP)
+                jobs = [(j["start"], j["reason"], j["cost"]) for j in r["jobs"] if j["ip"] == IP]
+                if extra == 5401:
+                    self.assertEqual(jobs, [(DAY+310*60, "cross_day", 2*schedule.GROUP)])
+                    self.assertNotIn(IP, r["cross_day_gaps"])
+                else:
+                    self.assertEqual(jobs, [(now, "renew", schedule.GROUP)])
+                    self.assertEqual(r["cross_day_gaps"][IP], "renewal_only" if extra else "inventory_deadline")
+
+    def test_fallback_preserves_budget_and_future_calibration(self):
+        now = DAY+190*60
+        seed = q.receipt(*fixture(now-19800))
+        row = dict(self.row, expires=DAY+345*60)
+        for groups, expected in ((5, ["cross_day"]), (6, ["renew"]), (7, [])):
+            r = self.replay(now=now, records=[seed], retained=[row], reserved=groups*schedule.GROUP)
+            self.assertEqual([j["reason"] for j in r["jobs"] if j["ip"] == IP], expected)
+            self.assertEqual(sum(j["reason"] == "calibrate" for j in r["jobs"]), 5)
+            self.assertLessEqual(r["combined_bytes"], schedule.SHADOW_LIMIT)
+            self.assertFalse(r["apply"] or r["production_samples"])
+        self.assertFalse(self.replay(now=now, records=[seed], retained=[row], busy=True)["jobs"])
+
+    def test_next_day_requires_an_actual_slot_but_never_spends_a_future_budget(self):
+        now = DAY+23*3600+2400
+        for delay, extra, defer in ((0, 0, True), (1, 0, False), (1, 1, True)):
+            # Missing 00:10 by a second leaves 01:10, since 00:40 is a calibration.
+            seed = q.receipt(*fixture(now-19800+delay))
+            row = dict(self.row, expires=DAY+schedule.DAY+4200+schedule.FINISH+extra)
+            r = self.replay(now=now, records=[seed], retained=[row])
+            self.assertEqual(r["cross_day_gaps"][IP], "next_day" if defer else "renewal_only")
+            self.assertEqual(r["combined_bytes"], 0 if defer else schedule.GROUP)
+            self.assertTrue(all(j["start"] == now and j["reason"] == "renew" for j in r["jobs"]))
+
     def test_interrupted_chain(self):
         failure = dict(self.seed, level="NONE", status="rejected", start=DAY-1200, end=DAY-1000)
         for broken in (failure, dict(failure, untested=True, reason="calibration_environment"),

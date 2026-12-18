@@ -10,6 +10,32 @@ def midnight(stamp: int) -> int:
     return (stamp+28800)//schedule.DAY*schedule.DAY-28800
 
 
+def candidate_limit(tick: int, calibrations: set[int]) -> int:
+    """Protect every subsequent calibration, including each six-hour tranche."""
+    later = sorted(t for t in calibrations if t > tick)
+    limit = schedule.planning_limit(tick, "sidecar")
+    for count, future in enumerate(later, 1):
+        limit = min(limit, schedule.planning_limit(future, "sidecar")-count*schedule.GROUP)
+    return limit
+
+
+def retest_possible(tick: int, due: int, expiry: int, used: int, calibrations: set[int]) -> bool:
+    """Keep the full retest chain if it can still fit, deferring tomorrow's decision."""
+    tomorrow = midnight(tick)+schedule.DAY
+    for future in range(tick+1800, expiry-schedule.FINISH, 1800):
+        if schedule.protected_time(future):
+            continue
+        if future >= tomorrow:
+            if future >= due and schedule.windows_task(future) != "calibrate":
+                return True
+            continue
+        if future in calibrations:
+            used += schedule.GROUP
+        elif future >= due and used+2*schedule.GROUP <= candidate_limit(future, calibrations):
+            return True
+    return False
+
+
 def replay(now: int, slots: dict, retained: list[dict], records: list[dict], current: dict,
            reserved: int, *, busy: bool = False, series_start: int = 0) -> dict:
     """Replay today's remaining ticks. No future wins, budget resets or new inventory."""
@@ -94,9 +120,13 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
             if ip in cross_day:
                 if tick >= cross_day[ip]:
                     choices.append((0, deadlines[ip], row["rank"], "cross_day", ip, 2))
-            elif schedule.FINISH < renewal-tick <= schedule.WINDOW:
+                    continue
+                if not schedule.FINISH < renewal-tick <= schedule.WINDOW or retest_possible(
+                        tick, cross_day[ip], deadlines[ip], used, cal_ticks):
+                    continue
+            if schedule.FINISH < renewal-tick <= schedule.WINDOW:
                 choices.append((1, min(renewal, deadlines[ip]), row["rank"], "renew", ip, 1))
-            elif tick >= fresh[ip]:
+            elif ip not in cross_day and tick >= fresh[ip]:
                 choices.append((3, deadlines[ip], row["rank"], "test", ip, 2))
         # The existing single-pair windows reserve a place for calibration even with no inventory.
         if tick in cal_ticks:
@@ -104,11 +134,7 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
         if not choices:
             continue
         limit = schedule.planning_limit(tick, "sidecar")
-        # A daily cap alone cannot protect a calibration before the next
-        # six-hour tranche opens. Check every remaining cumulative deadline.
-        cal_limit = min((schedule.planning_limit(t, "sidecar")-i*schedule.GROUP
-                         for i, t in enumerate(sorted(t for t in cal_ticks if t > tick), 1)),
-                        default=limit)
+        cal_limit = candidate_limit(tick, cal_ticks)
         affordable = [c for c in choices if used+c[-1]*schedule.GROUP <= limit and
                       (c[3] == "calibrate" or used+c[-1]*schedule.GROUP <= cal_limit)]
         if not affordable:
@@ -121,10 +147,12 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
                          ip=ip, windows_slot=schedule.windows_task(tick)))
         if kind != "calibrate":
             assigned.add(ip)
+        if kind == "renew" and ip in cross_day:
+            gaps[ip] = "renewal_only"
         used += cost
         last = tick
     for ip, due in cross_day.items():
-        if ip not in assigned or due >= day+schedule.DAY:
+        if ip not in assigned:
             gaps[ip] = "next_day" if due >= day+schedule.DAY else "unscheduled"
     return dict(schema="cfip.retest.plan.v1", simulated=True, apply=False, production_samples=0,
                 jobs=jobs, skipped=dict(skipped), cross_day_due=cross_day, cross_day_gaps=gaps,
