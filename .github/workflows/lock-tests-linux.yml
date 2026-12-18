@@ -77,7 +77,8 @@ jobs:
           mkdir "$lab/curl"
           cc -O2 -Wall -Wextra -Werror tests/test-cfip-curl-route.c $(pkg-config --cflags --libs libcurl) -o "$lab/curl/client"
           cp -L "$(command -v jq)" "$lab/curl/jq"
-          ldd "$lab/curl/client" "$lab/curl/jq" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\/.*\.so(\.[0-9]+)*$/ {print $1}' |
+          cp -L "$(command -v nft)" "$lab/curl/nft"
+          ldd "$lab/curl/client" "$lab/curl/jq" "$lab/curl/nft" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\/.*\.so(\.[0-9]+)*$/ {print $1}' |
             while read -r dep; do cp -L "$dep" "$lab/curl/"; done
           test -x "$lab/curl/ld-linux-x86-64.so.2"
           curl -qfsSL --proto '=https' --retry 2 --max-time 90 \

@@ -2,6 +2,8 @@
 
 ## V3.4 只读路径复核
 
+037 的 `device_witness` 只运行在 Linux CI 的断网实验。需要 `nft` 的 JSON 输出和内核 `netdev` 收发计数支持。只把工具复制到实验目录，计数表随实验结束清除，失败时销毁独立网络命名空间。核对 3 条受测连接、两类错误对照零字节、独立源站匹配、生产新增样本为零及容器清理结果。缺工具或计数不可用即阻断。不要在 VM36 上运行这组测试。回退时同步恢复实验脚本、验证函数、工作流及 CI 依赖登记。
+
 036 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-accounting` 在已核准的环境下进行一次被动核对。需要支持 `pipefail` 的 shell、`cat`、`awk`、`timeout`、可读的 `/proc` 表及已开启的 `nf_conntrack_acct`。工具不会开启内核选项或修改服务。两帧各读四遍连接跟踪表，约间隔两秒。只回传计数。不要接入生产定时器。
 
 `warmup_gaps` 统计每帧前两次读取至少缺过一次的同址连接数。`missing` 统计后两次的同类缺口。存在后两次缺口时 `complete=false` 且 `moving=null`。`moving` 只比较两帧中端点及 inode 都相同的连接，双向任一计数增长即计入。不同端点的新增与消失单列。数据冲突、端点复用时 inode 变化、进程变化、计数倒退或读取失败则拒绝整次检查。`complete` 仅表示计数可对照，不证明请求归属、套接字 cookie 或出口。移除该参数即可停用检查。

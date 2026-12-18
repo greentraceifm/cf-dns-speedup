@@ -42,6 +42,43 @@ class Frame:
     binding: Binding
 
 
+@dataclass(frozen=True)
+class DeviceSample:
+    """Per-tuple counters on the disconnected client's veth and negative controls."""
+    binding: Binding
+    cookie: int
+    ifindex: int
+    stamp: int
+    sent: int
+    received: int
+    wrong_device: int
+    wrong_port: int
+
+
+def verify_device(first: Frame, last: Frame, samples: list[DeviceSample], ifindex: int) -> None:
+    """Check the held socket before GET, at the first block and after EOF.
+
+    The last counters outlive the socket. The independent peer must also
+    confirm that the tuple was used by exactly one request in the entire run.
+    """
+    if (len(samples) != 3 or type(ifindex) is not int or ifindex <= 0
+            or first.binding != last.binding or first.generation != first.binding.generation
+            or last.generation != first.generation or first.dial.inode != last.dial.inode
+            or first.dial.cookie != last.dial.cookie
+            or not first.stamp < samples[0].stamp < last.stamp < samples[1].stamp < samples[2].stamp):
+        raise ValueError("device_window")
+    for row in samples:
+        if (row.binding != first.binding or row.cookie != first.dial.cookie or row.ifindex != ifindex
+                or any(type(n) is not int or not 0 <= n < 2**64 for n in
+                       (row.stamp, row.cookie, row.ifindex, row.sent, row.received, row.wrong_device, row.wrong_port))
+                or not 0 < row.cookie < 2**64 - 1 or row.wrong_device or row.wrong_port):
+            raise ValueError("device_identity")
+    start, block, end = samples
+    if (not start.sent < block.sent <= end.sent or not start.received < block.received <= end.received
+            or end.received - start.received < BODY):
+        raise ValueError("device_progress")
+
+
 def shared_checkpoint(frame: Frame, initial: tuple[int, int], current: tuple[int, int],
                       flows: frozenset[tuple[str, Endpoint, Endpoint]],
                       witnessed: tuple[Connection, Socket] | None = None) -> None:

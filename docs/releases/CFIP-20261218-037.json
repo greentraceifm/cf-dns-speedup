@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-037",
+  "reason": "Cross-check established request bindings against per-device counters and independent peer receipts on the disconnected veth.",
+  "scope": ["isolated Linux CI", "lab flow verifier", "test dependencies", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test_cfip_v3.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the laboratory client, flow verifier, tests, workflow and CI dependency list together. No production action.",
+  "pending": "Laboratory counters cannot certify the VM36 physical egress or independently associate production requests. No calibration or standby eligibility granted."
+}

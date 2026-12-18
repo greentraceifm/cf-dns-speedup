@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -22,6 +23,69 @@ MARK = 73
 CERT = "/lab/cert.pem"
 IDENTITY = str(uuid.uuid5(uuid.NAMESPACE_DNS, "cfip.fixture.invalid"))
 WIRE = dict(method="ws", wsSettings=dict(host=lab.WS_HOST, path=lab.WS_PATH), security="tls")
+
+
+def nft(*args: str, rules: str = "") -> bytes:
+    loader = "/lab/curl/ld-linux-x86-64.so.2"
+    return subprocess.run([loader, "--library-path", "/lab/curl", "/lab/curl/nft", *args],
+                          input=rules.encode("ascii"), stdout=subprocess.PIPE, check=True, timeout=2).stdout
+
+
+class DeviceWitness:
+    """Counters only, inside the disposable client's disconnected network namespace."""
+    def __init__(self, stack: contextlib.ExitStack):
+        self.stack = stack
+        self.index = socket.if_nametoindex("cfip0")
+        self.samples: list[flow.DeviceSample] = []
+
+    def begin(self, frame: flow.Frame) -> None:
+        (addr, port), peer_addr = frame.binding.dial
+        if (self.samples or addr != CLIENT or peer_addr != EDGE or type(port) is not int
+                or not 0 < port < 65536 or {n for _, n in socket.if_nameindex()} != {"lo", "cfip0"}):
+            raise lab.EvidenceError("unexpected device scope")
+        remote, target = EDGE
+        outgoing = f"ip saddr {CLIENT} ip daddr {remote} tcp sport {port} tcp dport"
+        incoming = f"ip saddr {remote} ip daddr {CLIENT} tcp sport {target} tcp dport {port}"
+        nft("-f", "-", rules=f"""
+create table netdev cfip_lab
+add counter netdev cfip_lab cf_tx
+add counter netdev cfip_lab cf_rx
+add counter netdev cfip_lab cf_loop
+add counter netdev cfip_lab cf_other
+add chain netdev cfip_lab tx_out {{ type filter hook egress device "cfip0" priority 0; }}
+add chain netdev cfip_lab rx_in {{ type filter hook ingress device "cfip0" priority 0; }}
+add chain netdev cfip_lab loop_out {{ type filter hook egress device "lo" priority 0; }}
+add rule netdev cfip_lab tx_out {outgoing} {target} counter name "cf_tx"
+add rule netdev cfip_lab rx_in {incoming} counter name "cf_rx"
+add rule netdev cfip_lab loop_out {outgoing} {target} counter name "cf_loop"
+add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
+""")
+        self.stack.callback(nft, "delete", "table", "netdev", "cfip_lab")
+        self.sample(frame)
+
+    def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
+        items = json.loads(nft("-j", "list", "table", "netdev", "cfip_lab"))["nftables"]
+        counters = {}
+        for obj in items:
+            if "counter" in obj:
+                c = obj["counter"]
+                if c["family"] != "netdev" or c["table"] != "cfip_lab" or c["name"] in counters:
+                    raise lab.EvidenceError("ambiguous interface counters")
+                counters[c["name"]] = c["bytes"]
+        if set(counters) != {"cf_tx", "cf_rx", "cf_loop", "cf_other"}:
+            raise lab.EvidenceError("missing interface counters")
+        if not closed:
+            now = flow.observe(frame.binding, lab.tcp_stamp, required_mark=MARK)
+            if any((a.cookie, a.inode) != (b.cookie, b.inode)
+                   for a, b in ((frame.ingress, now.ingress), (frame.dial, now.dial))):
+                raise lab.EvidenceError("socket changed during counter read")
+        self.samples.append(flow.DeviceSample(frame.binding, frame.dial.cookie, socket.if_nametoindex("cfip0"),
+                                              time.monotonic_ns(), counters["cf_tx"], counters["cf_rx"],
+                                              counters["cf_loop"], counters["cf_other"]))
+
+    def finish(self, before: flow.Frame, first_block: flow.Frame) -> None:
+        self.sample(first_block, closed=True)
+        flow.verify_device(before, first_block, self.samples, self.index)
 
 
 def receipt(request: str, dial: flow.Connection | None) -> str:
@@ -175,6 +239,7 @@ def ambient(stack, config: dict) -> None:
             if base.sockets.keys() != prior.sockets.keys():
                 raise lab.EvidenceError("background disappeared")
             frames = []
+            device = DeviceWitness(stack)
             task, session = uuid.uuid4().hex, uuid.uuid4().hex
 
             def inspect(ingress):
@@ -202,9 +267,15 @@ def ambient(stack, config: dict) -> None:
                     a, b = before.sockets[conn], after.sockets[conn]
                     if (b.received <= a.received if conn[1] == EDGE else b.acked <= a.acked):
                         raise lab.EvidenceError("background made no progress")
+                device.begin(frames[-1])
                 return True
 
-            request = fetch(admit, inspect)
+            def first_block(ingress):
+                inspect(ingress)
+                device.sample(frames[-1])
+
+            request = fetch(admit, first_block)
+            device.finish(frames[-2], frames[-1])
             final = lab.tcp_stamp(pid)
             if (not request or len(frames) != 3 or final.generation != base.generation
                     or (final.active, final.passive) != (base.opens[0]+2, base.opens[1]+1)):
@@ -328,6 +399,7 @@ def exercise(stack, config: dict, password: str | None) -> None:
     profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
     generation = lab.tcp_stamp(pid).generation
     frames = []
+    device = DeviceWitness(stack)
 
     def check(ingress: flow.Connection) -> bool:
         dial = flow.private_dial(ingress, EDGE, lab.owned_tcp(pid))
@@ -343,12 +415,16 @@ def exercise(stack, config: dict, password: str | None) -> None:
                     raise
             else:
                 raise lab.EvidenceError("wrong mark accepted")
+            device.begin(frames[-1])
+        else:
+            device.sample(frames[-1])
         return True
 
     task = uuid.uuid4().hex
     request = lab.download(port, PORT, lab.LOOPBACK, None, first_block=check, password=password,
                            tls_context=ssl.create_default_context(cafile=CERT), before_get=check)
     first, last = frames
+    device.finish(first, last)
     result = flow.verify(first.binding, last.binding, frames, EDGE, http=200,
                          received=len(lab.OBJECT), digest=lab.OBJECT_SHA, expected=lab.OBJECT_SHA)
     if not request or result["status"] != "LAB_ONLY" or result["production_samples"] or result["apply"]:

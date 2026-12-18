@@ -32,6 +32,28 @@ class Flow(unittest.TestCase):
         self.assertEqual(proof["production_samples"], 0)
         self.assertNotIn("127.", str(proof))
 
+    def test_device_evidence_is_scoped_to_the_bound_socket_and_window(self):
+        start = flow.DeviceSample(self.binding, 32, 7, 12, 80, 50, 0, 0)
+        block = replace(start, stamp=21, sent=180, received=66000)
+        end = replace(block, stamp=25, sent=1200, received=50+flow.BODY)
+
+        def check(rows=(start, block, end), last=self.last):
+            flow.verify_device(self.first, last, list(rows), 7)
+
+        check()
+        for changes in (dict(cookie=31), dict(ifindex=1), dict(wrong_device=12),
+                        dict(wrong_port=1), dict(wrong_port=False), dict(stamp=19),
+                        dict(binding=replace(self.binding, task="other")), dict(received=50),
+                        dict(sent=80), dict(received=2**64), dict(sent=200.0)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check((start, replace(block, **changes), end))
+        for part in ((), (start, block), (start, block, replace(end, received=49+flow.BODY)),
+                     (start, block, replace(end, sent=179)), (replace(start, stamp=10), block, end)):
+            with self.assertRaises(ValueError):
+                check(part)
+        with self.assertRaises(ValueError):
+            check(last=replace(self.last, dial=replace(self.last.dial, cookie=77)))
+
     def test_refuse_changed_binding_or_response(self):
         for change in (dict(session="other"), dict(session=""), dict(environment="changed"),
                        dict(task="B"), dict(generation=(501, 1111)), dict(dial=self.binding.ingress)):
