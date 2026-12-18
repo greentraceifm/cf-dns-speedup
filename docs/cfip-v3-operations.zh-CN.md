@@ -2,6 +2,21 @@
 
 ## V3.4 只读路径复核
 
+041 在 `cfip_path_review.py` 上新增 `--witness PRIVATE_JSON --witness-pin OBSERVER_SHA256`，可先对首组校准独立核对。文件保存在仓库外。摘要按 `cfip_inventory.encode` 生成的规范 JSON 计算，经独立渠道核准，禁止从待验文件自动接受。两项必须同时提供。材料缺段、重复、环境不符、出口变化、来源不明时停止评审。工具可验证摘要及字段一致性，来源真实性和独立性另行人工核验。
+
+| `cfip.path.witness.v1` 字段 | 私有材料约定 |
+|---|---|
+| `schema`、`environment_sha256`、`evidence_sha256` | 版本、获准的现场环境和本次完整评审快照 |
+| `sources` | `binding` 与 `egress` 分别填写经核准的观察来源标识摘要，须能追溯不同来源。禁止用全零、环境、执行器、配对、账本或流摘要代替 |
+| `legs` | 按快照中有效校准回执和每次的原始采样顺序列出每一段。每段包括 `binding`、`egress` 两份观察 |
+| 两份共有字段 | `task_id`、`observation`（响应摘要加冒号及从零开始的段号）、`peer`、`epoch`、`role`、`matches`（整数 1）、`socket_sha256`（含命名空间、进程代次、连接端点与内核 cookie 的同一身份摘要）、`raw_sha256`（各自原始记录的不同摘要） |
+| `binding` 专有 | `flow_sha256` 对应账本中的流，`request_sha256` 对应独立观察到的请求身份，`reused` 为布尔假 |
+| `egress` 专有 | `path_sha256` 描述实际出口和转发条件，排除单次连接的动态字段。整批校准必须一致，含四段中的两对及不同任务。按连接计算的增量 `rx_bytes` 至少覆盖正文，`tx_bytes` 为正。完整正文仍由原回执独立验证 |
+
+`cfip.path.review.v2` 在下述 v1 格式上增加 `witness_sha256`，同时传入评审与观察文件和各自的外部摘要。工具只比对批准时的材料，新增数据单列。`legacy_metadata_only` 表示旧版评审仅回放元数据。`CONSISTENT_ONLY` 只说明逐段比对一致，不授权调整静默条件或晋级。回退时恢复上一版只读工具和测试，保留原始私有记录。
+
+即使两份材料一致，`source_authenticity_verified` 和 `independence_verified` 均为假。评审人需要分别核验来源身份、原始记录和采集边界。若出口变化，应核实变化原因，按新的转发条件重新校准。禁止挑选原系列中的部分记录凑数。
+
 040 增加 `--windows-through 2026-12-20 --windows-since 1797535650`。第二项是本轮已核对的配置更新时间，单位为 Unix 秒。它只限定当日历史统计，不改变冷却、预算、未来容量或原截止时间。下一版按实际更新时间核验后另行指定。省略 `--windows-since` 可回放全天。回退时恢复路径评审工具与对应测试，保留原始账本。
 
 `today_elapsed` 对已关闭的五分钟窗口逐项分类。`in_window_intent` 表示时间和模式相符，`other_in_interval` 表示同一半小时内有窗外意图，`mode_unverified` 表示任务类型不符或未知。无意图时仅在既有记录能覆盖全部五分钟时标为 `cooldown_entire_window`，其余为 `unexplained`。各类均无法证明调度器曾经唤醒。判断实际下载须另查完整回执。禁止根据缺项补跑。

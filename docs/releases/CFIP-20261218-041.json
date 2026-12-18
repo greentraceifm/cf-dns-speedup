@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-041",
+  "reason": "Review checkboxes could not be reconciled with independent per-leg request binding and egress observations.",
+  "scope": ["read-only path review", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the previous offline review tool and tests while retaining private inputs and all original ledgers.",
+  "pending": "Both production observation sources and independent provenance checks are missing. No scheduler, production observer, qualification or DNS changes."
+}

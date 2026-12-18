@@ -20,6 +20,19 @@ def fingerprint(data: object) -> str:
     return q.inv.digest(q.inv.encode(data))
 
 
+def load_private(path: Path) -> dict:
+    def unique(items: list[tuple[str, object]]) -> dict:
+        obj = dict(items)
+        if len(obj) != len(items):
+            raise ValueError("duplicate key")
+        return obj
+
+    data = json.loads(q.inv.bounded(path), object_pairs_hook=unique)
+    if type(data) is not dict:
+        raise ValueError("invalid review input")
+    return data
+
+
 def executor_series(state: Path, records: list[dict], current: dict) -> tuple[list[dict], dict]:
     """Recover the executor of failed v1 attempts without rewriting their receipts."""
     series = []
@@ -126,13 +139,86 @@ def dossier(records: list[dict], now: int, current: dict, pin: str) -> dict:
                 apply=False, production_authorized=False)
 
 
+def check_witness(records: list[dict], report: dict, witness: dict, witness_pin: str) -> dict:
+    """Cross-check two redacted observations per leg. Trust in their issuers is external."""
+    evidence = report["evidence"]
+    if (type(witness) is not dict or type(witness_pin) is not str or not q.HASH.fullmatch(witness_pin)
+            or fingerprint(witness) != witness_pin
+            or set(witness) != {"schema", "environment_sha256", "evidence_sha256", "sources", "legs"}
+            or witness["schema"] != "cfip.path.witness.v1"
+            or witness["environment_sha256"] != evidence["environment_sha256"]
+            or witness["evidence_sha256"] != report["evidence_sha256"]
+            or type(witness["legs"]) is not list or not evidence["receipts"]):
+        raise ValueError("witness scope")
+    sources = witness["sources"]
+    if (type(sources) is not dict or set(sources) != {"binding", "egress"}
+            or any(type(v) is not str or not q.HASH.fullmatch(v) for v in sources.values())
+            or len(set(sources.values())) != 2):
+        raise ValueError("witness sources")
+    receipts = {r["source_sha256"]: r for r in records}
+    # No digest already available from the ledger can identify an independent source.
+    seen = set(receipts) | {witness_pin, report["evidence_sha256"], evidence["environment_sha256"],
+                            evidence["pairs_sha256"], evidence["flows_sha256"], "0"*64}
+    for row in records:
+        seen.update(row.get("environment", {}).values())
+        if "response_sha256" in row:
+            seen.add(row["response_sha256"])
+        for sample in row.get("samples", []):
+            seen.update((sample["flow_sha256"], sample["sha256"]))
+    if seen.intersection(sources.values()):
+        raise ValueError("witness identity")
+    seen.update(sources.values())
+    expected = [(receipts[digest], i, sample) for digest in evidence["receipts"]
+                for i, sample in enumerate(receipts[digest]["samples"])]
+    series_path = None
+    for (row, index, sample), leg in zip(expected, witness["legs"], strict=True):
+        if (type(leg) is not dict or set(leg) != {"binding", "egress"}
+                or type(leg["binding"]) is not dict or type(leg["egress"]) is not dict):
+            raise ValueError("witness leg")
+        binding, egress = leg["binding"], leg["egress"]
+        common = dict(task_id=row["task_id"], observation=f"{row['response_sha256']}:{index}",
+                      peer=sample["peer"], epoch=sample["epoch"], role=sample["role"])
+        if (set(binding) != common.keys() | {"flow_sha256", "request_sha256", "socket_sha256",
+                                            "raw_sha256", "matches", "reused"}
+                or set(egress) != common.keys() | {"socket_sha256", "raw_sha256", "path_sha256",
+                                                   "rx_bytes", "tx_bytes", "matches"}
+                or any(type(obs["epoch"]) is not int or type(obs["matches"]) is not int
+                       or obs["matches"] != 1 or any(obs[k] != v for k, v in common.items())
+                       for obs in (binding, egress))
+                or binding["reused"] is not False or binding["flow_sha256"] != sample["flow_sha256"]
+                or binding["socket_sha256"] != egress["socket_sha256"]
+                or type(egress["rx_bytes"]) is not int or not sample["received"] <= egress["rx_bytes"] < 2**64
+                or type(egress["tx_bytes"]) is not int or not 0 < egress["tx_bytes"] < 2**64):
+            raise ValueError("witness disagreement")
+        path = egress["path_sha256"]
+        if type(path) is not str or not q.HASH.fullmatch(path) or path in seen:
+            raise ValueError("witness path")
+        if series_path is None:
+            series_path = path
+        elif path != series_path:
+            raise ValueError("witness path changed")
+        for value in (binding["raw_sha256"], egress["raw_sha256"], binding["request_sha256"],
+                      binding["socket_sha256"]):
+            if type(value) is not str or not q.HASH.fullmatch(value) or value in seen or value == path:
+                raise ValueError("invalid or reused witness")
+            seen.add(value)
+    return dict(status="CONSISTENT_ONLY", legs=len(expected), witness_sha256=witness_pin,
+                source_authenticity_verified=False, independence_verified=False,
+                production_samples=0, production_authorized=False, apply=False)
+
+
 def check_review(records: list[dict], current: dict, now: int, pin: str, attestation: dict,
-                 review_pin: str) -> dict:
+                 review_pin: str, *, witness: dict | None = None, witness_pin: str | None = None) -> dict:
     """Match an independently pinned review to exactly the receipts available at approval."""
-    if (not q.HASH.fullmatch(review_pin) or fingerprint(attestation) != review_pin
-            or set(attestation) != {"schema", "evidence_sha256", "checks", "review"}
-            or attestation["schema"] != "cfip.path.review.v1"
-            or set(attestation["checks"]) != set(CHECKS)
+    bound = attestation.get("schema") == "cfip.path.review.v2"
+    keys = {"schema", "evidence_sha256", "checks", "review"}
+    if bound:
+        keys.add("witness_sha256")
+    if (type(review_pin) is not str or not q.HASH.fullmatch(review_pin) or fingerprint(attestation) != review_pin
+            or set(attestation) != keys or (not bound and attestation["schema"] != "cfip.path.review.v1")
+            or bound != (witness is not None) or bound != (witness_pin is not None)
+            or (bound and attestation["witness_sha256"] != witness_pin)
+            or type(attestation["checks"]) is not dict or set(attestation["checks"]) != set(CHECKS)
             or not all(v is True for v in attestation["checks"].values())):
         raise ValueError("attestation")
     review = attestation["review"]
@@ -144,7 +230,9 @@ def check_review(records: list[dict], current: dict, now: int, pin: str, attesta
             or attestation["evidence_sha256"] != original["evidence_sha256"]
             or original["evidence"]["receipts"] != review["calibration_receipts"]):
         raise ValueError("inconsistent evidence")
+    checked = check_witness(snapshot, original, witness, witness_pin) if bound else None
     return dict(status="REVIEW_ONLY", approved=approved, apply=False, production_authorized=False,
+                witness=checked, scope="bound_observations" if bound else "legacy_metadata_only",
                 reviewed_sha256=original["evidence_sha256"],
                 newer_evidence=latest["evidence_sha256"] != original["evidence_sha256"],
                 valid_until=min(review["expires"], original["evidence"]["metrics"]["first_expiry"]))
@@ -268,11 +356,16 @@ def windows_capacity(now: int, through: date, attempts: list[dict], missing: int
 
 
 def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None, *,
+          witness: dict | None = None, witness_pin: str | None = None,
           observe_hooks: bool = False, windows_through: date | None = None,
           windows_since: int | None = None) -> dict:
     """Recheck live identity, archived deliveries and budget around the immutable receipts."""
     if windows_since is not None and windows_through is None:
         raise ValueError("missing Windows horizon")
+    if (witness is None) != (witness_pin is None):
+        raise ValueError("incomplete witness")
+    if (attestation is None) != (review_pin is None):
+        raise ValueError("incomplete review")
     live, stamp, slots = rotation.preflight()
     current = rotation.current_environment(slots["auto"])
     if fingerprint(current) != pin:
@@ -314,10 +407,11 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
         report["windows_capacity"] = windows_capacity(
             now, windows_through, attempts, report["evidence"]["metrics"]["missing_pairs"], reserved,
             since=windows_since)
-    if attestation is not None or review_pin is not None:
-        if not attestation or not review_pin:
-            raise ValueError("incomplete review")
-        report["review"] = check_review(series, current, now, pin, attestation, review_pin)
+    if attestation is not None:
+        report["review"] = check_review(series, current, now, pin, attestation, review_pin,
+                                        witness=witness, witness_pin=witness_pin)
+    elif witness is not None:
+        report["witness"] = check_witness(series, report, witness, witness_pin)
     # Cooldown and debits survive a change of executor. Replay uses the full
     # ledger with a break at the last excluded task.
     excluded = len(records) - len(series)
@@ -338,6 +432,8 @@ if __name__ == "__main__":
     parser.add_argument("--environment-pin", required=True)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--review-pin")
+    parser.add_argument("--witness", type=Path, help="Private redacted per-leg observations")
+    parser.add_argument("--witness-pin", help="Independently supplied canonical witness SHA-256")
     parser.add_argument("--observe-hooks", action="store_true", help="Read netdev hook counts only")
     parser.add_argument("--windows-through", type=date.fromisoformat, metavar="YYYY-MM-DD",
                         help="Last authorized Beijing date for the Windows forecast only")
@@ -345,8 +441,9 @@ if __name__ == "__main__":
                         help="First applicable schedule time (Unix seconds). Does not reset cooldown or budget.")
     args = parser.parse_args()
     try:
-        verified = audit(args.environment_pin, json.loads(q.inv.bounded(args.review)) if args.review else None,
-                         args.review_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through,
+        verified = audit(args.environment_pin, load_private(args.review) if args.review else None,
+                         args.review_pin, witness=load_private(args.witness) if args.witness else None,
+                         witness_pin=args.witness_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through,
                          windows_since=args.windows_since)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, ArithmeticError):
         raise SystemExit("CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot") from None

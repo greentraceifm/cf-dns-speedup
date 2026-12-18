@@ -149,9 +149,146 @@ class Review(unittest.TestCase):
     def check(self, records, envelope):
         return path.check_review(records, ENV, NOW, PIN, envelope, path.fingerprint(envelope))
 
+    def observations(self, records):
+        legs = []
+        for row in records:
+            for i, s in enumerate(row["samples"]):
+                common = dict(task_id=row["task_id"], observation=f"{row['response_sha256']}:{i}",
+                              epoch=s["epoch"], role=s["role"], peer=s["peer"], matches=1,
+                              socket_sha256=path.fingerprint(["socket", len(legs)]))
+                binding = dict(common, reused=False, flow_sha256=s["flow_sha256"],
+                               request_sha256=path.fingerprint(["request", len(legs)]),
+                               raw_sha256=path.fingerprint(["binding", len(legs)]))
+                egress = dict(common, rx_bytes=s["received"]+500, tx_bytes=1000,
+                              path_sha256=path.fingerprint("path"),
+                              raw_sha256=path.fingerprint(["egress", len(legs)]))
+                legs.append(dict(binding=binding, egress=egress))
+        return dict(schema="cfip.path.witness.v1", environment_sha256=PIN,
+                    evidence_sha256=path.dossier(records, NOW, ENV, PIN)["evidence_sha256"],
+                    sources={k: path.fingerprint(k) for k in ("binding", "egress")}, legs=legs)
+
+    def test_first_pair_observations_do_not_satisfy_coverage(self):
+        intent, result = fixture(calibration=True)
+        intent["calibration_layout"] = result["calibration_layout"] = "active_pair_v1"
+        result.update(samples=result["samples"][:2], observed_legs=2, complete_legs=2,
+                      reserved_bytes=41943040, observed_bytes=41943040)
+        records = [path.q.receipt(intent, result)]
+        report = path.dossier(records, NOW, ENV, PIN)
+        witness = self.observations(records)
+        result = path.check_witness(records, report, witness, path.fingerprint(witness))
+        self.assertEqual((result["status"], result["legs"]), ("CONSISTENT_ONLY", 2))
+        self.assertIs(result["source_authenticity_verified"], False)
+        self.assertIs(result["independence_verified"], False)
+        self.assertFalse(result["apply"] or result["production_samples"] or result["production_authorized"])
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertNotIn(SLOTS["auto"], str(result))
+        with self.assertRaises(ValueError):
+            path.check_witness([], path.dossier([], NOW, ENV, PIN), self.observations([]),
+                               path.fingerprint(self.observations([])))
+
+    def test_reviewer_and_observer_pin_different_material(self):
+        witness = self.observations(self.records)
+        digest = path.fingerprint(witness)
+        att = dict(self.attestation, schema="cfip.path.review.v2", witness_sha256=digest)
+
+        def verify(envelope, evidence, pin, rows=None):
+            return path.check_review(rows or self.records, ENV, NOW, PIN, envelope,
+                                     path.fingerprint(envelope), witness=evidence, witness_pin=pin)
+
+        result = verify(att, witness, digest)
+        self.assertEqual(result["witness"]["legs"], 40)
+        self.assertFalse(result["production_authorized"] or result["apply"])
+        later = path.q.receipt(*fixture(calibration=True))
+        self.assertTrue(verify(att, witness, digest, self.records+[later])["newer_evidence"])
+        for args in ((att, None, None), (att, witness, PIN), (self.attestation, witness, digest),
+                     (dict(att, witness_sha256=PIN), witness, digest)):
+            with self.assertRaises(ValueError):
+                verify(*args)
+        witness["legs"][0]["binding"]["raw_sha256"] = path.fingerprint("changed")
+        with self.assertRaises(ValueError):
+            verify(att, witness, digest)
+        with self.assertRaises(ValueError):
+            verify(att, witness, path.fingerprint(witness))
+
+    def test_reject_unbound_ambiguous_or_replayed_observations_even_if_repinned(self):
+        records = self.records[:1]
+        report = path.dossier(records, NOW, ENV, PIN)
+        original = self.observations(records)
+        first = original["legs"][0]
+        changes = (("binding", "reused", True), ("binding", "matches", True),
+                   ("binding", "observation", "unrelated"), ("binding", "role", "candidate"),
+                   ("binding", "request_sha256", first["binding"]["request_sha256"]),
+                   ("binding", "raw_sha256", first["egress"]["raw_sha256"]),
+                   ("binding", "flow_sha256", first["binding"]["flow_sha256"]),
+                   ("egress", "matches", 2), ("egress", "peer", SLOTS["auto1"]),
+                   ("egress", "epoch", NOW), ("egress", "task_id", "unrelated"),
+                   ("egress", "path_sha256", path.fingerprint("other exit")),
+                   ("egress", "socket_sha256", first["egress"]["socket_sha256"]),
+                   ("egress", "raw_sha256", records[0]["source_sha256"]),
+                   ("egress", "rx_bytes", 20971519), ("egress", "tx_bytes", 0))
+        for source, key, value in changes:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                modified = copy.deepcopy(original)
+                modified["legs"][1][source][key] = value
+                path.check_witness(records, report, modified, path.fingerprint(modified))
+        sources = original["sources"]
+        for change in (dict(legs=original["legs"][:-1]), dict(legs=original["legs"][::-1]),
+                       dict(environment_sha256="0"*64), dict(evidence_sha256="0"*64),
+                       dict(sources=dict(sources, binding=sources["egress"])),
+                       dict(sources=dict(sources, binding=ENV["executor"]))):
+            modified = dict(original, **change)
+            with self.assertRaises(ValueError):
+                path.check_witness(records, report, modified, path.fingerprint(modified))
+
+    def test_observer_cannot_be_a_dossier_or_other_task_digest(self):
+        other = path.q.receipt(*fixture())
+        records = self.records[:1] + [other]
+        report = path.dossier(records, NOW, ENV, PIN)
+        for source in ("binding", "egress"):
+            for value in (PIN, report["evidence"]["pairs_sha256"], report["evidence"]["flows_sha256"],
+                          other["response_sha256"], other["samples"][0]["flow_sha256"], "0"*64):
+                with self.subTest(source=source, value=value), self.assertRaisesRegex(ValueError, "identity"):
+                    witness = self.observations(records)
+                    witness["sources"][source] = value
+                    path.check_witness(records, report, witness, path.fingerprint(witness))
+
+    def test_reused_socket_even_when_both_sources_agree(self):
+        report = path.dossier(self.records, NOW, ENV, PIN)
+        for i in (1, 4):
+            witness = self.observations(self.records)
+            for source in ("binding", "egress"):
+                witness["legs"][i][source]["socket_sha256"] = witness["legs"][0][source]["socket_sha256"]
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "reused witness"):
+                path.check_witness(self.records, report, witness, path.fingerprint(witness))
+
+    def test_different_exit_between_pairs_or_tasks_is_not_one_series(self):
+        report = path.dossier(self.records, NOW, ENV, PIN)
+        for start in (2, 4):
+            witness = self.observations(self.records)
+            for leg in witness["legs"][start:]:
+                leg["egress"]["path_sha256"] = path.fingerprint("another route")
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, "path changed"):
+                path.check_witness(self.records, report, witness, path.fingerprint(witness))
+
+    def test_private_inputs_reject_duplicate_keys_and_partial_options(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp)/"input.json"
+            for body in ('{"legs":[{"matches":2,"matches":1}]}', '[]'):
+                target.write_text(body, encoding="utf8")
+                with self.assertRaises(ValueError):
+                    path.load_private(target)
+        for options in (dict(witness_pin=PIN), dict(witness={})):
+            with self.assertRaisesRegex(ValueError, "incomplete witness"):
+                path.audit(PIN, **options)
+        for options in (dict(review_pin=PIN), dict(attestation=self.attestation)):
+            with self.assertRaisesRegex(ValueError, "incomplete review"):
+                path.audit(PIN, **options)
+
     def test_independent_check_never_grants_qualification(self):
         result = self.check(self.records, self.attestation)
         self.assertEqual(result["status"], "REVIEW_ONLY")
+        self.assertEqual(result["scope"], "legacy_metadata_only")
+        self.assertIsNone(result["witness"])
         self.assertFalse(result["apply"] or result["production_authorized"])
         self.assertFalse(result["newer_evidence"])
         order = path.dossier(self.records, NOW, ENV, PIN)["evidence"]["by_order"]
