@@ -2,6 +2,10 @@
 
 ## V3.4 只读路径复核
 
+050 起仅完整的 `LOCAL_TUPLE_OBSERVED` 回执返回 `local_reverse_tuple_matched=true`。其他情形返回 `null`，用 `status` 区分未检查、证据不足或套接字标记异常。049 及以前的 `false` 也不能作为地址不符的依据。
+
+两份 Linux 日志分别核对直连和网桥的 `socks_stage`，各须同时出现 `caller_verified=1 accept_only=1 new_edge=1 peer_matches=1 swapped_callers_rejected=2`。它与 `ambient_marked_veth` 共用一次请求，不能重复计数。另检查并发拒绝、错误设备与端口、背景流、清理回执及生产配对零增量。回退时同步恢复 049 的断网实验、核验模块、测试及诊断读取逻辑。
+
 048 以 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-local-tuple` 单次核对现有连接。沿用 042 的制品摘要、受保护时段和清理要求。额外读取两次 VM36 本机连接跟踪表，须具备双向计数。仅 `LOCAL_TUPLE_OBSERVED` 表示观察到对称记录。`INCONCLUSIVE` 无法判断具体原因，不得据此断言存在地址转换。旧 `--observe-socket` 的 `local_reverse_tuple_matched` 为空。退回 047 时同步还原驱动和 Shell 文件。该选项不接入轮测或资格账本。
 
 047 在每份 Linux 日志中分别核对 `topology=direct` 和 `topology=bridge`，每组应有五个对端匹配、三个接口计数样本、六项实验和清理回执。两组均需 `production_pairs=0`。一组缺失时禁止采用另一组代替。回退到 046 的直连实验即可，无生产操作。

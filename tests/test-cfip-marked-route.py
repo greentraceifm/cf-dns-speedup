@@ -87,10 +87,7 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
         self.counter.sendall(b"E" if closed else b"S")
         return struct.unpack("!4I", self.counter.recv(17))
 
-    def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
-        if check_interfaces("client", self.topology) != self.interfaces:
-            raise lab.EvidenceError("interface changed")
-        self.counts.append(self.link_sample(closed))
+    def device_counts(self) -> tuple[int, int, int, int]:
         items = json.loads(nft("-j", "list", "table", "netdev", "cfip_lab"))["nftables"]
         counters = {}
         for obj in items:
@@ -99,16 +96,23 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
                 if c["family"] != "netdev" or c["table"] != "cfip_lab" or c["name"] in counters:
                     raise lab.EvidenceError("ambiguous interface counters")
                 counters[c["name"]] = c["bytes"]
-        if set(counters) != {"cf_tx", "cf_rx", "cf_loop", "cf_other"}:
+        if (set(counters) != {"cf_tx", "cf_rx", "cf_loop", "cf_other"}
+                or any(type(n) is not int or not 0 <= n < 2**64 for n in counters.values())):
             raise lab.EvidenceError("missing interface counters")
+        return counters["cf_tx"], counters["cf_rx"], counters["cf_loop"], counters["cf_other"]
+
+    def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
+        if check_interfaces("client", self.topology) != self.interfaces:
+            raise lab.EvidenceError("interface changed")
+        self.counts.append(self.link_sample(closed))
+        counters = self.device_counts()
         if not closed:
             now = flow.observe(frame.binding, lab.tcp_stamp, required_mark=MARK)
             if any((a.cookie, a.inode) != (b.cookie, b.inode)
                    for a, b in ((frame.ingress, now.ingress), (frame.dial, now.dial))):
                 raise lab.EvidenceError("socket changed during counter read")
         self.samples.append(flow.DeviceSample(frame.binding, frame.dial.cookie, socket.if_nametoindex("cfip0"),
-                                              time.monotonic_ns(), counters["cf_tx"], counters["cf_rx"],
-                                              counters["cf_loop"], counters["cf_other"]))
+                                              time.monotonic_ns(), *counters))
 
     def finish(self, before: flow.Frame, first_block: flow.Frame) -> None:
         self.sample(first_block, closed=True)
@@ -239,9 +243,10 @@ def ambient(stack, config: dict, topology: str) -> None:
         if not event.wait(12):
             raise lab.EvidenceError("background gate timeout")
 
-    def fetch(before, first=None, middle=None):
+    def fetch(before, first=None, middle=None, observe=None):
         return lab.download(port, PORT, lab.LOOPBACK, None, first_block=first, mid_body=middle,
-                            tls_context=ssl.create_default_context(cafile=CERT), before_get=before)
+                            tls_context=ssl.create_default_context(cafile=CERT), before_get=before,
+                            observe_caller=observe)
 
     def background():
         return fetch(lambda _: True, lambda _: hold(move), lambda: hold(finish))
@@ -255,7 +260,40 @@ def ambient(stack, config: dict, topology: str) -> None:
             if len(prior.sockets) != 4:
                 raise lab.EvidenceError("missing background")
 
+            stages = []
+
+            def observe_caller(sock):
+                conn = sock.getsockname(), sock.getpeername()
+                inode = os.fstat(sock.fileno()).st_ino
+                caller = flow.lookup(conn)
+                if caller.inode != inode or inode != os.fstat(sock.fileno()).st_ino:
+                    raise lab.EvidenceError("wrong request descriptor")
+                # Snapshot the proxy before the caller sends the SOCKS destination.
+                stages.append((conn, inode, caller, snapshot(pid) if not stages else None))
+
+            def staged_dial(start, current, ingress, substitute=None):
+                (original, inode, caller, accepted), (final, last_inode, established, _) = stages
+                if original != ingress or final != ingress or inode != last_inode:
+                    raise lab.EvidenceError("changed request descriptor")
+                if substitute is not None:
+                    caller = established = substitute
+                return flow.verify_socks_stage(start, accepted, current, ingress, EDGE, caller, established,
+                                               request_inode=inode)
+
             def reject_hidden(ingress):
+                before = snapshot(pid)
+                staged_dial(prior, before, ingress)
+                callers = [conn[::-1] for conn in prior.sockets if conn[0] == ingress[1]]
+                if len(callers) != 2:
+                    raise lab.EvidenceError("missing alternative callers")
+                for other in callers:
+                    try:
+                        staged_dial(prior, before, ingress, flow.lookup(other))
+                    except ValueError as exc:
+                        if str(exc) != "caller_identity":
+                            raise
+                    else:
+                        raise lab.EvidenceError("substituted SOCKS caller accepted")
                 # An older held pair and a vanished short connection must not
                 # be mistaken for a newly witnessed independent pair.
                 prior_local = lab.owned_tcp(os.getpid())
@@ -276,18 +314,22 @@ def ambient(stack, config: dict, topology: str) -> None:
                 else:
                     raise lab.EvidenceError("old control accepted")
                 now = snapshot(pid)
-                if not prior.sockets.keys() <= now.sockets.keys() or len(now.sockets) != 6:
+                if (before.generation != now.generation or now.opens != tuple(n+1 for n in before.opens)
+                        or len(now.sockets) != 6 or now.sockets.keys() != before.sockets.keys()
+                        or any((s.inode, s.cookie) != (now.sockets[c].inode, now.sockets[c].cookie)
+                               for c, s in before.sockets.items())):
                     raise lab.EvidenceError("hidden-open control changed topology")
                 try:
-                    flow.ambient_dial(prior, now, ingress, EDGE)
+                    staged_dial(prior, now, ingress)
                 except ValueError as exc:
                     if str(exc) == "unexpected_opens":
                         return False
                     raise
                 raise lab.EvidenceError("hidden open accepted")
 
-            if fetch(reject_hidden) is not None:
+            if fetch(reject_hidden, observe=observe_caller) is not None:
                 raise lab.EvidenceError("rejected handshake reached HTTP")
+            stages.clear()
             until = time.monotonic()+2
             while (len(lab.owned_tcp(pid)) > 4 or lab.owned_tcp(pid, "08")) and time.monotonic() < until:
                 time.sleep(.01)
@@ -317,17 +359,25 @@ def ambient(stack, config: dict, topology: str) -> None:
 
             def admit(ingress):
                 before = inspect(ingress)
+                if staged_dial(base, before, ingress) != frames[-1].binding.dial:
+                    raise lab.EvidenceError("SOCKS caller changed")
                 # Let the target handshake's final ACK drain before the negative control.
                 time.sleep(.2)
                 device.begin(frames[-1])
+                paused = snapshot(pid)
+                if staged_dial(base, paused, ingress) != frames[-1].binding.dial:
+                    raise lab.EvidenceError("SOCKS dial changed")
                 move.set()
                 gates.wait()
                 after = inspect(ingress)
                 for conn in base.sockets:
-                    a, b = before.sockets[conn], after.sockets[conn]
+                    a, b = paused.sockets[conn], after.sockets[conn]
                     if (b.received <= a.received if conn[1] == EDGE else b.acked <= a.acked):
                         raise lab.EvidenceError("background made no progress")
                 flow.verify_paused_link(device.counts[0], device.link_sample())
+                start = device.samples[0]
+                if device.device_counts() != (start.sent, start.received, 0, 0):
+                    raise lab.EvidenceError("background changed paused device counters")
                 return True
 
             def first_block(ingress):
@@ -352,7 +402,7 @@ def ambient(stack, config: dict, topology: str) -> None:
                         raise lab.EvidenceError("control pair changed")
                 frames.append(frame)
 
-            request = fetch(admit, first_block, midpoint)
+            request = fetch(admit, first_block, midpoint, observe_caller)
             device.finish(frames[0], frames[2])
             final = lab.tcp_stamp(pid)
             if (not request or len(frames) != 5 or final.generation != base.generation

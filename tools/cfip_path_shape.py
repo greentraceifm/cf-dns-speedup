@@ -239,7 +239,7 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
         raise ValueError("socket receipt")
     return dict(status=raw.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
                 cookie_and_mark_observed=raw == expected, cleanup_verified=True,
-                local_reverse_tuple_matched=raw == expected if local_tuple else None,
+                local_reverse_tuple_matched=True if local_tuple and raw == expected else None,
                 request_binding_verified=False, egress_verified=False, production_samples=0)
 
 

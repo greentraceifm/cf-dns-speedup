@@ -450,7 +450,9 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
-             tls_context=None, before_get=None, curl_cert=None, mid_body=None):
+             tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None):
+    if observe_caller and (curl_cert or not tls_context or not before_get):
+        raise EvidenceError("caller observations require both native socket checkpoints")
     if curl_cert:
         if not tls_context or request is not None or not before_get or not first_block or mid_body:
             raise EvidenceError("libcurl requires fixed HTTPS and both checkpoints")
@@ -463,6 +465,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             raise ConnectionError("SOCKS negotiation failed")
         if on_connect:
             on_connect(sock.getsockname())
+        if observe_caller:
+            observe_caller(sock)
         name = (FIXED_HOST if request is None else f"{request}.route.test").encode("ascii")
         sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", origin_port))
         prefix = read_exact(stream, 4)
@@ -478,6 +482,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             stream.close()
             sock = stack.enter_context(tls_context.wrap_socket(sock, server_hostname=FIXED_HOST))
             stream = stack.enter_context(sock.makefile("rb"))
+            if observe_caller:
+                observe_caller(sock)
             if not before_get((sock.getsockname(), sock.getpeername())):
                 return None
         fields = f"Host: {FIXED_HOST}" if request is None else f"Host: localhost\r\nX-Lab-Request: {request}"

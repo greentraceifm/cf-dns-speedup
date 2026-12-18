@@ -114,7 +114,8 @@ class PathShape(unittest.TestCase):
         reader = self.mocks["_read_bytes"]
         image = b"test"
         with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
-            for raw, observed in ((b"LOCAL_TUPLE_OBSERVED\n", True), (b"INCONCLUSIVE\n", False)):
+            for raw, observed in ((b"LOCAL_TUPLE_OBSERVED\n", True), (b"INCONCLUSIVE\n", None),
+                                  (b"MARK_ABSENT\n", None), (b"MARK_MISMATCH\n", None)):
                 reader.side_effect = [b"SAME\n"+reply(FLAGS), image, raw]
                 result = shape.audit(PIN, observe_local_tuple=True)
                 self.assertIn(b" local_tuple", reader.call_args.kwargs["payload"])

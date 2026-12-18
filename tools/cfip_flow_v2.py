@@ -178,6 +178,41 @@ def ambient_dial(base: Ambient, current: Ambient, ingress: Connection, peer: End
     return private_dial(ingress, peer, now.keys() - old.keys())
 
 
+def verify_socks_stage(base: Ambient, accepted: Ambient, ready: Ambient, ingress: Connection,
+                       peer: Endpoint, caller: Socket, established: Socket,
+                       *, request_inode: int) -> Connection:
+    """Disconnected fixture only. Bracket SOCKS CONNECT with observations of both local ends."""
+    inbound = ingress[::-1]
+    for sock in (caller, established, *accepted.sockets.values()):
+        if (any(type(n) is not int or not 0 <= n < 2**64 for n in vars(sock).values())
+                or not 0 < sock.inode < 2**32 or not 0 < sock.cookie < 2**64-1):
+            raise ValueError("invalid_socket")
+    if (accepted.generation != base.generation or len(base.opens) != 2
+            or any(type(n) is not int for n in accepted.opens)
+            or accepted.opens != (base.opens[0]+1, base.opens[1]+1)
+            or inbound in base.sockets or accepted.sockets.keys() != base.sockets.keys() | {inbound}
+            or any(ip != "127.0.0.1" for ip, _ in ingress)):
+        raise ValueError("unconfirmed_accept")
+    dial = ambient_dial(base, ready, ingress, peer)
+    if (type(request_inode) is not int or caller.inode != request_inode
+            or any(caller.inode == s.inode or caller.cookie == s.cookie for s in ready.sockets.values())):
+        raise ValueError("caller_identity")
+    for conn, previous in accepted.sockets.items():
+        current = ready.sockets[conn]
+        if conn in base.sockets:
+            prior = base.sockets[conn]
+            if prior.acked > previous.acked or prior.received > previous.received:
+                raise ValueError("background_changed")
+        if ((previous.inode, previous.cookie) != (current.inode, current.cookie)
+                or previous.acked > current.acked or previous.received > current.received):
+            raise ValueError("socket_changed")
+    for initial, final in ((caller, established), (accepted.sockets[inbound], ready.sockets[inbound])):
+        if ((initial.inode, initial.cookie) != (final.inode, final.cookie)
+                or not 0 < initial.acked < final.acked or not 0 < initial.received < final.received):
+            raise ValueError("socks_progress")
+    return dial
+
+
 def new_local_pair(prior: set[Connection], current: set[Connection], endpoints: dict[Connection, Socket]) -> None:
     """The lab owns both descriptors. An older pair cannot explain a later short open."""
     if len(endpoints) != 2 or not prior <= current or current - prior != endpoints.keys():

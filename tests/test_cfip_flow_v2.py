@@ -133,6 +133,46 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flow.verify_local_open(self.first, before, replace(after, **mutation), pair, prior, current)
 
+    def test_socks_stage_requires_one_new_accept_then_one_new_dial(self):
+        inbound, dial = self.binding.ingress[::-1], self.binding.dial
+        old = {(inbound[0], ("127.0.0.1", 4002)): flow.Socket(10, 55, 20, 40),
+               (("127.0.0.1", 5002), self.edge): flow.Socket(11, 56, 10, 50)}
+        base = flow.Ambient(self.first.generation, (4, 2), old)
+        initial = replace(self.first.ingress, acked=2, received=3)
+        accept = replace(base, opens=(5, 3), sockets={**old, inbound: initial})
+        ready = replace(base, opens=(6, 3), sockets={**old, inbound: self.first.ingress,
+                                                   dial: self.first.dial})
+        caller = flow.Socket(13, 60, 3, 2)
+        end = replace(caller, acked=200, received=66000)
+
+        def check(stage=accept, now=ready, start=caller, last=end, inode=caller.inode):
+            return flow.verify_socks_stage(base, stage, now, self.binding.ingress, self.edge, start, last,
+                                           request_inode=inode)
+
+        self.assertEqual(check(), dial)
+        with self.assertRaisesRegex(ValueError, "caller_identity"):
+            check(start=replace(caller, inode=19, cookie=69), last=replace(end, inode=19, cookie=69))
+        with self.assertRaisesRegex(ValueError, "caller_identity"):
+            check(inode=float(caller.inode))
+        for stage in (base, ready, replace(accept, generation=(501, 1001)), replace(accept, opens=(6, 4)),
+                      replace(accept, sockets=ready.sockets), replace(accept, sockets={inbound: initial})):
+            with self.assertRaises(ValueError):
+                check(stage)
+        for change in (dict(acked=True), dict(received=0), dict(inode=0), dict(cookie=32),
+                       dict(acked=end.acked), dict(received=end.received)):
+            with self.assertRaises(ValueError):
+                check(start=replace(caller, **change))
+        for conn, sock in accept.sockets.items():
+            for change in (dict(cookie=999), dict(inode=22), dict(received=2**63)):
+                with self.assertRaises(ValueError):
+                    check(replace(accept, sockets={**accept.sockets, conn: replace(sock, **change)}))
+        for change in (dict(cookie=77), dict(inode=10), dict(acked=3), dict(received=2)):
+            with self.assertRaises(ValueError):
+                check(last=replace(end, **change))
+        for now in (accept, replace(ready, opens=(7, 4)), replace(ready, sockets={**old, dial: self.first.dial})):
+            with self.assertRaises(ValueError):
+                check(now=now)
+
     def test_unpaired_background_does_not_bind_by_byte_count(self):
         inbound = self.binding.ingress[::-1]
         dial = self.binding.dial
