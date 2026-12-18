@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -37,6 +38,9 @@ class DeviceWitness:
         self.stack = stack
         self.index = socket.if_nametoindex("cfip0")
         self.samples: list[flow.DeviceSample] = []
+        self.counter = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+        self.counter.settimeout(3)
+        self.counts = []
 
     def begin(self, frame: flow.Frame) -> None:
         (addr, port), peer_addr = frame.binding.dial
@@ -44,6 +48,10 @@ class DeviceWitness:
                 or not 0 < port < 65536 or {n for _, n in socket.if_nameindex()} != {"lo", "cfip0"}):
             raise lab.EvidenceError("unexpected device scope")
         remote, target = EDGE
+        self.counter.connect(b"\0cfip.lab.count.v1")
+        self.counter.sendall(struct.pack("!H", port))
+        if self.counter.recv(2) != b"R":
+            raise lab.EvidenceError("link observer unavailable")
         outgoing = f"ip saddr {CLIENT} ip daddr {remote} tcp sport {port} tcp dport"
         incoming = f"ip saddr {remote} ip daddr {CLIENT} tcp sport {target} tcp dport {port}"
         nft("-f", "-", rules=f"""
@@ -64,6 +72,8 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
         self.sample(frame)
 
     def sample(self, frame: flow.Frame, *, closed: bool = False) -> None:
+        self.counter.sendall(b"E" if closed else b"S")
+        self.counts.append(struct.unpack("!4I", self.counter.recv(17)))
         items = json.loads(nft("-j", "list", "table", "netdev", "cfip_lab"))["nftables"]
         counters = {}
         for obj in items:
@@ -86,6 +96,7 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
     def finish(self, before: flow.Frame, first_block: flow.Frame) -> None:
         self.sample(first_block, closed=True)
         flow.verify_device(before, first_block, self.samples, self.index)
+        flow.verify_link_counts(self.counts)
 
 
 def receipt(request: str, dial: flow.Connection | None) -> str:

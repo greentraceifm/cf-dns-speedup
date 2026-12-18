@@ -2,6 +2,8 @@
 
 ## V3.4 只读路径复核
 
+045 的 `link_counts` 仅在 Linux CI 的 `test-cfip-marked-route.sh` 内执行。在两个 Linux 日志中检查普通入口、受限入口、同址背景流三个场景均完成，错端口、错设备及观察丢包均为零，保留原有 `device_witness` 和接收端核验。清理顺序为独立计数容器、客户端、接收端。回退时整体撤回本次实验改动。VM36 无需安装或启动该程序。
+
 044 起先检查 `status` 和 `trusted_reasons`。v1 观察器无法签发会话级证据，结构完整的阻断报告输出 JSON 并返回 1。若只收到 `CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot`，丢弃本轮，不能把缺失快照计成零样本。`legacy_status`、`legacy_reasons`、`legacy_pairs` 和 `legacy_missing_pairs` 单独描述旧统计。`trusted_pairs` 和 `trusted_missing_pairs` 才用于可信进度。`review_snapshot_changed` 要求重新核对新增材料。来源真实性和独立性均须另行核实。
 
 `windows_capacity.minimum_shortfall` 假设以后所有可用时点都能产生可信配对。`legacy_minimum_shortfall` 仅供对照。现有观察器下可新增可信对数看 `trusted_additional_pairs_with_current_observer`，实际仍缺的数量看 `trusted_shortfall_with_current_observer`。不以日程容量推断资格或延长计划。回退时停用新版只读报告，保留账本，旧版状态与退出码禁止用于准入。

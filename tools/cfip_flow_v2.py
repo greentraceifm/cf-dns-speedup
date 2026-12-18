@@ -55,6 +55,16 @@ class DeviceSample:
     wrong_port: int
 
 
+def verify_link_counts(samples: list[tuple[int, int, int, int]]) -> None:
+    """Independent packet presence check, not a byte, session or HTTP receipt."""
+    if (len(samples) != 3 or any(len(row) != 4 or row[2:] != (0, 0)
+            or any(type(n) is not int or not 0 <= n <= 100000 for n in row) for row in samples)):
+        raise ValueError("link_counts")
+    start, block, end = samples
+    if not (start[0] < block[0] <= end[0] and start[1] < block[1] < end[1]):
+        raise ValueError("link_progress")
+
+
 def verify_device(first: Frame, last: Frame, samples: list[DeviceSample], ifindex: int) -> None:
     """Check the held socket before GET, at the first block and after EOF.
 

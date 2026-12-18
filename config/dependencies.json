@@ -1,6 +1,12 @@
 {
   "schema": 1,
   "python_min": [3, 10],
+  "ci_link_counter": {
+    "scope": "Disconnected two-node veth fixture only",
+    "program": "tests/test-cfip-link-count.c",
+    "requires": ["static libc", "AF_UNIX SOCK_SEQPACKET", "AF_PACKET SOCK_DGRAM", "SO_ATTACH_FILTER", "SO_LOCK_FILTER", "PACKET_STATISTICS"],
+    "capabilities": ["NET_RAW on the dedicated counter container only"]
+  },
   "optional_socket_audit": {
     "builder": "OpenClaw x86_64 GCC 11.4.0 with static libc",
     "target": "VM36 x86_64 Linux 6.12.94",

@@ -6,9 +6,10 @@ lab=$1
 image=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 peer=
 client=
+counter=
 cleanup() {
     local id failed=0
-    for id in "$client" "$peer"; do
+    for id in "$counter" "$client" "$peer"; do
         if [[ -n $id ]]; then
             docker rm -f "$id" >/dev/null || failed=1
             if docker inspect "$id" >/dev/null 2>&1; then failed=1; fi
@@ -17,6 +18,7 @@ cleanup() {
     return "$failed"
 }
 trap cleanup EXIT
+cc -O2 -Wall -Wextra -Werror -static tests/test-cfip-link-count.c -o "$lab/link-count"
 mkdir -p "$lab/marked/curl"
 cp "$lab/xray" "$lab/cfip-diag-v2" tools/cfip_flow_v2.py lib/cfip-direct-v1.jq \
     tests/test-cfip-marked-route.py "$lab/marked/"
@@ -50,6 +52,15 @@ sudo nsenter -t "$a" -n ip addr add 192.0.2.1/30 dev cfip0
 sudo nsenter -t "$b" -n ip addr add 192.0.2.2/30 dev cfip1
 sudo nsenter -t "$a" -n ip link set cfip0 up
 sudo nsenter -t "$b" -n ip link set cfip1 up
+# Only the disposable counter gets NET_RAW. No Xray binary, key or host network.
+counter=$(docker run --detach --network "container:$client" --cap-drop ALL --cap-add NET_RAW \
+    --read-only --security-opt no-new-privileges --memory 32m --pids-limit 4 \
+    --mount "type=bind,src=$lab/link-count,dst=/link-count,readonly" "$image" /link-count)
+for _ in {1..30}; do
+    if [[ $(docker logs "$counter") == READY ]]; then break; fi
+    sleep .1
+done
+[[ $(docker logs "$counter") == READY ]]
 timeout 70 docker exec "$peer" python -B /lab/test-cfip-marked-route.py peer >"$lab/peer" &
 worker=$!
 for _ in {1..100}; do
@@ -58,6 +69,7 @@ for _ in {1..100}; do
 done
 grep -qx READY "$lab/peer"
 timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client >"$lab/client"
+[[ $(timeout 5 docker wait "$counter") == 0 ]]
 timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
 [[ $(wc -l <"$lab/peer") == 8 && $(wc -l <"$lab/client") == 7 ]]
@@ -82,4 +94,5 @@ echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK device_witness matched_flows=3 wrong_device_bytes=0 wrong_port_bytes=0 peer_matches=3 production_pairs=0 cleanup=ok'
+echo 'LAB_OK link_counts matched_flows=3 wrong_device=0 wrong_port=0 drops=0 payload_copied=0 production_pairs=0 cleanup=ok'
 echo 'LAB_OK post_binding_open independent_ends=2 active_delta=1 passive_delta=1 stale_pair_rejected=1 midpoint=ok peer_matches=1 production_pairs=0 cleanup=ok'

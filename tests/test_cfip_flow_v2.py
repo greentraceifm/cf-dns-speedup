@@ -32,6 +32,16 @@ class Flow(unittest.TestCase):
         self.assertEqual(proof["production_samples"], 0)
         self.assertNotIn("127.", str(proof))
 
+    def test_link_counts_require_progress_and_clean_controls(self):
+        start, block, end = (1, 0, 0, 0), (2, 1, 0, 0), (2, 7, 0, 0)
+        flow.verify_link_counts([start, block, end])
+        for invalid in [(start, end), (start, start, end), (start, block, block), (start, block, start),
+                        (start, block, (3, 7, 0, 1)), (start, (2, 1, 1, 0), end),
+                        (start, block, (3, 7, False, 0)), (start, block, (3, 100001, 0, 0)),
+                        (start, block, (3, 7)), (start, (1, 1, 0, 0), end)]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                flow.verify_link_counts(list(invalid))
+
     def test_device_evidence_is_scoped_to_the_bound_socket_and_window(self):
         start = flow.DeviceSample(self.binding, 32, 7, 12, 80, 50, 0, 0)
         block = replace(start, stamp=21, sent=180, received=66000)
