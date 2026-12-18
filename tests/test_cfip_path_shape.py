@@ -1,8 +1,11 @@
+import base64
+import gzip
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -63,6 +66,49 @@ class PathShape(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     shape.audit(PIN)
                 self.mocks[name].side_effect = None
+
+    def test_socket_observation_never_carries_request_authority(self):
+        spec = json.loads((shape.DIAG.parents[1]/"config/dependencies.json").read_text("utf8"))["optional_socket_audit"]
+        self.assertEqual(spec["source_sha256"], shape.DIAG_SOURCE)
+        self.assertEqual(spec["artifact_sha256"], shape.DIAG_ARTIFACT)
+        self.assertIn(shape.DIAG_ARTIFACT, shape.SOCKET_AUDIT.read_text("ascii"))
+        image = b"fixture"
+        digest = shape.rotation.inv.digest(image)
+        with patch.object(shape, "DIAG_ARTIFACT", digest):
+            for status in ("SOCKET_OBSERVED", "MARK_ABSENT", "MARK_MISMATCH", "INCONCLUSIVE"):
+                self.mocks["_read_bytes"].side_effect = [
+                    b"SAME\n"+reply(FLAGS), image, (status+"\n").encode()]
+                result = shape.audit(PIN, observe_socket=True)
+                check = result["socket_capability"]
+                self.assertTrue(check["cleanup_verified"])
+                self.assertEqual(check["cookie_and_mark_observed"], status == "SOCKET_OBSERVED")
+                self.assertFalse(check["request_binding_verified"] or check["egress_verified"]
+                                 or check["production_samples"] or result["apply"] or result["production_authorized"])
+                self.assertNotIn(SLOTS["auto"], str(result))
+                payload = self.mocks["_read_bytes"].call_args.kwargs["payload"]
+                data = payload.split(b"<<'CFIP_IMAGE'\n")[1].split(b"CFIP_IMAGE\n")[0]
+                self.assertEqual(gzip.decompress(base64.b64decode(data)), image)
+                for denied in (b"curl ", b"xray run", b"sysctl ", b"opkg ", b"apk ", b"nft "):
+                    self.assertNotIn(denied, payload)
+
+    def test_socket_reject_unpinned_image_unexpected_reply_or_schedule(self):
+        reader = self.mocks["_read_bytes"]
+        with patch.object(shape, "DIAG_SOURCE", "0"*64), self.assertRaises(ValueError):
+            shape.diag_artifact()
+        reader.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "diagnostic artifact"):
+            shape.diag_artifact()
+        with self.assertRaisesRegex(ValueError, "socket parameters"):
+            shape.socket_capability(SLOTS["auto"], CURRENT, b"unverified")
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(b"fixture")):
+            for bad in (b"", b"SOCKET_OBSERVED\n1 2 3 4\n", b"SOCKET_OBSERVED", b"failed\n"):
+                reader.return_value = bad
+                with self.assertRaisesRegex(ValueError, "socket receipt"):
+                    shape.socket_capability(SLOTS["auto"], CURRENT, b"fixture")
+            reader.side_effect = [b"SAME\n"+reply(FLAGS), b"fixture"]
+            with patch.object(shape.rotation.schedule, "windows_task", return_value="candidate"), \
+                    self.assertRaisesRegex(ValueError, "protected window"):
+                shape.audit(PIN, observe_socket=True)
 
     def test_shared_diagnostic_never_qualifies_or_exports_connections(self):
         header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
@@ -128,6 +174,47 @@ class PathShape(unittest.TestCase):
             self.mocks["_read_bytes"].return_value = b"SAME\n" + raw
             with self.assertRaises(ValueError):
                 shape.audit(PIN)
+
+
+class SocketAudit(unittest.TestCase):
+    def shell(self, program, data=""):
+        bash = shutil.which("bash") if sys.platform == "linux" else r"C:\Program Files\Git\bin\bash.exe"
+        return subprocess.run([bash, "-c", shape.SOCKET_AUDIT.read_text("ascii") + "\n" + program],
+                              text=True, input=data, timeout=10, capture_output=True)
+
+    def test_same_inode_and_cookie_with_monotonic_counters(self):
+        for row in ("17 18446744073709551614 51 500", "17 18446744073709551614 50 400"):
+            self.assertEqual(self.shell(f"compare_samples 17 '17 18446744073709551614 50 400' '{row}'").returncode, 0)
+        for row in ("17 22 1 0", "17 22 0 1", "17 23 10 10", "18 22 10 10", "17 22 10 10 extra",
+                    "17 022 10 10", "17 22 -1 10", "17 22 10 18446744073709551616", ""):
+            result = self.shell(f"compare_samples 17 '17 22 1 1' '{row}'")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux staging and signal traps")
+    def test_private_staging_cleanup_on_error_signal_and_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = b"test-only"
+            digest = shape.rotation.inv.digest(data)
+            source = shape.SOCKET_AUDIT.read_text("ascii")
+            # No host /proc reads, no execution of an uploaded program.
+            fixture = source.replace(shape.DIAG_ARTIFACT, digest) + f"""
+uname() {{ if [[ $1 == -m ]]; then echo x86_64; else echo 6.12.94; fi; }}
+awk() {{ return 0; }}
+mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
+"""
+            for action, image, expected in (("return 0", data, "SOCKET_OBSERVED\n"),
+                                            ("return 8", data, "MARK_ABSENT\n"),
+                                            ("return 9", data, "MARK_MISMATCH\n"),
+                                            ("return 1", data, "INCONCLUSIVE\n"),
+                                            ("kill -TERM $$", data, ""),
+                                            ("return 0", b"altered", "")):
+                command = fixture + f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d"
+                result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
+                                        timeout=5, capture_output=True)
+                self.assertEqual(result.stdout.decode(), expected)
+                self.assertEqual(result.returncode == 0, bool(expected))
+                self.assertEqual(list(Path(temp).iterdir()), [])
 
 
 class LocalAccounting(unittest.TestCase):

@@ -22,7 +22,7 @@ jobs:
       - run: python3 -B tests/test_cfip_path_review.py
       - run: python3 -B tests/test_cfip_path_shape.py
       - run: python3 -B tests/test_cfip_dispatch_audit.py
-      - run: shellcheck lib/cfip-observer-v1.sh
+      - run: shellcheck lib/cfip-observer-v1.sh lib/cfip-socket-audit-v1.sh
       - run: bash tests/test-cfip-observer.sh
       - run: python3 -B tests/test_cfip_health.py
       - run: bash tests/test-vm36-health.sh

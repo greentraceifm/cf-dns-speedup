@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-042",
+  "reason": "VM36 lacks an installed single-connection diagnostic. Check whether its kernel can return stable socket identity, counters and the expected mark on an existing active flow.",
+  "scope": ["optional passive diagnostic", "dependencies", "tests", "ci", "documentation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh", "fixed-source static build and loopback on maintenance host", "exit and signal cleanup"],
+  "deploy": [],
+  "rollback": "Omit --observe-socket. Verify cleanup of the two private temporary work directories. No service or persistent installation changes.",
+  "pending": "Passive capability only. Independent request binding, actual egress, calibration and review remain outstanding. No production authorization."
+}

@@ -1,5 +1,7 @@
 """Read-only comparison of the pinned VM36 profile and a proposed native child."""
 import argparse
+import base64
+import gzip
 import json
 from pathlib import Path
 import re
@@ -11,6 +13,10 @@ import cfip_rotation as rotation
 
 FILTER = Path(__file__).resolve().parents[1] / "lib/cfip-direct-v1.jq"
 ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
+DIAG = FILTER.with_name("cfip-diag-v2.c")
+SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
+DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
+DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
 EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
 FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_options",
          "transport", "fixed_address", "restricted"}
@@ -196,7 +202,45 @@ printf '%s\\n' "$flags"
     return dict(projection=flags, marked_vs_unmarked_lookup=route.decode("ascii"))
 
 
-def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False) -> dict:
+def diag_artifact() -> bytes:
+    """Build on the fixed maintenance host. Never accept a new compiler output automatically."""
+    source = DIAG.read_bytes()
+    if rotation.inv.digest(source) != DIAG_SOURCE:
+        raise ValueError("diagnostic source")
+    build = """set -eu
+umask 077
+work=$(mktemp -d /tmp/cfip-compat.XXXXXXXX)
+trap 'rm -f "$work/diag"; rmdir "$work"' EXIT
+LC_ALL=C timeout 15 /usr/bin/cc -x c -std=gnu11 -static -O2 -Wall -Wextra -Werror -s -o "$work/diag" -
+cat "$work/diag"
+"""
+    image = rotation.source._read_bytes(build, payload=source, timeout=25)
+    if rotation.inv.digest(image) != DIAG_ARTIFACT:
+        raise ValueError("diagnostic artifact")
+    return image
+
+
+def socket_capability(active: str, current: dict, image: bytes) -> dict:
+    address = rotation.source.project_ip(active)
+    if (str(address) != active or not review.q.calibration.valid_environment(current)
+            or rotation.inv.digest(image) != DIAG_ARTIFACT):
+        raise ValueError("socket parameters")
+    edge = address.packed[::-1].hex().upper() + ":01BB"
+    args = shlex.join([DIAG_ARTIFACT, active, edge, current["profile"], current["binary"]])
+    program = SOCKET_AUDIT.read_text("ascii") + "\nrun_socket_audit " + args
+    encoded = base64.encodebytes(gzip.compress(image, mtime=0))
+    command = f"timeout 20 /bin/bash -c {shlex.quote(program)} 2>/dev/null <<'CFIP_IMAGE'\n"
+    payload = command.encode("ascii") + encoded + b"CFIP_IMAGE\n"
+    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", payload=payload, timeout=35)
+    if raw not in (b"SOCKET_OBSERVED\n", b"MARK_ABSENT\n", b"MARK_MISMATCH\n", b"INCONCLUSIVE\n"):
+        raise ValueError("socket receipt")
+    return dict(status=raw.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
+                cookie_and_mark_observed=raw == b"SOCKET_OBSERVED\n", cleanup_verified=True,
+                request_binding_verified=False, egress_verified=False, production_samples=0)
+
+
+def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
+          observe_socket: bool = False) -> dict:
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
     _, stamp, slots = rotation.preflight()
@@ -208,6 +252,13 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
     comparison = inspect_profile(source, current["profile"], slots["auto"])
     if observe_shared or observe_accounting:
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
+    if observe_socket:
+        image = diag_artifact()
+        now = int(time.time())
+        if (not stamp <= now <= stamp+120 or any(rotation.schedule.protected_time(t)
+                or rotation.schedule.windows_task(t) for t in range(now-350, now+121))):
+            raise ValueError("protected window")
+        comparison["socket_capability"] = socket_capability(slots["auto"], current, image)
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -229,10 +280,12 @@ if __name__ == "__main__":
                         help="Check pinned PassWall files and count ambient TCP opens without any test traffic")
     parser.add_argument("--observe-accounting", action="store_true",
                         help="Compare Xray sockets with VM36 conntrack counters locally, returning counts only")
+    parser.add_argument("--observe-socket", action="store_true",
+                        help="Temporarily stage the pinned diagnostic for one existing VM36 socket")
     args = parser.parse_args()
     try:
         result = audit(args.environment_pin, observe_shared=args.observe_shared,
-                       observe_accounting=args.observe_accounting)
+                       observe_accounting=args.observe_accounting, observe_socket=args.observe_socket)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
         raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
     print(json.dumps(result, sort_keys=True))

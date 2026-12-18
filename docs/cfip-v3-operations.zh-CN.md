@@ -2,6 +2,10 @@
 
 ## V3.4 只读路径复核
 
+042 仅在单次人工诊断中运行 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-socket`。默认关闭。先核对固定环境、五槽及原厂配置投影。在 `.140` 临时编译固定摘要制品，经本机再次校验后传送到 VM36 私有 tmpfs 目录。目标主机检查内核和挂载选项，逐次复核制品。只读现有一个 IPv4 套接字，检查后立即删除制品和空目录。禁止加入定时任务。该选项会写入临时文件，不变更安装目录或持久配置。
+
+`SOCKET_OBSERVED` 表示内核身份及标记可核实。`MARK_ABSENT`、`MARK_MISMATCH` 或 `INCONCLUSIVE` 分别表示缺标记、标记不一致或检查无定论。检查中断、异常输出或退出失败时不采信结果。检查 `.140` 的 `/tmp/cfip-compat.*` 和 VM36 的 `/tmp/cfip-kdiag.*` 有无本次遗留。确认临时目录归属及摘要后仅移除本次文件及空目录。停用该参数即回退，保留原始账本和所有保护。
+
 041 在 `cfip_path_review.py` 上新增 `--witness PRIVATE_JSON --witness-pin OBSERVER_SHA256`，可先对首组校准独立核对。文件保存在仓库外。摘要按 `cfip_inventory.encode` 生成的规范 JSON 计算，经独立渠道核准，禁止从待验文件自动接受。两项必须同时提供。材料缺段、重复、环境不符、出口变化、来源不明时停止评审。工具可验证摘要及字段一致性，来源真实性和独立性另行人工核验。
 
 | `cfip.path.witness.v1` 字段 | 私有材料约定 |
