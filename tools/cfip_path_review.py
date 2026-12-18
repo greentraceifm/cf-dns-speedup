@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import time
 
+import cfip_dispatch_trial as trial
 import cfip_qualification as q
 import cfip_retest_plan as planner
 import cfip_rotation as rotation
@@ -407,7 +408,7 @@ def gate_v1(report: dict) -> None:
 def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None, *,
           witness: dict | None = None, witness_pin: str | None = None,
           observe_hooks: bool = False, windows_through: date | None = None,
-          windows_since: int | None = None) -> dict:
+          windows_since: int | None = None, dispatch_trial: bool = False) -> dict:
     """Recheck live identity, archived deliveries and budget around the immutable receipts."""
     if windows_since is not None and windows_through is None:
         raise ValueError("missing Windows horizon")
@@ -430,6 +431,14 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     deliveries = rotation.collector.verified_history(archive, now)
     records = q.history(state, now)
     attempts = rotation.previous_runs(state, now)
+    comparison = None
+    if dispatch_trial:
+        if (schedule.protected_time(now) or live["final"] >= 3
+                or any(a["status"] == "unconfirmed" for a in attempts)):
+            raise ValueError("trial unavailable")
+        frames = trial.remaining(now, [p["inventory"] for _, p in deliveries], slots, attempts)
+        comparison = trial.compare(now, frames, schedule.ledger(raw, now),
+                                   max((a["start"] for a in attempts), default=0))
     if observe_hooks and hooks != device_hooks():
         raise ValueError("device hook drift")
     checked = rotation.current_environment(slots["auto"])
@@ -450,6 +459,10 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     series, diagnostics = executor_series(state, records, current)
     summary = q.compare(series, stock, slots, now, live["final"], current=current)
     report = dossier(series, now, current, pin)
+    if comparison is not None:
+        if not comparison["sampled"] <= now < comparison["first"]:
+            raise ValueError("stale trial")
+        report["dispatch_trial"] = comparison
     if summary["current_pairs"] != report["legacy_pairs"]:
         raise ValueError("calibration count disagreement")
     if observe_hooks:
@@ -495,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--witness", type=Path, help="Private redacted per-leg observations")
     parser.add_argument("--witness-pin", help="Independently supplied canonical witness SHA-256")
     parser.add_argument("--observe-hooks", action="store_true", help="Read netdev hook counts only")
+    parser.add_argument("--dispatch-trial", action="store_true",
+                        help="Compare frozen remaining-day queues in memory on .110 without dispatching")
     parser.add_argument("--windows-through", type=date.fromisoformat, metavar="YYYY-MM-DD",
                         help="Last authorized Beijing date for the Windows forecast only")
     parser.add_argument("--windows-since", type=int, metavar="EPOCH",
@@ -504,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         verified = audit(args.environment_pin, load_private(args.review) if args.review else None,
                          args.review_pin, witness=load_private(args.witness) if args.witness else None,
                          witness_pin=args.witness_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through,
-                         windows_since=args.windows_since)
+                         windows_since=args.windows_since, dispatch_trial=args.dispatch_trial)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, ArithmeticError):
         raise SystemExit("CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot") from None
     print(json.dumps(verified, sort_keys=True, allow_nan=False))

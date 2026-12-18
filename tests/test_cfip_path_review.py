@@ -442,6 +442,24 @@ class Review(unittest.TestCase):
                 patch.object(path.time, "time", return_value=now):
             yield environment, budget, raw
 
+    def test_trial_is_optional_does_not_change_evidence_and_rejects_late_readback(self):
+        tick = path.trial.LAST_TICK
+        now = tick-10
+        result = dict(first=tick, sampled=now, simulated=True)
+        with self.snapshot([], now), patch.object(path.trial, "remaining", return_value=[[tick, []]]), \
+                patch.object(path.trial, "compare", return_value=result) as compare:
+            original = path.audit(PIN)
+            compare.assert_not_called()
+            report = path.audit(PIN, dispatch_trial=True)
+            self.assertEqual(report.pop("dispatch_trial"), result)
+            self.assertEqual(report, original)
+            with patch.object(path.time, "time", side_effect=[now, tick]), self.assertRaisesRegex(ValueError, "stale"):
+                path.audit(PIN, dispatch_trial=True)
+        with self.snapshot([], now, legacy_hot=3), patch.object(path.trial, "compare") as compare:
+            with self.assertRaises(ValueError):
+                path.audit(PIN, dispatch_trial=True)
+            compare.assert_not_called()
+
     def test_legacy_pool_does_not_supply_session_verified_standbys(self):
         for count in (0, 1, 2, 3, 5):
             with self.subTest(count=count), self.snapshot(self.records, legacy_hot=count):

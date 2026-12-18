@@ -1,3 +1,5 @@
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -7,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_dispatch_audit as audit
 import cfip_dispatch_replay as replay
+import cfip_dispatch_trial as trial
 import cfip_quiet_audit as quiet
 from cfip_dispatch_audit import inv, schedule
 
@@ -93,6 +96,52 @@ class DispatchAudit(unittest.TestCase):
             self.assertEqual(choices["sidecar"]["proposed"]["reason"], "test")
             self.assertEqual(choices["reserved_slots"], choices["windows"])
         self.assertNotIn("cost", due[0])
+
+    def test_frozen_day_keeps_one_attempt_per_candidate_and_debits(self):
+        frames = [[self.tick+i*1800, [[2, 0], [3, 0]]] for i in range(7)]
+        results = replay.simulate(frames, 0, 0)
+        self.assertEqual(results["policies"]["windows"]["test"], 2)
+        self.assertEqual(results["policies"]["windows"]["calibrate"], [460])
+        for name, row in results["policies"].items():
+            self.assertLessEqual(row["test"], 2, name)
+        for reserved, last in ((schedule.SHADOW_LIMIT, 0), (0, self.tick-1799)):
+            for row in replay.simulate(frames[:1], reserved, last)["policies"].values():
+                self.assertEqual(row["planned_bytes"], 0)
+        for invalid in ([], [frames[0], frames[2]], [[self.tick, [[2, 0], [2, 0]]]],
+                        [[self.tick, [[2, self.tick+350]]]], [[self.tick, [[True, 0]]]],
+                        [[self.day+85200, []], [self.day+87000, []]]):
+            with self.assertRaises(ValueError):
+                replay.simulate(invalid, 0, 0)
+
+    def test_frozen_queues_redacted_across_hosts(self):
+        tick = trial.LAST_TICK-1800
+        rows = [{"ip": "104.17.1.10", "expires": 0}, {"ip": "104.17.1.20", "expires": tick+600}]
+        with patch.object(trial.dynamic, "snapshot", side_effect=[
+                dict(queue=rows), dict(queue=[dict(rows[1], expires=0), rows[0]])]):
+            frames = trial.remaining(tick-30, [], {}, [])
+            self.assertEqual(trial.remaining(trial.LAST_TICK, [], {}, []), [])
+        self.assertEqual(frames, [[tick, [[2, 0], [3, tick+600]]], [tick+1800, [[3, 0], [2, 0]]]])
+
+        def run(command, *, timeout, payload):
+            self.assertEqual(command, trial.source.SIDECAR+"python3 -I -B -")
+            self.assertNotIn(b"104.17.1.", payload)
+            stdout = subprocess.check_output([sys.executable, "-I", "-B", "-"], input=payload, timeout=timeout)
+            reply = json.loads(stdout)
+            reply["epoch"] = tick-5
+            return inv.encode(reply)+b"\n"
+
+        with patch.object(trial.source, "_read_bytes", side_effect=run) as call, \
+                patch.object(inv, "save", side_effect=AssertionError):
+            report = trial.compare(tick-30, frames, schedule.GROUP, 0)
+        self.assertEqual((report["runtime"], report["ticks"]), ("MATCH", 2))
+        self.assertTrue(report["simulated"])
+        self.assertFalse(report["apply"] or report["production_samples"] or report["migration_authorized"])
+        original = json.loads(run(*call.call_args.args, **call.call_args.kwargs))
+        for changes in (dict(epoch=tick), dict(epoch=tick-121), dict(modules={}),
+                        dict(inputs="f"*64), dict(result=dict(original["result"], trace_sha256="a"*64))):
+            raw = inv.encode(dict(original, **changes))+b"\n"
+            with patch.object(trial.source, "_read_bytes", return_value=raw), self.assertRaises(ValueError):
+                trial.compare(tick-30, frames, schedule.GROUP, 0)
 
     def test_clock_and_rollover(self):
         for seconds in (1, 1801):

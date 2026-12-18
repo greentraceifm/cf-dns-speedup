@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-014",
+  "reason": "Compare the competing calibration and candidate priorities against current demand without treating a late result as an advance forecast.",
+  "scope": ["optional Windows dossier", "in-memory sidecar planner replay", "operator documentation", "tests"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_path_review.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --dispatch-trial or restore the comparison tools and tests from 334f878a063f5a75407afe7fc6f1a20ee8ba47a2. No installed changes.",
+  "pending": "Simulated matches never authorize migration. Real calibration, independent request and egress observations and the hot reserve target remain open."
+}
