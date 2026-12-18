@@ -190,6 +190,9 @@ class SocketAudit(unittest.TestCase):
             result = self.shell(f"compare_samples 17 '17 22 1 1' '{row}'")
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
+        for cookie in ("0", "18446744073709551615", "18446744073709551616", "99999999999999999999"):
+            row = f"17 {cookie} 1 1"
+            self.assertNotEqual(self.shell(f"compare_samples 17 '{row}' '{row}'").returncode, 0)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux staging and signal traps")
     def test_private_staging_cleanup_on_error_signal_and_success(self):

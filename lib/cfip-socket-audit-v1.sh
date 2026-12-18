@@ -23,7 +23,7 @@ identity() {
 
 select_socket() {
     # Select just one native IPv4 FD. Do not infer anything about its request.
-    timeout 3 awk -v edge="$1" '
+    timeout 3 awk -v edge="$1" -f - /proc/"$pid"/fdinfo/[0-9]* /proc/net/tcp <<'AWK'
       $1=="ino:" && $2~/^[1-9][0-9]*$/ {
         n=split(FILENAME,parts,"/"); owner[$2]=parts[n];next
       }
@@ -31,7 +31,8 @@ select_socket() {
         if(length($2)!=13 || $2!~/^[A-F0-9]+:[A-F0-9]+$/) exit 1
         print owner[$10],$10,substr($2,1,8),substr($2,10);found=1
       }
-      END{exit !found}' /proc/"$pid"/fdinfo/[0-9]* /proc/net/tcp
+      END{exit !found}
+AWK
 }
 
 still_owned() {
@@ -60,7 +61,8 @@ compare_samples() {
         [[ ${BASH_REMATCH[1]} == "$1" ]] || return 1
         cookie=${BASH_REMATCH[2]}
         if (( ${#cookie} == 20 )); then
-            [[ $cookie < 18446744073709551615 ]] || return 1
+            # Compare equal-width decimal digits without signed Bash overflow.
+            [[ x$cookie < x18446744073709551615 ]] || return 1
         fi
         tx=${BASH_REMATCH[3]}
         rx=${BASH_REMATCH[4]}
