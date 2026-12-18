@@ -23,6 +23,8 @@
 |---|---|---|
 | [路由服务](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/app/router/command/command.proto) | 请求路由上下文和出站标签 | 路由决定不能确认最终建立的 TCP 对端 |
 | [统计服务](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/app/stats/command/command.proto) | 统计与在线信息 | 缺少请求到已建立出站套接字的唯一映射 |
+| [Observatory](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/app/observatory/observer.go) | 按出站标签发起探测，[返回可用性、延时等信息](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/app/observatory/config.proto) | 收到响应后关闭正文，缺少完整对象核验、实际拨号端点及请求绑定 |
+| PassWall [LuCI 节点测试](https://github.com/Openwrt-Passwall/openwrt-passwall/blob/e4b4564e867e170708c122ab21481b4966401afd/luci-app-passwall/luasrc/controller/passwall.lua) 和 [测试脚本](https://github.com/Openwrt-Passwall/openwrt-passwall/blob/e4b4564e867e170708c122ab21481b4966401afd/luci-app-passwall/root/usr/share/passwall/test.sh) | 对已有节点执行预热和 HEAD 请求，返回状态及时间 | 非 SOCKS 节点会通过 [app.sh](https://github.com/Openwrt-Passwall/openwrt-passwall/blob/e4b4564e867e170708c122ab21481b4966401afd/luci-app-passwall/root/usr/share/passwall/app.sh) 启动临时入口，未返回 20 MiB 正文或已建立连接身份。只读检查不调用该接口 |
 | [Freedom](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/proxy/freedom/freedom.go) | 连接建立后可记录本地和远端端点 | 仍须独立核实同一会话、进程代次和内核连接 |
 | [系统拨号](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/transport/internet/dialer.go) | `dialerProxy` 可转交指定出站 | 转交改变了拨号分支，必须单独核对出口、地址选择和套接字策略 |
 
@@ -88,6 +90,19 @@ Linux CI 的两个断网容器仅通过一对 veth 互连。参考入口和受�
 另一组从无连接起步。第一个客户端独立完成握手和连接身份核验，读到第一块正文后暂缓读取。第二个客户端此时才开始握手。每次握手在客户端命名空间内只允许新增两次主动打开和一次被动打开。前一条连接必须仍在同一进程内，保持原来的入口、出站、内核编号、cookie 和实际标记。两次请求均需验证首块、完整正文和独立接收端生成的随机回执。最终比较请求回执与拨号端点的组合摘要，禁止按完成顺序配对。
 
 只有逐条见证建立过程的实验连接可进入这个对照。业务连接在观察开始前已经存在、归属未知、客户端不可独立核实、连接复用或漏观测时，均不能套用。该实验不能重新解释过去的失败下载。后续只读验证应按上述原因逐项计数，先核实现场能否完整观察连接建立和最终出口，再决定是否值得将此方法移植到 VM36。
+
+## 生产只读对照
+
+2026 年 12 月 18 日 09:19:09，北京时间。VM36 的三个原厂文件逐字节匹配 PassWall 发布标签 `26.12.13-1`。开发分支同名控制器的摘要不同，核验依据采用实装版本的发布提交。未触发原厂节点测试、创建入口或进行下载。
+
+| 约两秒的被动观测 | Xray 已建立 TCP | 其中同址 TCP 443 | 过渡状态 | 命名空间新主动打开 / 被动打开 |
+|---|---|---|---|---|
+| 首次独立诊断 | 53 → 53 | 39 → 39 | 0 → 0 | 0 / 0 |
+| 核对环境和五槽后复测 | 81 → 85 | 58 → 62 | 3 → 0 | 2 / 0 |
+
+两组观测只返回计数。过渡连接包含其他目标，打开计数覆盖整个网络命名空间。不同时间的快照无法跟踪每条连接的生命周期。即便数字完全相同，也不能证明连接身份、字节进度或请求归属。样本数量不足以估计一天之中可测时段的比例。
+
+032 两份 Linux 日志均核实同一进程的两个先后绑定请求各收到完整 20 MiB，接收端逐一匹配。两次未绑定请求的 HTTP 请求字节均为零。实验依赖空起点，现场两次都已有大量同址连接。下一步应在断网环境中保留既有连接的背景流量，检验能否在单个请求握手期间独立证明新增的一进一出，并检测短连接消失、复用、遗漏及并发竞争。还须独立观测运行时出口。原厂接口缺少这些字段时保留 L2，拒绝把标签、全局计数或近似时序当作 L3。
 
 ## 评审及恢复
 

@@ -63,6 +63,36 @@ class PathShape(unittest.TestCase):
                     shape.audit(PIN)
                 self.mocks[name].side_effect = None
 
+    def test_shared_diagnostic_never_qualifies_or_exports_connections(self):
+        header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
+        for counts in (b"53 39 0\n51 37 2\n", b"0 0 0\n0 0 0\n"):
+            self.mocks["_read_bytes"].side_effect = [
+                b"SAME\n" + reply(FLAGS), header + b"11 22\n" + counts + b"14 27\n"]
+            report = shape.audit(PIN, observe_shared=True)
+            observed = report["shared_baseline"]
+            self.assertEqual(observed["status"], "DIAGNOSTIC_ONLY")
+            self.assertEqual(observed["verified_files"], 3)
+            self.assertEqual(observed["first"]["same_peer"], int(counts.split()[1]))
+            self.assertEqual((observed["namespace_active_opens"], observed["namespace_passive_opens"]), (3, 5))
+            self.assertFalse(observed["request_binding_verified"] or observed["egress_verified"]
+                             or observed["production_samples"] or report["production_authorized"] or report["apply"])
+            self.assertNotIn(SLOTS["auto"], str(report))
+            payload = self.mocks["_read_bytes"].call_args.kwargs["payload"]
+            for denied in (b"curl ", b"run_socks", b"url_test_node", b"xray run", b"opkg ", b"apk "):
+                self.assertNotIn(denied, payload)
+            self.assertIn(b"/proc/net/tcp6", payload)
+
+    def test_shared_rejects_drift_missing_rows_and_counter_reset(self):
+        header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
+        valid = header + b"11 22\n53 39 0\n51 37 2\n14 27\n"
+        for bad in (valid[1:], valid[:-1], valid+b"\n", valid.replace(b"53", b"37"),
+                    valid.replace(b"51", b"-1"), valid.replace(b"14", b"10"),
+                    valid.replace(b"27", b"18446744073709551616"), valid.replace(b" 2\n", b"\n"),
+                    valid.replace(b"11", b"011"), valid.replace(b"39", b"39 0")):
+            self.mocks["_read_bytes"].return_value = bad
+            with self.assertRaises(ValueError):
+                shape.shared_baseline(SLOTS["auto"])
+
     def test_reject_ambiguous_unsigned_fields(self):
         for raw in (reply(dict(FLAGS, unknown=True)), reply({}), reply(FLAGS)*2,
                     b'{"native_dial":false,' + reply(FLAGS)[1:],

@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shlex
 import time
 
@@ -14,6 +15,93 @@ FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_o
          "transport", "fixed_address", "restricted"}
 # These are differences in the pinned rehearsal script, not live traffic observations.
 LEGACY_GAPS = ["dialer_proxy", "sniffing", "policy", "env", "version"]
+# PassWall 26.12.13-1, upstream tag e4b4564e867e170708c122ab21481b4966401afd.
+PASSWALL = {
+    "/usr/share/passwall/test.sh": "e4b23a7e440eaf8bea4ea4a7ef16ac978fe105c250395a992a3e11ddf9f75b0d",
+    "/usr/share/passwall/app.sh": "ee539079b4cea10a60c130dc6b3ecdce2d6f58a73376d75f079cfaff848ae04f",
+    "/usr/lib/lua/luci/controller/passwall.lua": "c21700a74fd832846380a278406b01e9bb3afc707fc07a11b7be35d6a7390a72",
+}
+
+
+def shared_baseline(active: str) -> dict:
+    """Count ambient TCP activity on the router. Never export socket identities."""
+    address = rotation.source.project_ip(active)
+    edge = address.packed[::-1].hex().upper() + ":01BB"
+    paths = " ".join(PASSWALL)
+    payload = r"""set -eu
+export LC_ALL=C
+edge=EDGE_HEX
+files() {
+    for file in PINNED_FILES; do
+        [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+        hash=$(sha256sum <"$file") || exit 1
+        printf '%s\n' "${hash%% *}"
+    done
+}
+identity() {
+    pid=$(pidof xray) || exit 1
+    case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+    awk -v pid="$pid" '$1==pid && $2=="(xray)" && $22>0 {print pid,$22;ok=1} END{exit !ok}' "/proc/$pid/stat"
+}
+opens() {
+    awk '$1=="Tcp:" && ++n==1 {for(i=2;i<=NF;i++){if($i=="ActiveOpens")a=i;if($i=="PassiveOpens")b=i};next}
+         $1=="Tcp:" && n==2 && a && b && $a~/^[0-9]+$/ && $b~/^[0-9]+$/ {print $a,$b;ok=1}
+         END{exit !(n==2 && ok)}' /proc/net/snmp
+}
+counts() {
+    # Only established and transitional sockets owned by the current Xray.
+    # A descriptor disappearing mid-read makes this diagnostic unavailable.
+    timeout 3 awk -v edge="$edge" '
+        $1=="ino:" {if($2!~/^[0-9]+$/)bad=1; owners[$2]=1; next}
+        $1=="sl" && $2=="local_address" {tables++; next}
+        tables && $1~/^[0-9]+:$/ {
+            if(NF<10 || $10!~/^[0-9]+$/){bad=1;next}
+            if($10==0 || !($10 in owners) || $4=="0A")next
+            dst=$3; sub(/^0000000000000000FFFF0000/,"",dst)
+            if($4=="01"){est++;if(dst==edge)matching++}else changing++
+        }
+        END{if(bad || tables!=2 || !length(owners))exit 1;print est+0,matching+0,changing+0}
+    ' /proc/"$pid"/fdinfo/[0-9]* /proc/net/tcp /proc/net/tcp6
+}
+hashes=$(files)
+before=$(identity)
+pid=${before%% *}
+start=$(opens)
+first=$(counts)
+sleep 2
+last=$(counts)
+finish=$(opens)
+after=$(identity)
+checked=$(files)
+[ "$before" = "$after" ] && [ "$hashes" = "$checked" ] || exit 1
+printf '%s\n' "$hashes" "$start" "$first" "$last" "$finish"
+""".replace("EDGE_HEX", edge).replace("PINNED_FILES", paths)
+    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin",
+                                      payload=payload.encode("ascii"), timeout=20)
+    header = ("\n".join(PASSWALL.values()) + "\n").encode("ascii")
+    if not raw.startswith(header):
+        raise ValueError("unreviewed passwall files")
+    rows = raw[len(header):].split(b"\n")
+    if len(rows) != 5 or rows[-1]:
+        raise ValueError("counter framing")
+    result = []
+    for line, width in zip(rows[:4], (2, 3, 3, 2), strict=True):
+        numbers = line.split(b" ")
+        if len(numbers) != width or any(not re.fullmatch(rb"0|[1-9][0-9]{0,19}", n) for n in numbers):
+            raise ValueError("counter format")
+        result.append(list(map(int, numbers)))
+    start, first, last, finish = result
+    if (any(a > b or b >= 2**64 for a, b in zip(start, finish))
+            or any(match > total or total + changing > 2**24 for total, match, changing in (first, last))):
+        raise ValueError("counter drift")
+
+    def summary(row: list[int]) -> dict:
+        return dict(established=row[0], same_peer=row[1], transitional=row[2])
+
+    return dict(status="DIAGNOSTIC_ONLY", passwall_release="26.12.13-1", verified_files=len(PASSWALL),
+                first=summary(first), last=summary(last), namespace_active_opens=finish[0]-start[0],
+                namespace_passive_opens=finish[1]-start[1], request_binding_verified=False,
+                egress_verified=False, production_samples=0)
 
 
 def inspect_profile(source: str, profile: str, active: str) -> dict:
@@ -76,7 +164,7 @@ printf '%s\\n' "$flags"
     return dict(projection=flags, marked_vs_unmarked_lookup=route.decode("ascii"))
 
 
-def audit(pin: str) -> dict:
+def audit(pin: str, *, observe_shared: bool = False) -> dict:
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
     _, stamp, slots = rotation.preflight()
@@ -86,6 +174,8 @@ def audit(pin: str) -> dict:
         raise ValueError("environment")
     source = FILTER.read_text("ascii")
     comparison = inspect_profile(source, current["profile"], slots["auto"])
+    if observe_shared:
+        comparison["shared_baseline"] = shared_baseline(slots["auto"])
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -103,8 +193,11 @@ def audit(pin: str) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--environment-pin", required=True)
+    parser.add_argument("--observe-shared", action="store_true",
+                        help="Check pinned PassWall files and count ambient TCP opens without any test traffic")
+    args = parser.parse_args()
     try:
-        result = audit(parser.parse_args().environment_pin)
+        result = audit(args.environment_pin, observe_shared=args.observe_shared)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
-        raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid or unstable snapshot") from None
+        raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
     print(json.dumps(result, sort_keys=True))
