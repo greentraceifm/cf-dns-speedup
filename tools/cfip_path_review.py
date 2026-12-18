@@ -399,7 +399,8 @@ def gate_v1(report: dict) -> None:
         missing.append("bound_review_missing")
     elif review["newer_evidence"]:
         missing.append("review_snapshot_changed")
-    report.update(trusted_pairs=0, trusted_missing_pairs=REQUIRED_PAIRS, trusted_status="BLOCKED",
+    # v1 cannot verify a session. A legacy pool count must never bypass this gate.
+    report.update(verified_hot=0, trusted_pairs=0, trusted_missing_pairs=REQUIRED_PAIRS, trusted_status="BLOCKED",
                   trusted_reasons=missing, status="BLOCKED", reasons=[*report["legacy_reasons"], *missing])
 
 
@@ -464,7 +465,9 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     # ledger with a break at the last excluded task.
     excluded = len(records) - len(series)
     plan = planner.replay(now, slots, stock, records, current, reserved, series_start=excluded)
-    report.update(epoch=now, layout=live["layout"], verified_hot=live["final"], inventory=len(stock),
+    # Mirror the existing scheduled rotation guard for this snapshot only.
+    report.update(epoch=now, layout=live["layout"], legacy_hot=summary["legacy"],
+                  windows_legacy_hold=summary["legacy"] >= 3, inventory=len(stock),
                   calibration_attempts=diagnostics,
                   isolated=summary["isolated"], screens=summary["replay"],
                   **accounting(records, now, reserved),

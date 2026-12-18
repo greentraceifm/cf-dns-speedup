@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-013",
+  "reason": "The read-only dossier reported the old pool's final count as session-verified standbys even with zero trusted pairs.",
+  "scope": ["Windows path review report", "legacy pool and rotation guard regression", "operations and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/test_cfip_rotation.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the report and tests from f40c0024deb6f9bdfd6b833dfcb074f46242e292 together. Treat older verified_hot values as legacy pool counts only.",
+  "pending": "No production change. The v1 observer cannot certify session-level standbys. The existing Windows download hold remains enabled."
+}

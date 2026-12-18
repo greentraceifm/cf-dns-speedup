@@ -71,6 +71,8 @@ CFIP-20261219-001 让 `python -B tools/cfip_dispatch_audit.py` 在原有 `histor
 
 044 起先检查 `status` 和 `trusted_reasons`。v1 观察器无法签发会话级证据，结构完整的阻断报告输出 JSON 并返回 1。若只收到 `CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot`，丢弃本轮，不能把缺失快照计成零样本。`legacy_status`、`legacy_reasons`、`legacy_pairs` 和 `legacy_missing_pairs` 单独描述旧统计。`trusted_pairs` 和 `trusted_missing_pairs` 才用于可信进度。`review_snapshot_changed` 要求重新核对新增材料。来源真实性和独立性均须另行核实。
 
+CFIP-20261219-013 起，`legacy_hot` 保留 VM36 原有稳定池的 `final`，`verified_hot` 只统计有会话级证据的热备，v1 无法签发此资格。旧报告缺少 `legacy_hot` 时，原 `verified_hot` 只能作旧池记录。`windows_legacy_hold=true` 表示按当前快照旧池达到三个，原 Windows 计划调用将因 `reserve_target_met` 暂停。核对实际调用回执后再记录跳过。此标记不证明热备验收通过，也不用于提前结束任务或补跑下载。计划容量仍为假设上限。
+
 `windows_capacity.minimum_shortfall` 假设以后所有可用时点都能产生可信配对。`legacy_minimum_shortfall` 仅供对照。现有观察器下可新增可信对数看 `trusted_additional_pairs_with_current_observer`，实际仍缺的数量看 `trusted_shortfall_with_current_observer`。不以日程容量推断资格或延长计划。回退时停用新版只读报告，保留账本，旧版状态与退出码禁止用于准入。
 
 042 仅在单次人工诊断中运行 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-socket`。默认关闭。先核对固定环境、五槽及原厂配置投影。在 `.140` 临时编译固定摘要制品，经本机再次校验后传送到 VM36 私有 tmpfs 目录。目标主机检查内核和挂载选项，逐次复核制品。只读现有一个 IPv4 套接字，检查后立即删除制品和空目录。禁止加入定时任务。该选项会写入临时文件，不变更安装目录或持久配置。

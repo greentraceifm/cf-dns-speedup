@@ -425,11 +425,11 @@ class Review(unittest.TestCase):
             path.dossier(self.records, NOW, dict(ENV, profile="a"*64), PIN)
 
     @contextmanager
-    def snapshot(self, records, now=NOW):
+    def snapshot(self, records, now=NOW, *, legacy_hot=0):
         rot = path.rotation
         used = sum(r["reserved"] for r in records if r["start"] >= path.planner.midnight(now))
         raw = f"{now} {used}\n".encode()
-        with patch.object(rot, "preflight", return_value=({"layout": "absent", "final": 0}, now, SLOTS)), \
+        with patch.object(rot, "preflight", return_value=({"layout": "absent", "final": legacy_hot}, now, SLOTS)), \
                 patch.object(rot, "current_environment", return_value=ENV) as environment, \
                 patch.object(rot, "read_budget", return_value=raw) as budget, \
                 patch.object(rot, "candidates", return_value=("test", "inventory", [])), \
@@ -441,6 +441,25 @@ class Review(unittest.TestCase):
                 patch.object(rot.source, "read_live_slots", return_value=(None, now, SLOTS)), \
                 patch.object(path.time, "time", return_value=now):
             yield environment, budget, raw
+
+    def test_legacy_pool_does_not_supply_session_verified_standbys(self):
+        for count in (0, 1, 2, 3, 5):
+            with self.subTest(count=count), self.snapshot(self.records, legacy_hot=count):
+                report = path.audit(PIN)
+                self.assertEqual(report["verified_hot"], 0)
+                self.assertEqual(report["legacy_hot"], count)
+                self.assertEqual(report["windows_legacy_hold"], count >= 3)
+                self.assertEqual((report["legacy_pairs"], report["trusted_pairs"]), (20, 0))
+                self.assertEqual(report["status"], "BLOCKED")
+                self.assertFalse(report["production_authorized"] or report["apply"])
+
+    def test_legacy_hold_with_no_samples_does_not_report_success(self):
+        with self.snapshot([], legacy_hot=3), patch("builtins.print") as output:
+            self.assertEqual(path.main(["--environment-pin", PIN]), 1)
+        report = json.loads(output.call_args.args[0])
+        self.assertEqual((report["verified_hot"], report["legacy_hot"]), (0, 3))
+        self.assertTrue(report["windows_legacy_hold"])
+        self.assertEqual(report["trusted_missing_pairs"], 20)
 
     def test_legacy_coverage_never_clears_dossier_or_cli(self):
         report = path.dossier(self.records, NOW, ENV, PIN)
