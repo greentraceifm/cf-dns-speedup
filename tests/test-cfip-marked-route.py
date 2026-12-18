@@ -47,8 +47,16 @@ def peer(stack) -> None:
                    settings=dict(clients=[dict(id=IDENTITY)]), streamSettings=dict(WIRE, tlsSettings=tls))
     # A single fixed destination on this peer. Preserve the actual remote
     # endpoint on the accepted stream for the independent origin check.
-    outbound = dict(protocol="freedom", settings=dict(redirect=f"{lab.LOOPBACK}:{PORT}", proxyProtocol=1))
-    start(stack, dict(inbounds=[inbound], outbounds=[outbound]), EDGE)
+    # VMess defaults to blocking private destinations after redirect. Only
+    # this peer's fixed TCP origin is reachable, even on a routing mistake.
+    outbound = dict(protocol="freedom", tag="origin", settings=dict(
+        redirect=f"{lab.LOOPBACK}:{PORT}", proxyProtocol=1,
+        finalRules=[dict(action="allow", network="tcp", ip=[f"{lab.LOOPBACK}/32"], port=PORT),
+                    dict(action="block")]))
+    route = dict(type="field", network="tcp", port=PORT, domain=[f"full:{lab.FIXED_HOST}"],
+                 outboundTag="origin")
+    start(stack, dict(inbounds=[inbound], outbounds=[dict(protocol="blackhole", tag="deny"), outbound],
+                      routing=dict(rules=[route])), EDGE)
     print("READY", flush=True)
     deadline = time.monotonic() + 55
     while len(origin.tls_outcomes) < 2 and time.monotonic() < deadline and not origin.handler_failed.is_set():
@@ -63,6 +71,7 @@ def peer(stack) -> None:
 
 
 def client() -> None:
+    lab.verify_wss_listener(EDGE[0], CERT)
     tls = dict(serverName="cfip.test", alpn=["http/1.1"], disableSystemRoot=True,
                certificates=[dict(usage="verify", certificateFile=CERT)])
     outbound = dict(tag="normal", protocol="vmess", mux=dict(enabled=False),

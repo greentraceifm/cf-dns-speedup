@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-030",
+  "reason": "Restore the disconnected receiver's exact origin rule omitted in the marked fixture and check the outer WebSocket listener separately.",
+  "scope": ["isolated Xray fixture", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-marked-route.sh", "tests/test-cfip-marked-route.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the fixture change. No production component is installed.",
+  "pending": "Keep both TLS timeout runs 50195506844 and 50195513502. Production equivalence still requires independent review."
+}
