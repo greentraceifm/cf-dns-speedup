@@ -4,6 +4,7 @@
 *.md text eol=lf
 *.py text eol=lf
 *.json text eol=lf
+*.jq text eol=lf
 *.yml text eol=lf
 *.service text eol=lf
 *.timer text eol=lf

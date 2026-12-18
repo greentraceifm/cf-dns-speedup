@@ -1,0 +1,110 @@
+"""Read-only comparison of the pinned VM36 profile and a proposed native child."""
+import argparse
+import json
+from pathlib import Path
+import shlex
+import time
+
+import cfip_path_review as review
+import cfip_rotation as rotation
+
+FILTER = Path(__file__).resolve().parents[1] / "lib/cfip-direct-v1.jq"
+EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
+FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_options",
+         "transport", "fixed_address", "restricted"}
+# These are differences in the pinned rehearsal script, not live traffic observations.
+LEGACY_GAPS = ["dialer_proxy", "sniffing", "policy", "env", "version"]
+
+
+def inspect_profile(source: str, profile: str, active: str) -> dict:
+    if not review.q.HASH.fullmatch(profile) or str(rotation.source.project_ip(active)) != active:
+        raise ValueError("identity")
+    # Only the final booleans may leave jq. There is no executable profile,
+    # password, network request, listener or temporary file on the router.
+    program = source + """
+      if length != 1 then error("profile count") else .[0] end |
+      if (.inbounds | length) != 3 or
+         [.outbounds[].protocol] != ["vmess","freedom","blackhole"] or
+         .outbounds[0].settings.address != "auto.greentraceifm.top" or
+         .outbounds[0].settings.port != 443
+      then error("layout") else . end |
+      cfip_shape({source:1070,port:19170,target_port:443,
+                  host:"greentrace-speedtest.pages.dev",ip:$ip,account:{}}) |
+      if all(.[];type=="boolean") then . else error("redaction") end
+    """
+    payload = f"""set -eu
+export LC_ALL=C
+config=/tmp/etc/passwall/acl/default/global.json
+identity() {{
+    pid=$(pidof xray) || exit 1
+    case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+    [ -f "$config" ] && [ ! -L "$config" ] && [ "$(wc -c <"$config")" -le 131072 ] || exit 1
+    args=$(tr '\\000' '\\n' <"/proc/$pid/cmdline" | tail -n +2) || exit 1
+    [ "$args" = "$(printf 'run\\n-c\\n%s' "$config")" ] || exit 1
+    hash=$(sha256sum <"$config") || exit 1
+    [ "${{hash%% *}}" = "{profile}" ] || exit 1
+    awk -v pid="$pid" '$1==pid && $2=="(xray)" && $22>0 {{print pid,$22;ok=1}} END{{exit !ok}}' "/proc/$pid/stat"
+}}
+before=$(identity)
+flags=$(timeout 5 jq -ces --arg ip {active} {shlex.quote(program)} "$config" 2>/dev/null)
+mark=$(jq -er '.outbounds[0].streamSettings.sockopt.mark | select(type=="number" and .>0 and .<=4294967295 and .==floor)' "$config" 2>/dev/null)
+lookup() {{
+    route=$(timeout 3 ip -j -4 route get {active} mark "$1" ipproto tcp dport 443 2>/dev/null) || exit 1
+    printf '%s\\n' "$route" | jq -ce --arg ip {active} '
+        if length==1 and .[0].dst==$ip and (.[0].dev|type)=="string" and
+           (.[0].prefsrc|type)=="string" and (.[0].type // "unicast")=="unicast"
+        then .[0] | [.dev,.prefsrc,.gateway,.table] else error("route") end' 2>/dev/null
+}}
+marked=$(lookup "$mark")
+plain=$(lookup 0)
+[ "$marked" = "$(lookup "$mark")" ] && [ "$plain" = "$(lookup 0)" ] || exit 1
+after=$(identity)
+[ "$before" = "$after" ]
+if [ "$marked" = "$plain" ]; then echo SAME; else echo DIFFERENT; fi
+printf '%s\\n' "$flags"
+"""
+    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin",
+                                      payload=payload.encode("ascii"), timeout=25)
+    route, _, raw = raw.partition(b"\n")
+    if (route not in (b"SAME", b"DIFFERENT") or len(raw) > 512 or raw.count(b"\n") != 1
+            or not raw.endswith(b"\n")):
+        raise ValueError("framing")
+    flags = json.loads(raw)
+    if (not isinstance(flags, dict) or flags.keys() != FLAGS or any(v is not True for v in flags.values())
+            or raw != json.dumps(flags, separators=(",", ":")).encode("ascii") + b"\n"):
+        raise ValueError("profile mismatch")
+    return dict(projection=flags, marked_vs_unmarked_lookup=route.decode("ascii"))
+
+
+def audit(pin: str) -> dict:
+    if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
+        raise ValueError("executor")
+    _, stamp, slots = rotation.preflight()
+    current = rotation.current_environment(slots["auto"])
+    if (not review.q.calibration.valid_environment(current) or current["executor"] != EXECUTOR
+            or review.fingerprint(current) != pin):
+        raise ValueError("environment")
+    source = FILTER.read_text("ascii")
+    comparison = inspect_profile(source, current["profile"], slots["auto"])
+    checked = rotation.current_environment(slots["auto"])
+    _, end, occupied = rotation.source.read_live_slots()
+    if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
+            or not stamp <= end <= stamp + 180 or abs(time.time() - end) > 90
+            or rotation.executor_digest() != EXECUTOR or source != FILTER.read_text("ascii")):
+        raise ValueError("unstable snapshot")
+    return dict(schema="cfip.path.shape.v1", epoch=end, environment_sha256=pin,
+                projection_sha256=rotation.inv.digest(source.encode("ascii")),
+                status="STATIC_ONLY", reviewed_executor_gaps=LEGACY_GAPS, **comparison,
+                remaining=["address_selection", "marked_egress", "production_request_binding",
+                           "same_address_calibration", "independent_review"],
+                production_samples=0, production_authorized=False, apply=False)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--environment-pin", required=True)
+    try:
+        result = audit(parser.parse_args().environment_pin)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
+        raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid or unstable snapshot") from None
+    print(json.dumps(result, sort_keys=True))

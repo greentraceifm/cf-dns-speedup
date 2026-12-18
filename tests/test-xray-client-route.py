@@ -1007,6 +1007,58 @@ def verify_wss_listener(ip, cert):
                         raise AssertionError("wrong WebSocket handshake challenge response")
 
 
+def restricted_pair(baseline, origin_port, secret):
+    """Synthetic profile only. Keep both arms unprivileged and in the loopback namespace."""
+    ordinary = dict(baseline["inbounds"][0], sniffing=dict(
+        enabled=True, destOverride=["http", "tls"], domainsExcluded=["excluded.invalid"]))
+    main = baseline["outbounds"][0]
+    stream = dict(main["streamSettings"], sockopt=dict(mark=0, domainStrategy="UseIP"))
+    reference = dict(
+        log={"loglevel": "none", "access": "none", "error": "none"},
+        env={"XRAY_LOCATION_ASSET": "/lab"}, version={"min": "26.11.9"},
+        policy={"levels": {"0": {"connIdle": 60, "handshake": 8}}},
+        inbounds=[ordinary], outbounds=[dict(main, streamSettings=stream)],
+        routing={"domainStrategy": "AsIs", "rules": [
+            {"ruleTag": "normal", "network": "tcp,udp", "outboundTag": main["tag"]}]})
+    spec = dict(source=ORDINARY_PORT, port=TEST_PORT, ip=NORMAL, host=FIXED_HOST, target_port=origin_port,
+                account={"user": "lab", "pass": secret})
+    program = Path("/lab/cfip-direct-v1.jq").read_text("ascii") + "\n.spec as $s | .base | cfip_child($s)"
+    raw = subprocess.run(["/lab/curl/ld-linux-x86-64.so.2", "--library-path", "/lab/curl",
+                          "/lab/curl/jq", "-ce", program], check=True, timeout=5, capture_output=True,
+                         input=json.dumps(dict(spec=spec, base=reference)).encode())
+    child = json.loads(raw.stdout)
+    if (child["outbounds"][1] != dict(reference["outbounds"][0], tag="test-path")
+            or child["inbounds"][0]["sniffing"] != ordinary["sniffing"]
+            or any(reference[k] != child[k] for k in ("env", "version", "policy", "log"))):
+        raise EvidenceError("native child changed the reference profile")
+    return reference, child
+
+
+def check_target_rejection(pid, password, target_port, context):
+    """A fixed TLS target on a wrong port or with a different SNI must not connect."""
+    for host, port in (("cfip.test", target_port), (FIXED_HOST, target_port % 65535 + 1)):
+        before = tcp_stamp(pid)
+        with socket.create_connection((LOOPBACK, TEST_PORT), timeout=5) as sock, sock.makefile("rb") as stream:
+            if socks_auth(sock, stream, password) != b"\x01\x00":
+                raise EvidenceError("restricted lane authentication failed")
+            name = host.encode("ascii")
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", port))
+            if read_exact(stream, 4) != b"\x05\x00\x00\x01":
+                raise EvidenceError("unexpected SOCKS reply")
+            read_exact(stream, 6)
+            stream.close()
+            try:
+                with context.wrap_socket(sock, server_hostname=host):
+                    raise EvidenceError("restricted lane allowed an unexpected destination")
+            except (ConnectionResetError, ssl.SSLEOFError):
+                pass
+        # The disconnected namespace has no other jobs during these probes.
+        # Reject a denial by the upstream instead of by our local test lane.
+        after = tcp_stamp(pid)
+        if before.generation != after.generation or after.active != before.active + 1:
+            raise EvidenceError("unexpected dial during destination rejection")
+
+
 def exercise_transport(transport):
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         d = Path(work)
@@ -1139,7 +1191,7 @@ def exercise_transport(transport):
             try:
                 for direct, curl_cert, separate in ((True, None, False), (False, None, False),
                                                     (True, cert, False), (False, cert, False),
-                                                    (True, cert, True)):
+                                                    (True, cert, "plain"), (True, cert, "restricted")):
                     settings = lane_settings(FIXED_LANES[0], NORMAL, secrets[a])
                     if direct:
                         del settings[1]["streamSettings"]["sockopt"]
@@ -1149,11 +1201,19 @@ def exercise_transport(transport):
                         # session logs. Ordinary traffic runs in another PID.
                         silent = {"loglevel": "none", "access": "none", "error": "none"}
                         peer_path = d / "ordinary.json"
-                        peer_path.write_text(json.dumps(dict(baseline, log=silent)))
+                        peer = dict(baseline, log=silent)
+                        child = dict(peer, inbounds=[settings[0]])
+                        if separate == "restricted":
+                            peer, child = restricted_pair(baseline, origin_port, secrets[a])
+                        peer_path.write_text(json.dumps(peer))
                         sibling, stop_sibling = start_xray(stack, peer_path, LOOPBACK, ORDINARY_PORT)
-                        path.write_text(json.dumps(dict(baseline, log=silent, inbounds=[settings[0]],
-                                                        outbounds=[normal])))
+                        path.write_text(json.dumps(child))
                         pid, stop_control = start_xray(stack, path, LOOPBACK, a)
+                        if separate == "restricted":
+                            check_test_auth(a)
+                            check_target_rejection(pid, secrets[a], origin_port, client_tls)
+                            if origin.tls_outcomes:
+                                raise EvidenceError("unexpected origin traffic during refusal")
                     else:
                         pid, stop_control = activate_lanes([settings])
                     try:
@@ -1183,6 +1243,8 @@ def exercise_transport(transport):
                   "body_bytes=20971520 digest_match=1 production_pairs=0")
             print("LAB_OK libcurl_direct_child same_target_other_pid=1 http11_identity=1 "
                   "native_session_logs=0 dialer_proxy=0 oracle_mismatches=0 production_pairs=0")
+            print("LAB_OK restricted_direct_child tls_sniff=1 policy=1 same_target_other_pid=1 "
+                  "wrong_target_denied=1 wrong_port_denied=1 socket_mark_tested=0 production_pairs=0")
             pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
                                               for lane in FIXED_LANES])
             check_test_auth(a, secrets[b])
