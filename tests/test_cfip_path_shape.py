@@ -257,6 +257,48 @@ class PathShape(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "protected window"):
                 shape.audit(PIN, observe_tls=True)
 
+    def test_alignment_is_passive_bounded_and_never_retries_busy(self):
+        reader = self.mocks["_read_bytes"]
+        with self.assertRaisesRegex(ValueError, "requires TLS"):
+            shape.audit(PIN, align_health=True)
+        reader.assert_not_called()
+        image = b"test"
+        prefix = [b"SAME\n"+reply(FLAGS), image]
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
+            for raw in (b"SKIP\n", b"READY\n", b"READY\nREADY\n", b""):
+                reader.reset_mock()
+                reader.side_effect = [*prefix, raw, b"INGRESS_LOCK_UNAVAILABLE\n"]
+                if raw not in (b"READY\n", b"SKIP\n"):
+                    with self.assertRaisesRegex(ValueError, "phase receipt"):
+                        shape.audit(PIN, observe_tls=True, align_health=True)
+                    self.assertEqual(reader.call_count, 3)
+                    continue
+                result = shape.audit(PIN, observe_tls=True, align_health=True)
+                phase = reader.call_args_list[2].kwargs["payload"]
+                self.assertTrue(phase.startswith(b"exec timeout 66 "))
+                self.assertNotIn(b"CFIP_IMAGE", phase)
+                self.assertFalse(result["apply"] or result["production_samples"] or result["production_authorized"])
+                if raw == b"SKIP\n":
+                    self.assertEqual(result["health_phase"], "skipped")
+                    self.assertNotIn("socket_capability", result)
+                    self.assertEqual(reader.call_count, 3)
+                else:
+                    self.assertEqual(result["health_phase"], "ready")
+                    self.assertEqual(result["socket_capability"]["status"], "INGRESS_LOCK_UNAVAILABLE")
+                    self.assertEqual(reader.call_count, 4)
+
+    def test_alignment_rechecks_window_and_snapshot_age_before_staging(self):
+        reader = self.mocks["_read_bytes"]
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(b"test")):
+            for end in (NOW-1, NOW+121, NOW+72):
+                reader.reset_mock()
+                reader.side_effect = [b"SAME\n"+reply(FLAGS), b"test", b"READY\n"]
+                self.mocks["time"].side_effect = [NOW+12, end]
+                with patch.object(shape.rotation.schedule, "protected_time", side_effect=lambda t: t >= NOW+192), \
+                        self.assertRaisesRegex(ValueError, "protected window"):
+                    shape.audit(PIN, observe_tls=True, align_health=True)
+                self.assertEqual(reader.call_count, 3)
+
     def test_program_drift_stops_before_transfer(self):
         image = b"test"
         for name in ("SOCKET_AUDIT_SHA", "TLS_CHECK_SHA"):
@@ -628,6 +670,26 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                     self.assertEqual(result.stdout.decode(), reply)
                     self.assertEqual(result.returncode == 0, bool(reply))
                     self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_phase_hint_stops_on_unhealthy_late_or_missing_update(self):
+        program = r"""
+lock_ingress() { exit 50; }
+mktemp() { exit 51; }
+tick=0
+sleep() { tick=$((tick+1)); }
+date() { echo $((1800000000+tick)); }
+healthy_stamp() {
+    if ((tick==0)); then echo "$first"; else echo "$next"; fi
+}
+if await_health_frame; then echo "ready $tick"; else echo "skip $tick"; fi
+"""
+        for first, following, expected in (
+                (1799999975, 0, "ready 0"), (1799999910, 1800000000, "skip 0"),
+                (1800000001, 1800000000, "skip 0"), (1799999920, 1799999980, "ready 1"),
+                (1799999920, 1799999970, "skip 1"), (1799999920, 1799999919, "skip 1"),
+                (1799999974, 1799999974, "skip 60")):
+            result = self.shell(f"first={first} next={following}\n"+program)
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, expected), result.stderr)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux flock")
     def test_all_locks_held_until_exit_and_busy_lock_blocks_staging(self):

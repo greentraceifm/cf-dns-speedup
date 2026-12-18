@@ -16,7 +16,7 @@ ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 DIAG = FILTER.with_name("cfip-diag-v2.c")
 SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
-SOCKET_AUDIT_SHA = "36816e71ab54dcce200bdc1d55ad381e06e2a8e436781cb5a089b154b8a21d88"
+SOCKET_AUDIT_SHA = "bb55346c56e9883ad0327a38bddb127ac25fcc003faa7593b7b4ad70f1a20aed"
 TLS_CHECK_SHA = "ffbd22a632d04da219359a84d8af07ee60f313cf233964edaa245502fd8ab243"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
@@ -338,9 +338,30 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
                 request_binding_verified=False, egress_verified=False, production_samples=0)
 
 
+def check_window(stamp: int) -> None:
+    now = int(time.time())
+    if (not stamp <= now <= stamp+120 or any(rotation.schedule.protected_time(t)
+            or rotation.schedule.windows_task(t) for t in range(now-350, now+121))):
+        raise ValueError("protected window")
+
+
+def align_health_frame() -> bool:
+    program = checked_program(SOCKET_AUDIT, SOCKET_AUDIT_SHA)
+    payload = ("exec timeout 66 /bin/bash -s <<'CFIP_PHASE'\n" + program +
+               "\nif await_health_frame; then echo READY; else echo SKIP; fi\nCFIP_PHASE\n")
+    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin",
+                                      payload=payload.encode("ascii"), timeout=76)
+    if raw not in (b"READY\n", b"SKIP\n"):
+        raise ValueError("health phase receipt")
+    return raw == b"READY\n"
+
+
 def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
           observe_socket: bool = False, observe_local_tuple: bool = False, receiver: bool = False,
-          observe_ingress: bool = False, observe_connect: bool = False, observe_tls: bool = False) -> dict:
+          observe_ingress: bool = False, observe_connect: bool = False, observe_tls: bool = False,
+          align_health: bool = False) -> dict:
+    if align_health and not observe_tls:
+        raise ValueError("health alignment requires TLS observation")
     if sum((observe_socket, observe_local_tuple, observe_ingress, observe_connect, observe_tls)) > 1:
         raise ValueError("separate socket observation required")
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
@@ -356,14 +377,16 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
     if observe_socket or observe_local_tuple or observe_ingress or observe_connect or observe_tls:
         image = diag_artifact()
-        now = int(time.time())
-        if (not stamp <= now <= stamp+120 or any(rotation.schedule.protected_time(t)
-                or rotation.schedule.windows_task(t) for t in range(now-350, now+121))):
-            raise ValueError("protected window")
-        comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
-                                                             local_tuple=observe_local_tuple,
-                                                             ingress=observe_ingress, connect=observe_connect,
-                                                             tls=observe_tls)
+        check_window(stamp)
+        ready = not align_health or align_health_frame()
+        if align_health:
+            comparison["health_phase"] = "ready" if ready else "skipped"
+            check_window(stamp)
+        if ready:
+            comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
+                                                                 local_tuple=observe_local_tuple,
+                                                                 ingress=observe_ingress, connect=observe_connect,
+                                                                 tls=observe_tls)
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -398,12 +421,14 @@ if __name__ == "__main__":
                         help="Request a single SOCKS connection without sending HTTP to the inner target")
     parser.add_argument("--observe-tls", action="store_true",
                         help="Verify one TLS handshake without sending HTTP to the inner target")
+    parser.add_argument("--align-health", action="store_true",
+                        help="Wait for at most one healthy frame before a single TLS lock attempt")
     args = parser.parse_args()
     try:
         result = audit(args.environment_pin, receiver=args.receiver, observe_shared=args.observe_shared,
                        observe_accounting=args.observe_accounting, observe_socket=args.observe_socket,
                        observe_local_tuple=args.observe_local_tuple, observe_ingress=args.observe_ingress,
-                       observe_connect=args.observe_connect, observe_tls=args.observe_tls)
+                       observe_connect=args.observe_connect, observe_tls=args.observe_tls, align_health=args.align_health)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
         raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
     print(json.dumps(result, sort_keys=True))
