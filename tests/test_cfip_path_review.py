@@ -345,6 +345,39 @@ class Review(unittest.TestCase):
             with self.assertRaises(ValueError):
                 path.accounting([dict(today, **bad)], NOW, group)
 
+    def test_monitor_deadlines_require_bound_pre_reservation_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            rows = []
+            for i, (phase, lock) in enumerate(((52, 0), (51, 1), (0, 20), (32, 20), (0, 0),
+                                                 (52, False), (53, 0), (40, 13), (None, None))):
+                stamp = NOW-3600*(10-i)
+                intent, result = fixture(stamp, calibration=True)
+                for field in ("samples", "environment", "observed_bytes", "reserved_bytes", "observed_legs"):
+                    result.pop(field)
+                result.update(status="busy", reason="health_lock", complete_legs=0, reservation_seen=False,
+                              drill_rc=75, end=stamp+54)
+                if phase is not None:
+                    result.update(health_phase_s=phase, health_lock_s=lock)
+                for name, raw in (("attempt", intent), ("result", result)):
+                    path.q.inv.save(state/f"{name}-{stamp//1800}.json", raw)
+                rows.append(path.q.receipt(intent, result))
+            original = copy.deepcopy(rows)
+            series, report = path.executor_series(state, rows, ENV)
+            self.assertEqual(series, original)
+            self.assertEqual(report["seven_day_counts"], {"busy": 9})
+            self.assertEqual(report["seven_day_monitor_waits"], {
+                "health_phase_deadline": 1, "health_lock_deadline": 3, "health_wait_unknown": 5})
+            self.assertEqual(path.executor_series(state, rows, dict(ENV, executor="a"*64))[1]
+                             ["seven_day_monitor_waits"], {"health_wait_unknown": 9})
+            result.update(health_phase_s=52, health_lock_s=0)
+            for bad in (dict(drill_rc=1), dict(end=stamp+1), dict(observed_legs=0)):
+                self.assertEqual(path.monitor_wait(dict(result, **bad), ENV["executor"]), "health_wait_unknown")
+            file = state/f"result-{stamp//1800}.json"
+            file.write_bytes(path.q.inv.encode(result))
+            with self.assertRaisesRegex(ValueError, "changed attempt"):
+                path.executor_series(state, rows, ENV)
+
     def test_failed_attempt_identifies_executor_but_not_environment(self):
         with tempfile.TemporaryDirectory() as root:
             state = Path(root)
@@ -362,7 +395,8 @@ class Review(unittest.TestCase):
                 rows.append(path.q.receipt(intent, result))
             series, audit = path.executor_series(state, rows, ENV)
             self.assertEqual(series, rows[-1:])
-            self.assertEqual(audit, dict(seven_day_counts={"rejected": 3}, calibration_executors=2,
+            self.assertEqual(audit, dict(seven_day_counts={"rejected": 3}, seven_day_monitor_waits={},
+                                         calibration_executors=2,
                                          current_series_counts={"rejected": 1}, without_full_environment=1))
             self.assertNotIn("environment", series[0])
             self.assertEqual(path.dossier(series, NOW, ENV, PIN)["evidence"]["metrics"]["pairs"], 0)

@@ -34,10 +34,26 @@ def load_private(path: Path) -> dict:
     return data
 
 
+def monitor_wait(result: dict, executor: str) -> str:
+    """Interpret only the two pre-reservation exits in the reviewed rotation script."""
+    phase, lock = result.get("health_phase_s"), result.get("health_lock_s")
+    if (result["executor"] != executor or result.get("drill_rc") != 75
+            or type(phase) is not int or type(lock) is not int
+            or not 0 <= phase <= 52 or not 0 <= lock <= 20 or phase+lock > 52
+            or type(result.get("end")) is not int or not phase+lock <= result["end"]-result["start"] <= 350
+            or "observed_legs" in result):
+        return "health_wait_unknown"
+    if phase == 52:
+        return "health_phase_deadline"
+    if lock == 20 or phase+lock == 52:
+        return "health_lock_deadline"
+    return "health_wait_unknown"
+
+
 def executor_series(state: Path, records: list[dict], current: dict) -> tuple[list[dict], dict]:
     """Recover the executor of failed v1 attempts without rewriting their receipts."""
     series = []
-    totals, recent = Counter(), Counter()
+    totals, recent, waits = Counter(), Counter(), Counter()
     versions = set()
     unbound = 0
     seen = set()
@@ -51,11 +67,14 @@ def executor_series(state: Path, records: list[dict], current: dict) -> tuple[li
             executor = row["environment"]["executor"]
         else:
             key = row["start"] // 1800
-            intent, result = (json.loads(q.inv.bounded(state / f"{kind}-{key}.json"))
+            intent, result = (load_private(state / f"{kind}-{key}.json")
                               for kind in ("attempt", "result"))
             if q.receipt(intent, result) != row:
                 raise ValueError("changed attempt")
             executor = intent["executor"]
+            if row["mode"] == "calibration" and row["status"] == "busy" and row["reason"] == "health_lock":
+                detail = monitor_wait(result, current["executor"]) if row["untested"] else "health_wait_unknown"
+                waits[detail] += 1
         calibration = row["mode"] == "calibration"
         if calibration:
             versions.add(executor)
@@ -71,7 +90,8 @@ def executor_series(state: Path, records: list[dict], current: dict) -> tuple[li
         if calibration:
             recent[bucket] += 1
             unbound += int("environment" not in row)
-    return series, dict(seven_day_counts=dict(totals), calibration_executors=len(versions),
+    return series, dict(seven_day_counts=dict(totals), seven_day_monitor_waits=dict(waits),
+                        calibration_executors=len(versions),
                         current_series_counts=dict(recent), without_full_environment=unbound)
 
 

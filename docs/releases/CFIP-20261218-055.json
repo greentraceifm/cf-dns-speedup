@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-055",
+  "reason": "A calibration that exhausted 52 seconds before its first monitor lock attempt was reported as lock contention.",
+  "scope": ["read-only calibration review", "monitor timing regression tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/test_cfip_rotation_watch.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the previous review and tests. Keep the original receipts, executor, schedule, cooldown and budget.",
+  "pending": "No new observation capability or production eligibility. The next scheduled invocation still needs direct verification."
+}
