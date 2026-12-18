@@ -30,6 +30,16 @@ def reply(flags: dict) -> bytes:
     return json.dumps(flags, separators=(",", ":")).encode() + b"\n"
 
 
+def receive_exact(peer: socket.socket, length: int) -> bytes:
+    data = bytearray()
+    while len(data) < length:
+        chunk = peer.recv(length - len(data))
+        if not chunk:
+            raise EOFError("short test record")
+        data.extend(chunk)
+    return bytes(data)
+
+
 class PathShape(unittest.TestCase):
     def setUp(self):
         rot = shape.rotation
@@ -194,6 +204,7 @@ class PathShape(unittest.TestCase):
                 check = report["socket_capability"]
                 self.assertEqual(report["status"], "DIAGNOSTIC_ONLY")
                 self.assertEqual(check["local_connect_delta"], status == "LOCAL_CONNECT_DELTA_OBSERVED")
+                self.assertEqual(check["http_scope"], "inner_target")
                 self.assertFalse(check["http_requested"] or check["request_binding_verified"] or
                                  check["egress_verified"] or report["production_samples"] or
                                  report["production_authorized"] or report["apply"])
@@ -226,6 +237,7 @@ class PathShape(unittest.TestCase):
                 self.assertEqual(check["client_tls_verified"], mark)
                 self.assertFalse(check["peer_acceptance_verified"])
                 self.assertEqual(check["local_connect_delta"], status == b"LOCAL_TLS_DELTA_OBSERVED")
+                self.assertEqual(check["http_scope"], "inner_target")
                 self.assertFalse(check["http_requested"] or check["request_binding_verified"] or
                                  check["egress_verified"] or report["production_authorized"] or report["apply"])
                 payload = reader.call_args.kwargs["payload"]
@@ -338,6 +350,15 @@ class PathShape(unittest.TestCase):
 
 
 class SocketAudit(unittest.TestCase):
+    def test_fragmented_hello_and_premature_eof(self):
+        from unittest.mock import Mock
+        peer = Mock(spec=socket.socket)
+        peer.recv.side_effect = [b"a"*1438, b"b"*71, b"c", b""]
+        self.assertEqual(receive_exact(peer, 1509), b"a"*1438+b"b"*71)
+        self.assertEqual(peer.recv.call_args.args, (71,))
+        with self.assertRaises(EOFError):
+            receive_exact(peer, 5)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux pipe cleanup")
     def test_tls_finish_requires_bounded_exit_and_clean_eof(self):
         for command, error in (("exit 0", None), ("exit 1", ValueError),
@@ -420,19 +441,17 @@ esac
                     result = pool.submit(tls.observe, proc.stdout, proc.stdin)
                     with listener.accept()[0] as peer:
                         peer.settimeout(5)
-                        self.assertEqual(peer.recv(3, socket.MSG_WAITALL), b"\x05\x01\x00")
+                        self.assertEqual(receive_exact(peer, 3), b"\x05\x01\x00")
                         peer.sendall(b"\x05\x00")
                         req = b"\x05\x01\x00\x03\x1egreentrace-speedtest.pages.dev\x01\xbb"
-                        self.assertEqual(peer.recv(len(req), socket.MSG_WAITALL), req)
+                        self.assertEqual(receive_exact(peer, len(req)), req)
                         peer.sendall(bytes.fromhex("05 00 00 01 7f 00 00 01 04 2e"))
                         if case == "truncated":
-                            header = peer.recv(5, socket.MSG_WAITALL)
-                            self.assertEqual(len(header), 5)
+                            header = receive_exact(peer, 5)
                             self.assertEqual(header[0], 22)
                             size = int.from_bytes(header[3:], "big")
                             self.assertTrue(4 < size <= 2043)
-                            hello = peer.recv(size, socket.MSG_WAITALL)
-                            self.assertEqual(len(hello), size)
+                            hello = receive_exact(peer, size)
                             self.assertEqual(hello[:4], b"\x01" + (size-4).to_bytes(3, "big"))
                             peer.sendall(b"\x16\x03\x03\x00\x20\x00")
                             peer.shutdown(socket.SHUT_WR)
@@ -640,6 +659,11 @@ run_socket_audit {shape.DIAG_ARTIFACT} a b c d ingress
                     "auto=ok/1 auto1=ok/1 auto2=ok/1 auto3=ok/1 auto4=ok/1\n"
             for sample, ready in (("", False), (frame.format(1800000000), True), (frame.format(1799999971), True),
                                   (frame.format(1799999970), False), (frame.format(1800000001), False),
+                                  (frame.format(1800000000).rstrip(), False),
+                                  (frame.format(1800000000)+"\n", False),
+                                  (frame.format(1800000000)+"extra", False),
+                                  (frame.format(1800000000)+"\x00", False),
+                                  (frame.format(1800000000)*2, False),
                                   (frame.format(1800000000).replace("auto=ok/1", "auto=ok/2"), False),
                                   (frame.format(1800000000).replace("observe", "check_monitor"), False)):
                 latest.write_text(sample, encoding="ascii")

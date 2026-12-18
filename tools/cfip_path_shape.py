@@ -16,7 +16,7 @@ ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 DIAG = FILTER.with_name("cfip-diag-v2.c")
 SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
-SOCKET_AUDIT_SHA = "2e84b820ae3e9651e5870e3224df631920624ba4ccb4c10e4fc23819264b666b"
+SOCKET_AUDIT_SHA = "36816e71ab54dcce200bdc1d55ad381e06e2a8e436781cb5a089b154b8a21d88"
 TLS_CHECK_SHA = "ffbd22a632d04da219359a84d8af07ee60f313cf233964edaa245502fd8ab243"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
@@ -308,7 +308,8 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
                     cleanup_verified=status not in (b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n"),
                     client_tls_verified=observed, peer_acceptance_verified=False,
                     local_connect_delta=status == b"LOCAL_TLS_DELTA_OBSERVED\n",
-                    http_requested=False, request_binding_verified=False, egress_verified=False, production_samples=0)
+                    http_scope="inner_target", http_requested=False, request_binding_verified=False,
+                    egress_verified=False, production_samples=0)
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", payload=payload, timeout=35)
     if connect:
         if raw not in (b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"INCONCLUSIVE\n",
@@ -318,7 +319,8 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
         return dict(status=raw.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
                     cleanup_verified=raw != b"INGRESS_LOCK_UNAVAILABLE\n",
                     local_connect_delta=raw == b"LOCAL_CONNECT_DELTA_OBSERVED\n",
-                    http_requested=False, request_binding_verified=False, egress_verified=False, production_samples=0)
+                    http_scope="inner_target", http_requested=False, request_binding_verified=False,
+                    egress_verified=False, production_samples=0)
     if ingress:
         if raw not in (b"LOCAL_GREETING_OBSERVED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"INCONCLUSIVE\n"):
             raise ValueError("ingress receipt")
@@ -393,9 +395,9 @@ if __name__ == "__main__":
     parser.add_argument("--observe-ingress", action="store_true",
                         help="Exchange a loopback SOCKS greeting only, without a destination or CONNECT")
     parser.add_argument("--observe-connect", action="store_true",
-                        help="Request a single SOCKS connection to the fixed project host, without HTTP")
+                        help="Request a single SOCKS connection without sending HTTP to the inner target")
     parser.add_argument("--observe-tls", action="store_true",
-                        help="Verify one TLS handshake on the fixed SOCKS connection, without HTTP")
+                        help="Verify one TLS handshake without sending HTTP to the inner target")
     args = parser.parse_args()
     try:
         result = audit(args.environment_pin, receiver=args.receiver, observe_shared=args.observe_shared,

@@ -132,7 +132,10 @@ health_window() {
     # The loop starts every 60 s. Leave at least 30 s for a 20 s diagnostic.
     local latest=/tmp/cfip-health/latest line stamp now
     [[ -f $latest && ! -L $latest ]] || return 1
-    IFS= read -r line <"$latest" || return 1
+    # Read one bounded file. A NUL or reaching the size limit is not EOF.
+    if IFS= read -r -d '' -n 256 line <"$latest"; then return 1; fi
+    [[ $line == *$'\n' ]] || return 1
+    line=${line%$'\n'}
     [[ $line =~ ^schema=cfip\.health\.v1\ epoch=([1-9][0-9]{9})\ path=direct_head\ apply=false\ action=observe\ auto=ok/1\ auto1=ok/1\ auto2=ok/1\ auto3=ok/1\ auto4=ok/1$ ]] || return 1
     stamp=${BASH_REMATCH[1]}
     now=$(date +%s) || return 1
