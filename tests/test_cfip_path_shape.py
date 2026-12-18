@@ -328,7 +328,7 @@ class LocalAccounting(unittest.TestCase):
             self.assertEqual(result.stdout, "")
 
 
-@unittest.skipUnless(sys.platform == "linux", "Linux jq projection")
+@unittest.skipUnless(sys.platform == "linux" or shutil.which("jq"), "jq projection requires jq")
 class NativeFilter(unittest.TestCase):
     def setUp(self):
         self.base = dict(
@@ -359,7 +359,9 @@ class NativeFilter(unittest.TestCase):
         self.base["inbounds"] += [dict(port=1080), dict(port=1081)]
         self.base["outbounds"] += [dict(protocol="freedom"), dict(protocol="blackhole")]
         self.base["outbounds"][0]["settings"]["address"] = "auto.greentraceifm.top"
+        longest = ".".join(["a"*63]*3 + ["b"*61])
         for host, true_keys in (("Example.Workers.Dev.", {"workers_suffix"}),
+                                (longest + ".", set()), ("1-2.a.pages.dev", {"pages_suffix"}),
                                 ("demo.pages.dev", {"pages_suffix"}),
                                 ("greentrace-speedtest.pages.dev", {"pages_suffix", "same_download_host"}),
                                 ("a.pages.dev.invalid", set()), ("server.invalid", {"same_sni"})):
@@ -368,10 +370,16 @@ class NativeFilter(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout), dict(FLAGS, **{
                 k: k in true_keys for k in shape.RECEIVER_FLAGS}))
         for host, headers in (("ws.invalid", {"hOST": "other.invalid"}), ("bad..pages.dev", None),
+                              ("ws.invalid", {"Host": "ws.invalid"}), ("ws.invalid", ["host"]),
+                              ("-bad.pages.dev", None), ("a.b-.workers.dev", None),
+                              ("a"*64+".pages.dev", None), (longest+"b", None),
+                              ("a\u00e9.pages.dev", None), ("a_b.pages.dev", None),
+                              ("a.pages.dev..", None), ("a", None), ("a\x00.pages.dev", None),
                               ("host.pages.dev/path", None), ("ws.invalid\n", None)):
-            result = classify(host, headers)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(result.stdout, "")
+            with self.subTest(host=host, headers=headers):
+                result = classify(host, headers)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
 
     def test_native_shape_and_unsupported_variants(self):
         result = self.project()

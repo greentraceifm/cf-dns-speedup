@@ -24,10 +24,14 @@ RECEIVER_FLAGS = {"workers_suffix", "pages_suffix", "same_sni", "same_dial_name"
 # Only suffix and equality checks leave VM36. A hostname cannot attest a deployment.
 RECEIVER_FILTER = r"""
 def cfip_receiver($download):
+  # VM36 ships jq without the optional regular expression library.
+  def valid_label:
+    length >= 1 and length <= 63 and
+    (startswith("-") or endswith("-") | not) and
+    all(explode[]; . == 45 or (. >= 48 and . <= 57) or (. >= 97 and . <= 122));
   def hostname:
     ascii_downcase | rtrimstr(".") |
-    if length <= 253 and (split(".") | length >= 2 and
-       all(.[];test("\\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\z")))
+    if length <= 253 and (split(".") | length >= 2 and all(.[]; valid_label))
     then . else error("invalid name") end;
   .outbounds[0] as $out |
   $out.streamSettings as $s |
