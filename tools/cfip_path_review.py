@@ -1,6 +1,7 @@
 """Read-only equivalence dossier and retest simulation for the existing VM36 ledger."""
 import argparse
 from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import time
@@ -170,12 +171,91 @@ def accounting(records: list[dict], now: int, reserved: int) -> dict:
                 other_reserved_bytes=reserved-charged)
 
 
-def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None) -> dict:
+HOOK_FILTER = """
+    if length != 1 or (.[0].nftables|type) != "array" then error("format") else .[0].nftables end |
+    if length == 0 or any(.[];
+        (type != "object" or length != 1) or
+        (if has("metainfo") then (.metainfo|type) != "object"
+         else (.chain.family|type) != "string" or (.chain.family|length) == 0 or
+              (.chain | has("hook") and (.hook|type != "string" or length == 0)) end))
+    then error("format") else . end |
+    [.[] | .chain | select(.family=="netdev")] |
+    [(map(select(.hook=="ingress"))|length), (map(select(.hook=="egress"))|length)]
+"""
+
+
+def device_hooks() -> dict:
+    """Count only device hooks. No rule contents or interface names leave VM36."""
+    script = b"""set -eu
+set -o pipefail
+export LC_ALL=C
+if ! command -v nft >/dev/null; then echo ABSENT; exit 0; fi
+timeout 4 nft -j list chains 2>/dev/null | jq -ces '""" + HOOK_FILTER.encode("ascii") + b"'\n"
+    raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", payload=script, timeout=18)
+    result = dict(status="UNAVAILABLE", ingress=None, egress=None, egress_verified=False,
+                  request_binding_verified=False, production_samples=0)
+    if raw == b"ABSENT\n":
+        return result
+    counts = json.loads(raw)
+    if (type(counts) is not list or len(counts) != 2
+            or any(type(n) is not int or not 0 <= n < 2**32 for n in counts)):
+        raise ValueError("device metadata")
+    result.update(status="PRESENT_UNVERIFIED" if all(counts) else "MISSING_HOOK",
+                  ingress=counts[0], egress=counts[1])
+    return result
+
+
+def windows_capacity(now: int, through: date, attempts: list[dict], missing: int, reserved: int) -> dict:
+    """Optimistic ceiling only. Never extend the owner, reserve traffic or credit future pairs."""
+    if (type(now) is not int or now <= 0 or type(through) is not date or type(attempts) is not list
+            or type(missing) is not int or not 0 <= missing <= 20 or type(reserved) is not int
+            or not 0 <= reserved <= schedule.LIMIT):
+        raise ValueError("windows snapshot")
+    today = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
+    days = (through-today).days + 1
+    if days > 7:
+        raise ValueError("windows horizon")
+    used = set()
+    last = 0
+    for row in attempts:
+        stamp = row["start"]
+        if type(stamp) is not int or not 0 < stamp <= now or stamp//1800 in used:
+            raise ValueError("windows attempt")
+        used.add(stamp//1800)
+        last = max(last, stamp)
+    gaps = []
+    free = 0
+    daily = []
+    for offset in range(days):
+        midnight = planner.midnight(now) + offset*schedule.DAY
+        capacity = max(0, schedule.SHADOW_LIMIT - (0 if offset else reserved)) // schedule.GROUP
+        remaining = 0
+        for hour in range(24):
+            tick = midnight + hour*3600 + 40*60
+            task = schedule.windows_task(tick)
+            if not task or tick//1800 in used:
+                continue
+            if now >= tick+300:
+                gaps.append(dict(hour=hour, task=task))
+            elif task == "calibrate" and last+1800 < tick+300:
+                remaining += 1
+        possible = min(remaining, capacity)
+        daily.append(dict(day=(today+timedelta(days=offset)).isoformat(), remaining=remaining,
+                          additional_pairs_at_most=possible))
+        free += possible
+    return dict(through_beijing=through.isoformat(), additional_pairs_at_most=free,
+                minimum_shortfall=max(0, missing-free), today_windows_without_intent=gaps,
+                daily=daily, simulated=True, apply=False, production_samples=0)
+
+
+def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None, *,
+          observe_hooks: bool = False, windows_through: date | None = None) -> dict:
     """Recheck live identity, archived deliveries and budget around the immutable receipts."""
     live, stamp, slots = rotation.preflight()
     current = rotation.current_environment(slots["auto"])
     if fingerprint(current) != pin:
         raise ValueError("environment")
+    hooks = device_hooks() if observe_hooks else None
     raw = rotation.read_budget()
     state = rotation.HOME / "rotation"
     archive = rotation.HOME / "inventory"
@@ -186,6 +266,8 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     deliveries = rotation.collector.verified_history(archive, now)
     records = q.history(state, now)
     attempts = rotation.previous_runs(state, now)
+    if observe_hooks and hooks != device_hooks():
+        raise ValueError("device hook drift")
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (slots != {name: str(ip) for name, ip in occupied.items()} or current != checked
@@ -204,6 +286,11 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     series, diagnostics = executor_series(state, records, current)
     summary = q.compare(series, stock, slots, now, live["final"], current=current)
     report = dossier(series, now, current, pin)
+    if observe_hooks:
+        report["device_hooks"] = hooks
+    if windows_through is not None:
+        report["windows_capacity"] = windows_capacity(
+            now, windows_through, attempts, report["evidence"]["metrics"]["missing_pairs"], reserved)
     if attestation is not None or review_pin is not None:
         if not attestation or not review_pin:
             raise ValueError("incomplete review")
@@ -228,10 +315,13 @@ if __name__ == "__main__":
     parser.add_argument("--environment-pin", required=True)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--review-pin")
+    parser.add_argument("--observe-hooks", action="store_true", help="Read netdev hook counts only")
+    parser.add_argument("--windows-through", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="Last authorized Beijing date for the Windows forecast only")
     args = parser.parse_args()
     try:
         verified = audit(args.environment_pin, json.loads(q.inv.bounded(args.review)) if args.review else None,
-                         args.review_pin)
+                         args.review_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, ArithmeticError):
         raise SystemExit("CFIP_PATH_REVIEW=BLOCKED invalid or unstable snapshot") from None
     print(json.dumps(verified, sort_keys=True, allow_nan=False))

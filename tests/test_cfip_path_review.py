@@ -1,5 +1,8 @@
 import copy
+from datetime import date, datetime, timedelta
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +14,95 @@ from test_cfip_qualification import ENV, NOW, SLOTS, fixture
 import test_cfip_qualification as samples
 
 PIN = path.fingerprint(ENV)
+
+
+class WindowCapacity(unittest.TestCase):
+    day = date(2026, 12, 18)
+    start = int(datetime.fromisoformat("2026-12-18T00:00:00+08:00").timestamp())
+
+    def test_beijing_day_ceiling_and_deadline(self):
+        result = path.windows_capacity(self.start+10*3600, self.day+timedelta(days=2), [], 20, 6*path.schedule.GROUP)
+        self.assertEqual([d["additional_pairs_at_most"] for d in result["daily"]], [4, 7, 7])
+        self.assertEqual(result["additional_pairs_at_most"], 18)
+        self.assertEqual(result["minimum_shortfall"], 2)
+        self.assertFalse(result["apply"] or result["production_samples"])
+        self.assertTrue(result["simulated"])
+        for after in (self.start+21*3600+2700, self.start+path.schedule.DAY):
+            result = path.windows_capacity(after, self.day, [], 20, 0)
+            self.assertEqual(result["additional_pairs_at_most"], 0)
+            self.assertEqual(result["minimum_shortfall"], 20)
+        self.assertEqual(result["today_windows_without_intent"], [])
+
+    def test_intent_late_and_cooldown(self):
+        tick = self.start+2400
+        for now, attempts, count, absent in (
+                (tick+299, [], 7, False), (tick+300, [], 6, True),
+                (tick+20, [dict(start=tick)], 6, False),
+                (tick+300, [dict(start=tick)], 6, False),
+                (tick, [dict(start=tick-1500)], 6, False)):
+            result = path.windows_capacity(now, self.day, attempts, 1, 0)
+            self.assertEqual(result["additional_pairs_at_most"], count)
+            self.assertEqual(result["minimum_shortfall"], 0)
+            self.assertEqual(result["today_windows_without_intent"],
+                             [dict(hour=0, task="calibrate")] if absent else [])
+        result = path.windows_capacity(self.start+7*3600, self.day, [], 20, 0)
+        self.assertEqual(result["today_windows_without_intent"][-1], dict(hour=6, task="candidate"))
+
+    def test_budget_and_next_day(self):
+        limit = path.schedule.SHADOW_LIMIT
+        for used, left in ((limit-path.schedule.GROUP, 1), (limit-path.schedule.GROUP+1, 0),
+                           (limit, 0), (path.schedule.LIMIT, 0)):
+            result = path.windows_capacity(self.start, self.day+timedelta(days=1), [], 20, used)
+            self.assertEqual(result["additional_pairs_at_most"], left+7)
+            self.assertEqual(result["daily"][0]["remaining"], 7)
+
+    def test_reject_invalid_windows(self):
+        settings = dict(now=self.start, through=self.day, attempts=[], missing=20, reserved=0)
+        self.assertEqual(len(path.windows_capacity(**dict(settings, through=self.day+timedelta(days=6)))["daily"]), 7)
+        for bad in (dict(now=True), dict(missing=True), dict(missing=21), dict(reserved=0.0),
+                    dict(reserved=-1), dict(reserved=path.schedule.LIMIT+1),
+                    dict(through=self.day+timedelta(days=7)), dict(through=datetime(2026, 12, 18)),
+                    dict(attempts=[dict(start=True)]), dict(attempts=[dict(start=self.start+1)]),
+                    dict(attempts=[dict(start=self.start)]*2)):
+            with self.assertRaises(ValueError):
+                path.windows_capacity(**dict(settings, **bad))
+
+
+class DeviceHooks(unittest.TestCase):
+    def test_read_only_counts_never_authorize(self):
+        with patch.object(path.rotation.source, "_read_bytes") as read:
+            for data, status in ((b"ABSENT\n", "UNAVAILABLE"), (b"[0,0]\n", "MISSING_HOOK"),
+                                 (b"[1,0]\n", "MISSING_HOOK"), (b"[1,2]\n", "PRESENT_UNVERIFIED")):
+                read.return_value = data
+                result = path.device_hooks()
+                self.assertEqual(result["status"], status)
+                self.assertFalse(result["egress_verified"] or result["request_binding_verified"]
+                                 or result["production_samples"])
+            self.assertIn(b"nft -j list chains", read.call_args.kwargs["payload"])
+            for data in (b"", b"[0]", b"[0,1,2]", b"[-1,0]", b"[1,true]", b"[0,0.0]",
+                         b"[0,4294967296]", b"{}", b"[0,0]\n[1,1]"):
+                read.return_value = data
+                with self.assertRaises(ValueError):
+                    path.device_hooks()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux CI requires jq")
+    def test_real_chain_filter(self):
+        def run(chains):
+            return subprocess.run(["jq", "-ces", path.HOOK_FILTER],
+                                  input=json.dumps(dict(nftables=chains)).encode(),
+                                  capture_output=True, timeout=5)
+
+        header = {"metainfo": {"version": "test"}}
+        sent = {"chain": {"family": "netdev", "hook": "egress"}}
+        received = {"chain": {"family": "netdev", "hook": "ingress"}}
+        ignored = [{"chain": {"family": "inet", "hook": "ingress"}}, {"chain": {"family": "netdev"}}]
+        for rows, expected in (([header]+ignored, b"[0,0]\n"), ([header, received, sent, sent]+ignored, b"[1,2]\n")):
+            result = run(rows)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
+        for rows in ([], {}, [None], [{"metainfo": None}], [{"rule": {}}], [{"chain": {}}],
+                     [dict(header, **sent)], [{"chain": {"family": "netdev", "hook": 1}}]):
+            self.assertNotEqual(run(rows).returncode, 0)
 
 
 class Review(unittest.TestCase):
@@ -144,6 +236,17 @@ class Review(unittest.TestCase):
             self.assertEqual(report["session_observer"], "UNAVAILABLE")
             self.assertIsNone(report["session_pairs"])
             self.assertEqual(report["verified_hot"], 0)
+            self.assertNotIn("device_hooks", report)
+            hooks = dict(ingress=1, egress=0)
+            with patch.object(path, "device_hooks", return_value=hooks) as observe:
+                diagnostic = path.audit(PIN, observe_hooks=True, windows_through=date(2027, 1, 15))
+                self.assertEqual(observe.call_count, 2)
+                self.assertEqual(diagnostic.pop("device_hooks"), hooks)
+                self.assertTrue(diagnostic.pop("windows_capacity")["simulated"])
+                self.assertEqual(diagnostic, report)
+                observe.side_effect = [hooks, dict(hooks, egress=1)]
+                with self.assertRaisesRegex(ValueError, "device hook drift"):
+                    path.audit(PIN, observe_hooks=True)
             budget.side_effect = [raw, f"{NOW} 1\n".encode()]
             with self.assertRaises(ValueError):
                 path.audit(PIN)
