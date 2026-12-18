@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Passive by default. Only connect mode requests the fixed project destination.
+# Passive by default. Only connect and tls request the fixed project destination.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -128,6 +128,17 @@ lock_ingress() {
     done
 }
 
+health_window() {
+    # The loop starts every 60 s. Leave at least 30 s for a 20 s diagnostic.
+    local latest=/tmp/cfip-health/latest line stamp now
+    [[ -f $latest && ! -L $latest ]] || return 1
+    IFS= read -r line <"$latest" || return 1
+    [[ $line =~ ^schema=cfip\.health\.v1\ epoch=([1-9][0-9]{9})\ path=direct_head\ apply=false\ action=observe\ auto=ok/1\ auto1=ok/1\ auto2=ok/1\ auto3=ok/1\ auto4=ok/1$ ]] || return 1
+    stamp=${BASH_REMATCH[1]}
+    now=$(date +%s) || return 1
+    [[ $now =~ ^[1-9][0-9]{9}$ ]] && (( now >= stamp && now - stamp < 30 ))
+}
+
 ingress_frame() {
     local local_row accepted_row client_cookie server_cookie sent got returned read_count
     local request_bytes=${1:-3} response_bytes=${2:-2}
@@ -145,6 +156,10 @@ ingress_frame() {
         (( sent <= 1 && returned <= 1 && got == 0 && read_count == 0 )) || return 1
         initial_local=$local_row initial_server=$accepted_row
         local_acks=$sent server_acks=$returned
+    elif [[ ${3:-} == tls ]]; then
+        # Queued bytes can be tickets or alerts. Never infer peer acceptance.
+        (( sent == local_acks + request_bytes && read_count == request_bytes &&
+           returned == server_acks + got && got >= response_bytes && got <= 65536 ))
     else
         (( sent == local_acks + request_bytes && got == response_bytes &&
            returned == server_acks + response_bytes && read_count == request_bytes ))
@@ -211,23 +226,62 @@ check_edge_tuple() (
     (( sent > 1 && received > 0 ))
 )
 
+# FD 3 is reserved for the fixed Python TLS client, never a shell command.
+# Only its ClientHello and final handshake flight enter the SOCKS connection.
+tls_flight() {
+    local data=$1 size
+    [[ $data =~ ^[A-Za-z0-9+/]{8,2732}={0,2}$ ]] || return 1
+    size=$(printf '%s' "$data" | base64 -d | wc -c) || return 1
+    (( size > 5 && size <= 2048 )) || return 1
+    printf '%s' "$data" | base64 -d >&"$client" || return 1
+    tls_sent=$((tls_sent + size))
+}
+
+tls_handshake() {
+    local tls_sent=40 tls_received=12 header kind major minor hi lo len data line n
+    printf 'TLS_READY\n'
+    IFS= read -r -t 3 -n 2800 line <&3 || return 1
+    [[ $line == 'HELLO '* ]] && tls_flight "${line#HELLO }" || return 1
+    for ((n=0; n<12; n++)); do
+        header=$(timeout 4 dd bs=1 count=5 <&"$client" 2>/dev/null | hexdump -v -e '1/1 "%u "') || return 1
+        read -r kind major minor hi lo <<<"$header"
+        [[ $kind =~ ^(20|22|23)$ && $major == 3 && $minor == 3 && -n $hi && -n $lo ]] || return 1
+        len=$((hi*256+lo))
+        (( len > 0 && len <= 16640 && tls_received + len + 5 <= 49164 )) || return 1
+        data=$(timeout 3 dd bs=1 count="$len" <&"$client" 2>/dev/null | base64 | tr -d '\n') || return 1
+        [[ $(printf '%s' "$data" | base64 -d | wc -c) -eq $len ]] || return 1
+        tls_received=$((tls_received+5+len))
+        printf 'RECORD %s %s\n' "$kind" "$data"
+        IFS= read -r -t 3 -n 2800 line <&3 || return 1
+        if [[ $line == 'FINISH '* ]]; then
+            tls_flight "${line#FINISH }" || return 1
+            sleep 1 || return 1
+            ingress_frame "$tls_sent" "$tls_received" tls || return 1
+            return 0
+        fi
+        [[ $line == MORE ]] || return 1
+    done
+    return 1
+}
+
 check_connect() {
     local start a p baseline post selected final answer finish
     start=$(open_counts) || return 10
     read -r a p <<<"$start"
     baseline=$(owned_tcp) || return 10
     [[ $(open_counts) == "$start" ]] || return 10
-    # SOCKS5 domain CONNECT only. No user-supplied target, TLS payload or GET.
+    # SOCKS5 domain CONNECT. No user-supplied target or GET.
     printf '\x05\x01\x00\x03\x1egreentrace-speedtest.pages.dev\x01\xbb' >&"$client" || return 11
     answer=$(timeout 2 dd bs=1 count=10 <&"$client" 2>/dev/null | base64) || return 11
     # Exactly ten bytes with the IPv4 success prefix 05 00 00 01.
     [[ $answer =~ ^BQAAA[Q-Za-f][A-Za-z0-9+/]{8}==$ ]] || return 11
     sleep 1 || return 11
     ingress_frame 40 12 || return 11
+    if [[ $mode == tls ]]; then tls_handshake || return 15; fi
     post=$(owned_tcp) || return 12
     selected=$(one_new_edge "$baseline" "$post") || return 12
     check_edge_tuple "$selected" || return 13
-    ingress_frame 40 12 || return 11
+    if [[ $mode == connect ]]; then ingress_frame 40 12 || return 11; fi
     final=$(owned_tcp) || return 12
     [[ $(one_new_edge "$baseline" "$final") == "$selected" ]] || return 12
     finish=$(open_counts) || return 14
@@ -265,7 +319,7 @@ AWK
     IFS= read -r -t 2 -n 2 -d '' reply <&"$client" || return 1
     [[ $reply == $'\x05' ]] || return 1
     ingress_frame || return 1
-    if [[ ${mode:-ingress} == connect ]]; then
+    if [[ ${mode:-ingress} == connect || ${mode:-ingress} == tls ]]; then
         check_connect
     fi
 )
@@ -282,7 +336,7 @@ audit_socket() {
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     generation=$(identity) || return 1
     check_file "/proc/$pid/exe" "$binary" || return 1
-    if [[ $mode == ingress || $mode == connect ]]; then
+    if [[ $mode == ingress || $mode == connect || $mode == tls ]]; then
         local outcome=0
         check_ingress || outcome=$?
         check_file "$config" "$profile" && check_file "/proc/$pid/exe" "$binary" &&
@@ -317,13 +371,17 @@ cleanup_socket_audit() {
 
 run_socket_audit() {
     local rc=0 mode=${6:-socket}
-    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && ( $mode == local_tuple || $mode == ingress || $mode == connect ) ) ]]
+    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && $mode =~ ^(local_tuple|ingress|connect|tls)$ ) ]]
     [[ $(uname -m) == x86_64 && $(uname -r) == 6.12.94 ]]
     local artifact=aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3
     [[ $1 == "$artifact" ]]
     shift
-    if [[ $mode == ingress || $mode == connect ]] && ! lock_ingress; then
+    if [[ $mode == ingress || $mode == connect || $mode == tls ]] && ! lock_ingress; then
         echo INGRESS_LOCK_UNAVAILABLE
+        return
+    fi
+    if [[ $mode == tls ]] && ! health_window; then
+        echo HEALTH_WINDOW_UNAVAILABLE
         return
     fi
     [[ -d /tmp && ! -L /tmp ]]
@@ -341,6 +399,7 @@ run_socket_audit() {
         0) case $mode in
                ingress) echo LOCAL_GREETING_OBSERVED ;;
                connect) echo LOCAL_CONNECT_DELTA_OBSERVED ;;
+               tls) echo LOCAL_TLS_DELTA_OBSERVED ;;
                local_tuple) echo LOCAL_TUPLE_OBSERVED ;;
                socket) echo SOCKET_OBSERVED ;;
            esac ;;
@@ -351,6 +410,7 @@ run_socket_audit() {
         12) echo OUTBOUND_DELTA_AMBIGUOUS ;;
         13) echo OUTBOUND_TUPLE_UNCONFIRMED ;;
         14) echo OPEN_COUNT_AMBIGUOUS ;;
+        15) echo TLS_UNCONFIRMED ;;
         *) echo INCONCLUSIVE ;;
     esac
 }

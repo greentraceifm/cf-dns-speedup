@@ -1,10 +1,14 @@
 import base64
+import concurrent.futures
 import gzip
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -12,6 +16,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import cfip_tls_check as tls
 import cfip_path_shape as shape
 from test_cfip_qualification import ENV, NOW, SLOTS
 
@@ -93,6 +99,8 @@ class PathShape(unittest.TestCase):
         spec = json.loads((shape.DIAG.parents[1]/"config/dependencies.json").read_text("utf8"))["optional_socket_audit"]
         self.assertEqual(spec["source_sha256"], shape.DIAG_SOURCE)
         self.assertEqual(spec["artifact_sha256"], shape.DIAG_ARTIFACT)
+        self.assertEqual(spec["shell_sha256"], shape.SOCKET_AUDIT_SHA)
+        self.assertEqual(spec["tls_client_sha256"], shape.TLS_CHECK_SHA)
         self.assertIn(shape.DIAG_ARTIFACT, shape.SOCKET_AUDIT.read_text("ascii"))
         image = b"fixture"
         digest = shape.rotation.inv.digest(image)
@@ -203,6 +211,66 @@ class PathShape(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "protected window"):
                 shape.audit(PIN, observe_connect=True)
 
+    def test_tls_only_accepts_consistent_receipts_and_never_promotes(self):
+        reader = self.mocks["_read_bytes"]
+        image = b"test"
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
+            for mark, status in ((True, b"LOCAL_TLS_DELTA_OBSERVED"), (True, b"OPEN_COUNT_AMBIGUOUS"),
+                                 (True, b"OUTBOUND_DELTA_AMBIGUOUS"), (False, b"TLS_UNCONFIRMED"),
+                                 (True, b"OUTBOUND_TUPLE_UNCONFIRMED"),
+                                 (False, b"INGRESS_LOCK_UNAVAILABLE"), (False, b"HEALTH_WINDOW_UNAVAILABLE")):
+                raw = (b"TLS_CLIENT_VERIFIED " if mark else b"") + status + b"\n"
+                reader.side_effect = [b"SAME\n"+reply(FLAGS), image, raw]
+                report = shape.audit(PIN, observe_tls=True)
+                check = report["socket_capability"]
+                self.assertEqual(check["client_tls_verified"], mark)
+                self.assertFalse(check["peer_acceptance_verified"])
+                self.assertEqual(check["local_connect_delta"], status == b"LOCAL_TLS_DELTA_OBSERVED")
+                self.assertFalse(check["http_requested"] or check["request_binding_verified"] or
+                                 check["egress_verified"] or report["production_authorized"] or report["apply"])
+                payload = reader.call_args.kwargs["payload"]
+                self.assertTrue(payload.startswith(b"exec timeout "))
+                self.assertEqual(payload.count(b"3<&0"), 1)
+                self.assertIn(shape.rotation.inv.digest(payload), reader.call_args.args[0])
+            for raw in (b"LOCAL_TLS_DELTA_OBSERVED\n", b"TLS_CLIENT_VERIFIED TLS_UNCONFIRMED\n",
+                        b"TLS_HANDSHAKE_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n",
+                        b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"TLS_UNCONFIRMED\nextra\n"):
+                reader.side_effect = [raw]
+                with self.assertRaisesRegex(ValueError, "TLS receipt"):
+                    shape.socket_capability(SLOTS["auto"], CURRENT, image, tls=True)
+            with self.assertRaises(ValueError):
+                shape.audit(PIN, observe_tls=True, observe_connect=True)
+            reader.side_effect = [b"SAME\n"+reply(FLAGS), image]
+            with patch.object(shape.rotation.schedule, "protected_time", return_value=True), \
+                    self.assertRaisesRegex(ValueError, "protected window"):
+                shape.audit(PIN, observe_tls=True)
+
+    def test_program_drift_stops_before_transfer(self):
+        image = b"test"
+        for name in ("SOCKET_AUDIT_SHA", "TLS_CHECK_SHA"):
+            with patch.object(shape, name, "a"*64), \
+                    patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)), \
+                    self.assertRaisesRegex(ValueError, "unreviewed diagnostic"):
+                shape.socket_capability(SLOTS["auto"], CURRENT, image, tls=True)
+        self.mocks["_read_bytes"].assert_not_called()
+
+    def test_tls_cannot_claim_success_after_bad_terminal_response(self):
+        for trailing in (b"", b"RECORD 23 YQ==\n", b"LOCAL_CONNECT_DELTA_OBSERVED\n"):
+            with patch.object(tls, "handshake", return_value=True), self.assertRaises(ValueError):
+                tls.observe(io.BytesIO(b"TLS_READY\n"+trailing), io.BytesIO())
+        with patch.object(tls, "handshake", return_value=True):
+            self.assertEqual(tls.observe(io.BytesIO(b"TLS_READY\nTLS_UNCONFIRMED\n"), io.BytesIO()),
+                             b"TLS_UNCONFIRMED\n")
+
+    def test_tls_abort_rejects_lost_or_substituted_terminal_response(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        for bad in (b"", b"RECORD 23 !!\n", b"RECORD 25 YQ==\n", b"RECORD 23 YQ==\n"):
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            client = context.wrap_bio(incoming, outgoing, server_hostname=tls.HOST)
+            with patch.object(tls, "tls_client", return_value=(client, incoming, outgoing)):
+                with self.assertRaisesRegex(ValueError, "unconfirmed abort"):
+                    tls.observe(io.BytesIO(b"TLS_READY\n"+bad+b"LOCAL_TLS_DELTA_OBSERVED\n"), io.BytesIO())
+
     def test_shared_diagnostic_never_qualifies_or_exports_connections(self):
         header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
         for counts in (b"53 39 0\n51 37 2\n", b"0 0 0\n0 0 0\n"):
@@ -270,6 +338,106 @@ class PathShape(unittest.TestCase):
 
 
 class SocketAudit(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux pipe cleanup")
+    def test_tls_finish_requires_bounded_exit_and_clean_eof(self):
+        for command, error in (("exit 0", None), ("exit 1", ValueError),
+                               ("printf extra", ValueError), ("exec sleep 10", subprocess.TimeoutExpired)):
+            with subprocess.Popen(["sh", "-c", "echo done; "+command],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline(), b"done\n")
+                    if error:
+                        with self.assertRaises(error):
+                            tls.finish(proc, timeout=0.5)
+                    else:
+                        tls.finish(proc)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as pipe, os.fdopen(write_fd, "wb"), \
+                subprocess.Popen(["true"], stdin=subprocess.PIPE) as proc:
+            proc.stdout = pipe
+            with self.assertRaisesRegex(ValueError, "channel close"):
+                tls.finish(proc)
+
+    @unittest.skipUnless(sys.platform == "linux", "TLS fixture uses Linux process and socket identity")
+    def test_tls_same_socks_stream_validates_name_and_sends_no_http(self):
+        with tempfile.TemporaryDirectory() as work, socket.socket() as listener:
+            subprocess.run(["cc", "-Wall", "-Werror", "-O2", str(shape.DIAG), "-o", work+"/diag"],
+                           timeout=15, check=True)
+            cert, key = work+"/test.crt", work+"/test.key"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-keyout", key, "-out", cert, "-subj", "/CN=fixture.invalid",
+                            "-addext", "subjectAltName=DNS:"+tls.HOST], capture_output=True, timeout=10, check=True)
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(cert, key)
+            server.set_alpn_protocols(["http/1.1"])
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            port = listener.getsockname()[1]
+            code = shape.SOCKET_AUDIT.read_text("ascii").replace("1070", str(port)).replace("042E", f"{port:04X}")
+            digest = shape.rotation.inv.digest(Path(work, "diag").read_bytes())
+            code += f'\nwork="{work}" pid={os.getpid()} artifact={digest} generation=fixed mode=tls'
+            code += r"""
+identity() { echo fixed; }
+edge=020200C0:01BB
+open_counts() { if [[ -z ${final:-} ]]; then echo '10 12'; else echo "$counts"; fi; }
+owned_tcp() {
+    echo '3 7 010200C0:1111 020200C0:01BB 01'
+    if [[ -n ${baseline:-} && $trial != absent ]]; then echo '4 8 010200C0:2222 020200C0:01BB 01'; fi
+}
+check_edge_tuple() { [[ $trial != missing ]]; }
+rc=0
+check_ingress || rc=$?
+case $rc in
+    0) echo LOCAL_TLS_DELTA_OBSERVED ;;
+    12) echo OUTBOUND_DELTA_AMBIGUOUS ;;
+    13) echo OUTBOUND_TUPLE_UNCONFIRMED ;;
+    14) echo OPEN_COUNT_AMBIGUOUS ;;
+    15) echo TLS_UNCONFIRMED ;;
+    *) exit "$rc" ;;
+esac
+"""
+            for case, expected in (("ok", b"TLS_CLIENT_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n"),
+                                   ("extra", b"TLS_CLIENT_VERIFIED OPEN_COUNT_AMBIGUOUS\n"),
+                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_DELTA_AMBIGUOUS\n"),
+                                   ("missing", b"TLS_CLIENT_VERIFIED OUTBOUND_TUPLE_UNCONFIRMED\n"),
+                                   ("wrong_name", b"TLS_UNCONFIRMED\n"), ("truncated", b"TLS_UNCONFIRMED\n")):
+                counts = "12 12" if case == "extra" else "11 12"
+                name = "wrong.invalid" if case == "wrong_name" else tls.HOST
+                # Exercise the same sh -s to exec transition as the maintenance helper.
+                shell = f"exec timeout 12 /bin/bash -c {shlex.quote(code)} 3<&0 <<'CFIP_IMAGE'\nCFIP_IMAGE\n"
+                with self.subTest(case=case), patch.object(tls, "CA", cert), patch.object(tls, "HOST", name), \
+                        subprocess.Popen(["sh", "-s"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, env=dict(os.environ, counts=counts, trial=case)) as proc, \
+                        concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    proc.stdin.write(shell.encode())
+                    proc.stdin.flush()
+                    result = pool.submit(tls.observe, proc.stdout, proc.stdin)
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(5)
+                        self.assertEqual(peer.recv(3, socket.MSG_WAITALL), b"\x05\x01\x00")
+                        peer.sendall(b"\x05\x00")
+                        req = b"\x05\x01\x00\x03\x1egreentrace-speedtest.pages.dev\x01\xbb"
+                        self.assertEqual(peer.recv(len(req), socket.MSG_WAITALL), req)
+                        peer.sendall(bytes.fromhex("05 00 00 01 7f 00 00 01 04 2e"))
+                        if case == "truncated":
+                            self.assertTrue(peer.recv(4096))
+                            peer.sendall(b"\x16\x03\x03\x00\x20\x00")
+                            peer.shutdown(socket.SHUT_WR)
+                            self.assertEqual(peer.recv(1), b"")
+                        elif case == "wrong_name":
+                            with self.assertRaises((ssl.SSLError, ConnectionResetError)):
+                                server.wrap_socket(peer, server_side=True)
+                        else:
+                            with server.wrap_socket(peer, server_side=True) as channel:
+                                self.assertEqual(channel.recv(1), b"")
+                    self.assertEqual(result.result(timeout=5), expected)
+                    self.assertEqual(proc.wait(timeout=5), 0, proc.stderr.read())
+                    self.assertEqual(proc.stdout.read(), b"")
+
     def shell(self, program, data=""):
         bash = shutil.which("bash") if sys.platform == "linux" else r"C:\Program Files\Git\bin\bash.exe"
         return subprocess.run([bash, "-c", 'source "$1" || exit 1\nshift\n' + program,
@@ -417,13 +585,15 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                                             ("return 1", data, "INCONCLUSIVE\n"),
                                             ("kill -TERM $$", data, ""),
                                             ("return 0", b"altered", "")):
-                for mode in ("", " local_tuple", " ingress", " connect"):
+                for mode in ("", " local_tuple", " ingress", " connect", " tls"):
                     reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TUPLE_OBSERVED") if mode else expected
                     if mode == " ingress":
                         reply = expected.replace("SOCKET_OBSERVED", "LOCAL_GREETING_OBSERVED")
                     if mode == " connect":
                         reply = expected.replace("SOCKET_OBSERVED", "LOCAL_CONNECT_DELTA_OBSERVED")
-                    command = fixture + "lock_ingress() { return 0; }\n" + \
+                    if mode == " tls":
+                        reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TLS_DELTA_OBSERVED")
+                    command = fixture + "lock_ingress() { return 0; }\nhealth_window() { return 0; }\n" + \
                         f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d{mode}"
                     result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
                                             timeout=5, capture_output=True)
@@ -449,8 +619,24 @@ run_socket_audit {shape.DIAG_ARTIFACT} a b c d ingress
             for path in locks:
                 with path.open() as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    result = subprocess.run(["bash", "-c", program], timeout=3, capture_output=True)
-                    self.assertEqual((result.returncode, result.stdout), (0, b"INGRESS_LOCK_UNAVAILABLE\n"))
+                    for mode in ("ingress", "tls"):
+                        result = subprocess.run(["bash", "-c", program.rstrip().removesuffix("ingress")+mode],
+                                                timeout=3, capture_output=True)
+                        self.assertEqual((result.returncode, result.stdout), (0, b"INGRESS_LOCK_UNAVAILABLE\n"))
+            latest = Path(temp, "latest")
+            program = program.replace("/tmp/cfip-health/latest", str(latest)).rstrip().removesuffix("ingress")+"tls"
+            # Only the VM36 tmpfs assertion is simulated. The five locks are real.
+            program = "date() { echo 1800000000; }\nawk() { [[ ${!#} == /proc/mounts ]]; }\n"+program
+            frame = "schema=cfip.health.v1 epoch={} path=direct_head apply=false action=observe " \
+                    "auto=ok/1 auto1=ok/1 auto2=ok/1 auto3=ok/1 auto4=ok/1\n"
+            for sample, ready in (("", False), (frame.format(1800000000), True), (frame.format(1799999971), True),
+                                  (frame.format(1799999970), False), (frame.format(1800000001), False),
+                                  (frame.format(1800000000).replace("auto=ok/1", "auto=ok/2"), False),
+                                  (frame.format(1800000000).replace("observe", "check_monitor"), False)):
+                latest.write_text(sample, encoding="ascii")
+                result = subprocess.run(["bash", "-c", program], timeout=3, capture_output=True)
+                self.assertEqual((result.returncode, result.stdout), (5, b"") if ready else
+                                 (0, b"HEALTH_WINDOW_UNAVAILABLE\n"), result.stderr)
             held = source + '\nlock_ingress\nfor file in "$@"; do flock -n "$file" true && exit 1; done\nexit 0'
             subprocess.run(["bash", "-c", held, "test", *locks], check=True, timeout=3)
             for path in locks:

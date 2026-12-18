@@ -2,6 +2,12 @@
 
 CFIP-20261219-007 的只读复测回放先核对完整跨日复测是否有可用时点。排除保护期、校准时点、库存截止前不足 350 秒或仅剩 350 秒的窗口，并保留当日后续校准预算。次日只核对时点，不预支额度。若同一候选无法安排完整复测，当前仍有续测窗口和预算，可规划一次两段试验。`renewal_only` 表示已规划试验但跨日验证仍缺失。已有 `inventory_deadline` 的记录保留原原因。每次回放按当前快照估计，未来任务竞争仍会影响排期。
 
+008 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-tls` 单独运行一次，沿用 006 的五锁、时间保护、固定地址与清理要求。维护机需要 Python 3.10 及以上、TLS 1.3、ALPN 和 Ubuntu CA 包，VM36 需有 `hexdump`。仅在内存中核验握手，不记录握手数据，不发 HTTP，不加入定时任务。
+
+驱动先校验 Shell 和 TLS 客户端的固定摘要，再绑定当次传输摘要。取得五把锁后检查 VM36 本机最近一次五槽健康记录。仅当五槽首次检查均正常且记录年龄在 0 至 29 秒内才进入临时准备阶段。远端执行上限为 20 秒。遇 `INGRESS_LOCK_UNAVAILABLE` 或 `HEALTH_WINDOW_UNAVAILABLE` 即跳过。通道退出等待上限为 5 秒，必须确认无额外输出且已到文件末尾。
+
+`client_tls_verified` 仅表示客户端在原回环连接上完成 TLS 验证。`peer_acceptance_verified` 始终为假。`TLS_UNCONFIRMED` 无法核实握手。`OPEN_COUNT_AMBIGUOUS` 表示全机打开计数偏离预期。`LOCAL_TLS_DELTA_OBSERVED` 也不能确认外层请求归属或出口。异常时复核两端临时目录及五槽，禁止用另一次运行补证。回退时停用该参数，必要时将驱动与 Shell 一起恢复至 007。
+
 CFIP-20261219-006 的 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --observe-connect` 仅用于单次诊断。先核对环境、五槽及原有任务时间保护。沿用入口检查的五把锁及临时目录清理。请求限于现役回环 SOCKS 和项目固定下载域名的 443 端口，发出一次 CONNECT 后不发送内层 TLS 或 HTTP。不得作为自动重试或其他目标的通用入口。
 
 `LOCAL_CONNECT_DELTA_OBSERVED` 表示本机观测到与预期相符的连接变化。`PRECONNECT_UNSTABLE` 在请求目标前停止，`CONNECT_UNCONFIRMED` 表示回复或入口计数不符，`OUTBOUND_DELTA_AMBIGUOUS` 表示进程连接变化不唯一或无法复核，`OUTBOUND_TUPLE_UNCONFIRMED` 表示内核身份、标记或跟踪信息不完整，`OPEN_COUNT_AMBIGUOUS` 表示存在未解释的打开计数。全部结果对资格贡献为零。回退时停用该选项并一起恢复 005 版客户端与诊断脚本。
