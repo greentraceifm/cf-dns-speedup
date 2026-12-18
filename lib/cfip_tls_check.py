@@ -88,6 +88,11 @@ def observe(reader: BinaryIO, writer: BinaryIO) -> bytes:
     if result == b"TLS_UNCONFIRMED\n":
         return result
     if result not in (b"LOCAL_TLS_DELTA_OBSERVED\n", b"OUTBOUND_DELTA_AMBIGUOUS\n",
+                      b"OUTBOUND_TRANSITION\n", b"OUTBOUND_SAME_PEER_CONFLICT\n",
+                      b"OUTBOUND_IDENTITY_REUSED\n", b"OUTBOUND_BASELINE_LOST\n",
+                      b"OUTBOUND_OTHER_ADDED\n", b"OUTBOUND_NO_NEW_EDGE\n",
+                      b"OUTBOUND_POST_UNREADABLE\n", b"OUTBOUND_FINAL_UNREADABLE\n",
+                      b"OUTBOUND_FINAL_CHANGED\n",
                       b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n"):
         raise ValueError("unexpected result")
     # No authenticated server response to our Finished was read.

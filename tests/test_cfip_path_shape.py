@@ -21,6 +21,12 @@ import cfip_tls_check as tls
 import cfip_path_shape as shape
 from test_cfip_qualification import ENV, NOW, SLOTS
 
+DELTA_ERRORS = (
+    "OUTBOUND_TRANSITION", "OUTBOUND_SAME_PEER_CONFLICT", "OUTBOUND_IDENTITY_REUSED",
+    "OUTBOUND_BASELINE_LOST", "OUTBOUND_OTHER_ADDED", "OUTBOUND_NO_NEW_EDGE",
+    "OUTBOUND_POST_UNREADABLE", "OUTBOUND_FINAL_UNREADABLE", "OUTBOUND_FINAL_CHANGED",
+)
+
 CURRENT = dict(ENV, executor=shape.EXECUTOR)
 PIN = shape.review.fingerprint(CURRENT)
 FLAGS = dict.fromkeys(sorted(shape.FLAGS), True)
@@ -227,10 +233,14 @@ class PathShape(unittest.TestCase):
         image = b"test"
         with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
             for mark, status in ((True, b"LOCAL_TLS_DELTA_OBSERVED"), (True, b"OPEN_COUNT_AMBIGUOUS"),
+                                 *((True, name.encode("ascii")) for name in DELTA_ERRORS),
                                  (True, b"OUTBOUND_DELTA_AMBIGUOUS"), (False, b"TLS_UNCONFIRMED"),
                                  (True, b"OUTBOUND_TUPLE_UNCONFIRMED"), (False, b"TLS_CODEC_UNAVAILABLE"),
                                  (False, b"INGRESS_LOCK_UNAVAILABLE"), (False, b"HEALTH_WINDOW_UNAVAILABLE")):
                 raw = (b"TLS_CLIENT_VERIFIED " if mark else b"") + status + b"\n"
+                if mark:
+                    with patch.object(tls, "handshake", return_value=True):
+                        self.assertEqual(tls.observe(io.BytesIO(b"TLS_READY\n"+status+b"\n"), io.BytesIO()), raw)
                 reader.side_effect = [b"SAME\n"+reply(FLAGS), image, raw]
                 report = shape.audit(PIN, observe_tls=True)
                 check = report["socket_capability"]
@@ -250,6 +260,8 @@ class PathShape(unittest.TestCase):
                 self.assertEqual(payload.count(b"3<&0"), 1)
                 self.assertIn(shape.rotation.inv.digest(payload), reader.call_args.args[0])
             for raw in (b"LOCAL_TLS_DELTA_OBSERVED\n", b"TLS_CLIENT_VERIFIED TLS_UNCONFIRMED\n",
+                        *((name+"\n").encode("ascii") for name in DELTA_ERRORS),
+                        b"TLS_CLIENT_VERIFIED OUTBOUND_UNKNOWN\n",
                         b"TLS_CLIENT_VERIFIED TLS_CODEC_UNAVAILABLE\n",
                         b"TLS_HANDSHAKE_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n",
                         b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"TLS_UNCONFIRMED\nextra\n"):
@@ -315,7 +327,7 @@ class PathShape(unittest.TestCase):
         self.mocks["_read_bytes"].assert_not_called()
 
     def test_tls_cannot_claim_success_after_bad_terminal_response(self):
-        for trailing in (b"", b"RECORD 23 YQ==\n", b"LOCAL_CONNECT_DELTA_OBSERVED\n"):
+        for trailing in (b"", b"RECORD 23 YQ==\n", b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"OUTBOUND_UNKNOWN\n"):
             with patch.object(tls, "handshake", return_value=True), self.assertRaises(ValueError):
                 tls.observe(io.BytesIO(b"TLS_READY\n"+trailing), io.BytesIO())
         with patch.object(tls, "handshake", return_value=True):
@@ -462,18 +474,11 @@ owned_tcp() {
 check_edge_tuple() { [[ $trial != missing ]]; }
 rc=0
 check_ingress || rc=$?
-case $rc in
-    0) echo LOCAL_TLS_DELTA_OBSERVED ;;
-    12) echo OUTBOUND_DELTA_AMBIGUOUS ;;
-    13) echo OUTBOUND_TUPLE_UNCONFIRMED ;;
-    14) echo OPEN_COUNT_AMBIGUOUS ;;
-    15) echo TLS_UNCONFIRMED ;;
-    *) exit "$rc" ;;
-esac
+socket_receipt "$mode" "$rc"
 """
             for case, expected in (("ok", b"TLS_CLIENT_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n"),
                                    ("extra", b"TLS_CLIENT_VERIFIED OPEN_COUNT_AMBIGUOUS\n"),
-                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_DELTA_AMBIGUOUS\n"),
+                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_NO_NEW_EDGE\n"),
                                    ("missing", b"TLS_CLIENT_VERIFIED OUTBOUND_TUPLE_UNCONFIRMED\n"),
                                    ("wrong_name", b"TLS_UNCONFIRMED\n"), ("truncated", b"TLS_UNCONFIRMED\n")):
                 counts = "12 12" if case == "extra" else "11 12"
@@ -519,6 +524,17 @@ esac
         return subprocess.run([bash, "-c", 'source "$1" || exit 1\nshift\n' + program,
                                "socket-test", shape.SOCKET_AUDIT.as_posix()],
                               text=isinstance(data, str), input=data, timeout=10, capture_output=True)
+
+    def test_codec_self_check_does_not_write_to_open_client(self):
+        result = self.shell(r"""
+exec 37>&1
+client=37 tls_sent=0
+tls_codec_check
+[[ $tls_sent == 0 ]]
+tls_flight YWFhYWFh "$client" >/dev/null
+[[ $tls_sent == 6 ]]
+""")
+        self.assertEqual((result.returncode, result.stdout), (0, "aaaaaa"), result.stderr)
 
     def test_tls_flight_bounds_before_writing(self):
         program = r"""
@@ -600,6 +616,56 @@ run_socket_audit """ + shape.DIAG_ARTIFACT + " a b c d tls")
             self.assertNotEqual(check(previous+"\n"+other).returncode, 0)
         for bad in (previous, new, "", previous+"\n"+previous+"\n"+new):
             self.assertNotEqual(check(bad).returncode, 0)
+
+    def test_tls_outbound_refusals_emit_one_reason_and_no_rows(self):
+        program = r"""
+edge=020200C0:01BB
+previous='3 7 010200C0:1111 020200C0:01BB 01'
+new='4 8 010200C0:2222 020200C0:01BB 01'
+other='5 9 010200C0:3333 020200C0:01BB 01'
+open_counts() { echo '10 12'; }
+ingress_frame() { return 0; }
+tls_handshake() { return 0; }
+timeout() { printf '\x05\x00\x00\x01\x7f\x00\x00\x01\x04\x2e'; }
+sleep() { return 0; }
+check_edge_tuple() { [[ $1 == '4 8 010200C0 2222' ]]; }
+owned_tcp() {
+    if [[ -z ${baseline:-} ]]; then echo "$previous"; return; fi
+    case $trial in
+        transition) echo "$previous"; return 20 ;;
+        conflict) printf '%s\n' "$previous" "$new" "$other" ;;
+        reused) echo "${new/4 8/3 8}" ;;
+        lost) echo "$new" ;;
+        unexpected) printf '%s\n' "$previous" "$new" "${other/020200C0/030200C0}" ;;
+        absent) echo "$previous" ;;
+        post) return 124 ;;
+        final) if [[ -n ${selected:-} ]]; then return 1; fi; printf '%s\n' "$previous" "$new" ;;
+        changed) if [[ -n ${selected:-} ]]; then printf '%s\n' "$previous" "$other"; return; fi
+                 printf '%s\n' "$previous" "$new" ;;
+        malformed) printf '%s\n' "$previous" "$new" "$new" ;;
+    esac
+}
+exec 37<>/dev/null
+client=37
+for mode in tls connect; do
+    for trial in transition conflict reused lost unexpected absent post final changed malformed; do
+        rc=0
+        check_connect || rc=$?
+        socket_receipt "$mode" "$rc"
+    done
+done
+mode=tls
+one_new_edge() {
+    echo '4 8 010200C0 2222'
+    [[ -z ${selected:-} ]] || return 99
+}
+rc=0
+check_connect || rc=$?
+socket_receipt "$mode" "$rc"
+"""
+        result = self.shell(program)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [*DELTA_ERRORS, *(["OUTBOUND_DELTA_AMBIGUOUS"] * 12)])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux local SOCKS fixture")
     def test_connect_exact_target_no_payload_and_unobserved_dials(self):

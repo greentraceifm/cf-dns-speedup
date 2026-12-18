@@ -217,11 +217,12 @@ owned_tcp() {
       tables && $1~/^[0-9]+:$/ {
         if(NF<10 || $10!~/^[0-9]+$/){bad=1;next}
         if($10==0 || !($10 in owner))next
-        if(copies[$10]!=1 || ($4!="01" && $4!="0A"))bad=1
+        if(copies[$10]!=1)bad=1
+        if($4!="01" && $4!="0A")transition=1
         if($10==inbound && $4=="01")found++
         print owner[$10],$10,$2,$3,$4
       }
-      END{exit (bad || tables!=2 || found!=1)}
+      END{if(bad || tables!=2 || found!=1)exit 1; if(transition)exit 20}
 AWK
 }
 
@@ -232,11 +233,45 @@ one_new_edge() {
       !phase {if(old[$0]++ || ids[$2]++ || fd[$1]++)bad=1;left++;next}
       $0 in old {if(--old[$0]!=0)bad=1;left--;next}
       {
-        if($2 in ids || $1 in fd || $4!=edge || $5!="01" ||
-           length($3)!=13 || $3!~/^[A-F0-9]+:[A-F0-9]+$/ || substr($3,9,1)!=":")bad=1
-        added++;row=$1" "$2" "substr($3,1,8)" "substr($3,10)
+        if(new_ids[$2]++ || new_fd[$1]++)bad=1
+        if($2 in ids || $1 in fd)reused=1
+        if($4!=edge || $5!="01")other=1
+        else {
+          if(length($3)!=13 || $3!~/^[A-F0-9]+:[A-F0-9]+$/ || substr($3,9,1)!=":")bad=1
+          added++;row=$1" "$2" "substr($3,1,8)" "substr($3,10)
+        }
       }
-      END{if(bad || phase!=1 || left || added!=1)exit 1; print row}'
+      END{
+        if(bad || phase!=1)exit 1
+        if(added>1)exit 21
+        if(reused)exit 22
+        if(left)exit 23
+        if(other)exit 24
+        if(added!=1)exit 25
+        print row
+      }'
+}
+
+# Keep failed snapshots local. Only the TLS diagnostic has detailed receipts.
+edge_snapshot() {
+    local rows result rc
+    rows=$(owned_tcp) || {
+        rc=$?
+        [[ $mode == tls ]] || return 12
+        if (( rc == 20 )); then return 20; fi
+        if [[ $2 == post ]]; then return 26; fi
+        return 27
+    }
+    result=$(one_new_edge "$1" "$rows") || {
+        rc=$?
+        [[ $mode == tls ]] || return 12
+        case $rc in
+            21|22|23|24|25) return "$rc" ;;
+            *) return 12 ;;
+        esac
+    }
+    [[ -n $result ]] || return 12
+    printf '%s\n' "$result" || return 12
 }
 
 check_edge_tuple() (
@@ -303,7 +338,7 @@ tls_handshake() {
 }
 
 check_connect() {
-    local start a p baseline post selected final answer finish
+    local start a p baseline selected final answer finish
     start=$(open_counts) || return 10
     read -r a p <<<"$start"
     baseline=$(owned_tcp) || return 10
@@ -316,12 +351,14 @@ check_connect() {
     sleep 1 || return 11
     ingress_frame 40 12 || return 11
     if [[ $mode == tls ]]; then tls_handshake || return 15; fi
-    post=$(owned_tcp) || return 12
-    selected=$(one_new_edge "$baseline" "$post") || return 12
+    selected=$(edge_snapshot "$baseline" post) || return $?
     check_edge_tuple "$selected" || return 13
     if [[ $mode == connect ]]; then ingress_frame 40 12 || return 11; fi
-    final=$(owned_tcp) || return 12
-    [[ $(one_new_edge "$baseline" "$final") == "$selected" ]] || return 12
+    final=$(edge_snapshot "$baseline" final) || return $?
+    if [[ $final != "$selected" ]]; then
+        [[ $mode == tls ]] || return 12
+        return 28
+    fi
     finish=$(open_counts) || return 14
     [[ $finish == "$((a+1)) $p" ]] || return 14
 }
@@ -437,8 +474,12 @@ run_socket_audit() {
     audit_socket "$1" "$2" "$3" "$4" || rc=$?
     cleanup_socket_audit || exit 1
     trap - EXIT HUP INT TERM
-    case $rc in
-        0) case $mode in
+    socket_receipt "$mode" "$rc"
+}
+
+socket_receipt() {
+    case $2 in
+        0) case $1 in
                ingress) echo LOCAL_GREETING_OBSERVED ;;
                connect) echo LOCAL_CONNECT_DELTA_OBSERVED ;;
                tls) echo LOCAL_TLS_DELTA_OBSERVED ;;
@@ -453,6 +494,15 @@ run_socket_audit() {
         13) echo OUTBOUND_TUPLE_UNCONFIRMED ;;
         14) echo OPEN_COUNT_AMBIGUOUS ;;
         15) echo TLS_UNCONFIRMED ;;
+        20) echo OUTBOUND_TRANSITION ;;
+        21) echo OUTBOUND_SAME_PEER_CONFLICT ;;
+        22) echo OUTBOUND_IDENTITY_REUSED ;;
+        23) echo OUTBOUND_BASELINE_LOST ;;
+        24) echo OUTBOUND_OTHER_ADDED ;;
+        25) echo OUTBOUND_NO_NEW_EDGE ;;
+        26) echo OUTBOUND_POST_UNREADABLE ;;
+        27) echo OUTBOUND_FINAL_UNREADABLE ;;
+        28) echo OUTBOUND_FINAL_CHANGED ;;
         *) echo INCONCLUSIVE ;;
     esac
 }
