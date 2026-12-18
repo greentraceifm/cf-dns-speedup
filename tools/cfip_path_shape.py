@@ -20,6 +20,27 @@ DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d
 EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
 FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_options",
          "transport", "fixed_address", "restricted"}
+RECEIVER_FLAGS = {"workers_suffix", "pages_suffix", "same_sni", "same_dial_name", "same_download_host"}
+# Only suffix and equality checks leave VM36. A hostname cannot attest a deployment.
+RECEIVER_FILTER = r"""
+def cfip_receiver($download):
+  def hostname:
+    ascii_downcase | rtrimstr(".") |
+    if length <= 253 and (split(".") | length >= 2 and
+       all(.[];test("\\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\z")))
+    then . else error("invalid name") end;
+  .outbounds[0] as $out |
+  $out.streamSettings as $s |
+  if ($s.wsSettings.headers != null and
+      ($s.wsSettings.headers | type != "object" or any(keys[]; ascii_downcase == "host")))
+  then error("ambiguous host") else . end |
+  ($s.wsSettings.host | hostname) as $host |
+  {workers_suffix:($host | endswith(".workers.dev")),
+   pages_suffix:($host | endswith(".pages.dev")),
+   same_sni:($host == ($s.tlsSettings.serverName | hostname)),
+   same_dial_name:($host == ($out.settings.address | hostname)),
+   same_download_host:($host == ($download | hostname))};
+"""
 # These are differences in the pinned rehearsal script, not live traffic observations.
 LEGACY_GAPS = ["dialer_proxy", "sniffing", "policy", "env", "version"]
 # PassWall 26.12.13-1, upstream tag e4b4564e867e170708c122ab21481b4966401afd.
@@ -142,22 +163,26 @@ printf '%s\n' "$hashes" "$start" "$frames" "$finish"
                 egress_verified=False, production_samples=0, **details)
 
 
-def inspect_profile(source: str, profile: str, active: str) -> dict:
-    if not review.q.HASH.fullmatch(profile) or str(rotation.source.project_ip(active)) != active:
-        raise ValueError("identity")
-    # Only the final booleans may leave jq. There is no executable profile,
-    # password, network request, listener or temporary file on the router.
-    program = source + """
+def profile_filter(source: str, *, receiver: bool) -> str:
+    """Only the final booleans may leave jq."""
+    return source + (RECEIVER_FILTER if receiver else "") + """
       if length != 1 then error("profile count") else .[0] end |
       if (.inbounds | length) != 3 or
          [.outbounds[].protocol] != ["vmess","freedom","blackhole"] or
          .outbounds[0].settings.address != "auto.greentraceifm.top" or
          .outbounds[0].settings.port != 443
       then error("layout") else . end |
-      cfip_shape({source:1070,port:19170,target_port:443,
-                  host:"greentrace-speedtest.pages.dev",ip:$ip,account:{}}) |
+      {source:1070,port:19170,target_port:443,
+       host:"greentrace-speedtest.pages.dev",ip:$ip,account:{}} as $spec |
+      cfip_shape($spec)""" + (" + cfip_receiver($spec.host)" if receiver else "") + """ |
       if all(.[];type=="boolean") then . else error("redaction") end
     """
+
+
+def inspect_profile(source: str, profile: str, active: str, *, receiver: bool = False) -> dict:
+    if not review.q.HASH.fullmatch(profile) or str(rotation.source.project_ip(active)) != active:
+        raise ValueError("identity")
+    program = profile_filter(source, receiver=receiver)
     payload = f"""set -eu
 export LC_ALL=C
 config=/tmp/etc/passwall/acl/default/global.json
@@ -196,10 +221,20 @@ printf '%s\\n' "$flags"
             or not raw.endswith(b"\n")):
         raise ValueError("framing")
     flags = json.loads(raw)
-    if (not isinstance(flags, dict) or flags.keys() != FLAGS or any(v is not True for v in flags.values())
+    expected = FLAGS | RECEIVER_FLAGS if receiver else FLAGS
+    if (not isinstance(flags, dict) or flags.keys() != expected or any(flags[k] is not True for k in FLAGS)
+            or any(type(v) is not bool for v in flags.values())
             or raw != json.dumps(flags, separators=(",", ":")).encode("ascii") + b"\n"):
         raise ValueError("profile mismatch")
-    return dict(projection=flags, marked_vs_unmarked_lookup=route.decode("ascii"))
+    result = dict(projection={k: flags[k] for k in FLAGS}, marked_vs_unmarked_lookup=route.decode("ascii"))
+    if receiver:
+        hints = {k: flags[k] for k in RECEIVER_FLAGS}
+        if (hints["workers_suffix"] and hints["pages_suffix"]
+                or hints["same_download_host"] and not hints["pages_suffix"]
+                or hints["same_dial_name"] and (hints["workers_suffix"] or hints["pages_suffix"])):
+            raise ValueError("receiver")
+        result["receiver"] = dict(**hints, deployment_verified=False, request_binding_verified=False)
+    return result
 
 
 def diag_artifact() -> bytes:
@@ -244,7 +279,7 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
 
 
 def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
-          observe_socket: bool = False, observe_local_tuple: bool = False) -> dict:
+          observe_socket: bool = False, observe_local_tuple: bool = False, receiver: bool = False) -> dict:
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
     _, stamp, slots = rotation.preflight()
@@ -253,7 +288,7 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
             or review.fingerprint(current) != pin):
         raise ValueError("environment")
     source = FILTER.read_text("ascii")
-    comparison = inspect_profile(source, current["profile"], slots["auto"])
+    comparison = inspect_profile(source, current["profile"], slots["auto"], receiver=receiver)
     if observe_shared or observe_accounting:
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
     if observe_socket or observe_local_tuple:
@@ -281,6 +316,8 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--environment-pin", required=True)
+    parser.add_argument("--receiver", action="store_true",
+                        help="Classify the configured WebSocket host without returning any names")
     parser.add_argument("--observe-shared", action="store_true",
                         help="Check pinned PassWall files and count ambient TCP opens without any test traffic")
     parser.add_argument("--observe-accounting", action="store_true",
@@ -291,7 +328,7 @@ if __name__ == "__main__":
                         help="Bracket two VM36 reverse-tuple checks with the same pinned socket observation")
     args = parser.parse_args()
     try:
-        result = audit(args.environment_pin, observe_shared=args.observe_shared,
+        result = audit(args.environment_pin, receiver=args.receiver, observe_shared=args.observe_shared,
                        observe_accounting=args.observe_accounting, observe_socket=args.observe_socket,
                        observe_local_tuple=args.observe_local_tuple)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):

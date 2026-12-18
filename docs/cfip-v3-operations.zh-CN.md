@@ -2,6 +2,10 @@
 
 ## V3.4 只读路径复核
 
+051 可选执行 `python -B tools/cfip_path_shape.py --environment-pin ENV_SHA256 --receiver`。沿用已核准环境，前后核对配置、进程和五槽。仅在 VM36 内比较 WebSocket Host 的默认域后缀、它与 TLS SNI、拨号域名及测速对象主机名是否相同。重复 Host 来源、格式异常、字段多余或环境变化须停止。结果为布尔值，禁止记录主机名、路径、标识符、密钥或代理配置。检查不发起测速，仍包含原有业务状态和 DNS 只读查询。省略该参数即可回退。
+
+两项后缀均为假时，需在管理端核对自定义域、路由与当前生产部署。即使后缀匹配，也不能确认项目所有权、生产版本、实际拨号 IP 或下载归属。保留 `deployment_verified=false` 与 `request_binding_verified=false`。此项不会更改轮测、资格或接管。
+
 050 起仅完整的 `LOCAL_TUPLE_OBSERVED` 回执返回 `local_reverse_tuple_matched=true`。其他情形返回 `null`，用 `status` 区分未检查、证据不足或套接字标记异常。049 及以前的 `false` 也不能作为地址不符的依据。
 
 两份 Linux 日志分别核对直连和网桥的 `socks_stage`，各须同时出现 `caller_verified=1 accept_only=1 new_edge=1 peer_matches=1 swapped_callers_rejected=2`。它与 `ambient_marked_veth` 共用一次请求，不能重复计数。另检查并发拒绝、错误设备与端口、背景流、清理回执及生产配对零增量。回退时同步恢复 049 的断网实验、核验模块、测试及诊断读取逻辑。

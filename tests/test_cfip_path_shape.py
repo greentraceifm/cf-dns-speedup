@@ -51,6 +51,26 @@ class PathShape(unittest.TestCase):
         with self.assertRaises(ValueError):
             shape.audit(PIN)
 
+    def test_receiver_flags_are_optional_redacted_and_never_authoritative(self):
+        reader = self.mocks["_read_bytes"]
+        base = dict(FLAGS, **dict.fromkeys(shape.RECEIVER_FLAGS, False))
+        for suffix in ("workers_suffix", "pages_suffix", "same_sni", "same_dial_name"):
+            reader.return_value = b"SAME\n" + reply(dict(base, **{suffix: True}))
+            report = shape.audit(PIN, receiver=True)
+            self.assertEqual(report["projection"], FLAGS)
+            self.assertTrue(report["receiver"][suffix])
+            self.assertFalse(report["receiver"]["deployment_verified"] or
+                             report["receiver"]["request_binding_verified"] or
+                             report["production_samples"] or report["apply"])
+            with self.assertRaises(ValueError):
+                shape.audit(PIN)
+        for flags in (FLAGS, dict(base, same_sni=1), dict(base, peer="unwanted"),
+                      dict(base, pages_suffix=True, workers_suffix=True),
+                      dict(base, same_download_host=True), dict(base, workers_suffix=True, same_dial_name=True)):
+            reader.return_value = b"SAME\n" + reply(flags)
+            with self.assertRaises(ValueError):
+                shape.audit(PIN, receiver=True)
+
     def test_drift(self):
         with self.assertRaises(ValueError):
             shape.audit("e"*64)
@@ -327,6 +347,31 @@ class NativeFilter(unittest.TestCase):
         spec = '{source:1070,port:19170,target_port:443,host:"test.invalid",ip:"192.0.2.2",account:{}}'
         return subprocess.run(["jq", "-ce", source + mutation + " | cfip_shape(" + spec + ")"],
                               input=json.dumps(self.base), text=True, capture_output=True, timeout=5)
+
+    def test_receiver_projection_on_native_jq(self):
+        def classify(host, headers=None):
+            ws = dict(host=host, path="/private", headers=headers)
+            self.base["outbounds"][0]["streamSettings"]["wsSettings"] = ws
+            program = shape.profile_filter(shape.FILTER.read_text("ascii"), receiver=True)
+            return subprocess.run(["jq", "-ces", "--arg", "ip", "192.0.2.2", program],
+                                  input=json.dumps(self.base), text=True, capture_output=True, timeout=5)
+
+        self.base["inbounds"] += [dict(port=1080), dict(port=1081)]
+        self.base["outbounds"] += [dict(protocol="freedom"), dict(protocol="blackhole")]
+        self.base["outbounds"][0]["settings"]["address"] = "auto.greentraceifm.top"
+        for host, true_keys in (("Example.Workers.Dev.", {"workers_suffix"}),
+                                ("demo.pages.dev", {"pages_suffix"}),
+                                ("greentrace-speedtest.pages.dev", {"pages_suffix", "same_download_host"}),
+                                ("a.pages.dev.invalid", set()), ("server.invalid", {"same_sni"})):
+            result = classify(host)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), dict(FLAGS, **{
+                k: k in true_keys for k in shape.RECEIVER_FLAGS}))
+        for host, headers in (("ws.invalid", {"hOST": "other.invalid"}), ("bad..pages.dev", None),
+                              ("host.pages.dev/path", None), ("ws.invalid\n", None)):
+            result = classify(host, headers)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
 
     def test_native_shape_and_unsupported_variants(self):
         result = self.project()
