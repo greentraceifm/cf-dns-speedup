@@ -257,7 +257,7 @@ check_edge_tuple() (
 # FD 3 is reserved for the fixed Python TLS client, never a shell command.
 # Only its ClientHello and final handshake flight enter the SOCKS connection.
 tls_flight() {
-    local data=$1 size canonical
+    local data=$1 destination=$2 size canonical
     # VM36 rejects ERE repetition bounds above 255, even for small inputs.
     (( ${#data} >= 8 && ${#data} <= 2732 && ${#data} % 4 == 0 )) || return 1
     [[ $data =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || return 1
@@ -265,21 +265,21 @@ tls_flight() {
     (( size > 5 && size <= 2048 )) || return 1
     canonical=$(printf '%s' "$data" | base64 -d | base64 | tr -d '\n') || return 1
     [[ $data == "$canonical" ]] || return 1
-    printf '%s' "$data" | base64 -d >&"$client" || return 1
+    printf '%s' "$data" | base64 -d >&"$destination" || return 1
     tls_sent=$((tls_sent + size))
 }
 
-tls_codec_check() (
-    local client=1 tls_sent=0 data
+tls_codec_check() {
+    local tls_sent=0 data
     data=$(printf '%02048d' 0 | base64 | tr -d '\n') || return 1
-    tls_flight "$data" >/dev/null && (( tls_sent == 2048 ))
-)
+    tls_flight "$data" 1 >/dev/null && (( tls_sent == 2048 ))
+}
 
 tls_handshake() {
     local tls_sent=40 tls_received=12 header kind major minor hi lo len data line n
     printf 'TLS_READY\n'
     IFS= read -r -t 3 -n 2800 line <&3 || return 1
-    [[ $line == 'HELLO '* ]] && tls_flight "${line#HELLO }" || return 1
+    [[ $line == 'HELLO '* ]] && tls_flight "${line#HELLO }" "$client" || return 1
     for ((n=0; n<12; n++)); do
         header=$(timeout 4 dd bs=1 count=5 <&"$client" 2>/dev/null | hexdump -v -e '1/1 "%u "') || return 1
         read -r kind major minor hi lo <<<"$header"
@@ -292,7 +292,7 @@ tls_handshake() {
         printf 'RECORD %s %s\n' "$kind" "$data"
         IFS= read -r -t 3 -n 2800 line <&3 || return 1
         if [[ $line == 'FINISH '* ]]; then
-            tls_flight "${line#FINISH }" || return 1
+            tls_flight "${line#FINISH }" "$client" || return 1
             sleep 1 || return 1
             ingress_frame "$tls_sent" "$tls_received" tls || return 1
             return 0

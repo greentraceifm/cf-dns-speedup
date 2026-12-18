@@ -522,10 +522,12 @@ esac
 
     def test_tls_flight_bounds_before_writing(self):
         program = r"""
+client=37 tls_sent=42
 tls_codec_check || exit 2
-client=1 tls_sent=0
+[[ $client == 37 && $tls_sent == 42 ]] || exit 4
+tls_sent=0
 while IFS= read -r data; do
-    tls_flight "$data" || exit 3
+    tls_flight "$data" 1 || exit 3
 done
 printf '\n%s\n' "$tls_sent"
 """
