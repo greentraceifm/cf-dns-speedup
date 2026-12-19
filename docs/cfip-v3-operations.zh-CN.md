@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261219-037：`python -B tools/cfip_dispatch_evidence.py --joint-pin ENV_SHA256 --since FIRST_TICK --windows-power` 仅在本地按 Windows 实际计划时点读取两套预测。两份分别核对旧调度模块和严格组合模块摘要、执行器、环境、输入和预算。同输入却出现不同 Windows 选择时拒绝。区别 `version_drift`、`missing_projection`、`different_inputs` 和 `no_common_task`，保留各自未选原因。只有两套都选同一任务，才核对同一份调用、意图、终态及回执。时点和字节仅统计一次，分开报告候选与校准。没有预测不等于没有执行，没有调用不等于测速失败。不替换现有任务。
+
 CFIP-20261219-033：`strict_shared` 仅用于独立对账。用 `python -B tools/cfip_dispatch_audit.py --strict-shared --record --environment-pin ENV_SHA256` 在当前批准环境中核对下一半小时预测，不自动采信指纹。只在 Windows 共同窗口选任务，校准窗只取单对校准，候选窗按续测、初测排序。独立保留侧车预算、保护时段、冷却和忙时限制，不复制 Windows 选择。旧 `shared_only` 保持续测优先供比较。合成连续续测压力下，旧策略校准 0 次，新策略 7 次、续测 6 次，共 520 MiB；未选的紧急任务不能假定已续期。不可据此迁移。
 
 两端运行相同计划模块，只在本机私有 `dispatch-strict-shared` 留存不可覆盖的预测，不写入旧目录。复核五槽、环境、预算、库存、执行历史和截止时点；不授予下载或写入权限。`python -B tools/cfip_dispatch_audit.py --strict-shared` 仅看本地预测及回执，`receipt_only` 不代表已确认执行。用 `python -B tools/cfip_dispatch_evidence.py --strict-shared` 关联窗口调用、终态及回执；缺少调用记录不得计入。`both_idle` 不计共同执行。截止时间沿用 Windows 原计划，之后只查历史。回退停用新参数，保留原始私有预测和现有任务。

@@ -79,14 +79,50 @@ def coverage(row: dict, tick: int, now: int, windows: list[tuple[float, float]])
     return row["status"]
 
 
+def joint_choice(old: dict | None, strict: dict | None, pin: str) -> str:
+    """Compare validated forecasts only against their own planner version."""
+    code = Path(audit.schedule.__file__).read_bytes()
+    policy = Path(audit.dynamic.replay.__file__).read_bytes()
+    executor = audit.rotation.executor_digest()
+    for projection, module in ((old, code), (strict, code+b"\0"+policy)):
+        if projection and (projection["environment"] != pin or projection["executor"] != executor
+                           or projection["planner"] != audit.inv.digest(module)):
+            return "version_drift"
+    if old is None or strict is None:
+        return "missing_projection"
+    if old["inputs"] != strict["inputs"]:
+        return "different_inputs"
+    if any(old[k] != strict[k] for k in ("tick", "reserved", "windows", "windows_skip")):
+        raise ValueError("conflicting Windows forecasts for identical inputs")
+    if old["selection"] == strict["selection"] == "same_task":
+        return "same_task"
+    return "no_common_task"
+
+
+def projection_at(directory: Path, tick: int, now: int, strict: bool) -> dict | None:
+    path = directory / f"projection-{tick}.json"
+    if watch.redirected(path):
+        raise ValueError("redirected projection")
+    if not path.exists():
+        return None
+    forecast = audit.read_projection(path, now)
+    if strict != (forecast.get("policy") == "strict_shared"):
+        raise ValueError("mixed dispatch policies")
+    return forecast
+
+
 def report(home: Path, now: int, *, days: int = 1, power: bool = False,
-           since: int | None = None, strict_shared: bool = False) -> dict:
+           since: int | None = None, strict_shared: bool = False, joint_pin: str | None = None) -> dict:
     if type(days) is not int or not 1 <= days <= 7 or (
             since is not None and (type(since) is not int or not 0 < since <= now)):
         raise ValueError("invalid audit range")
     windows = windows_power(now) if power else []
     journal, state = watch.directories(home)
     directory = home / ("dispatch-strict-shared" if strict_shared else "dispatch-audit")
+    other = home / "dispatch-strict-shared"
+    if joint_pin is not None and (strict_shared or not audit.HASH.fullmatch(joint_pin)
+                                  or not other.is_dir() or watch.redirected(other)):
+        raise ValueError("invalid paired policy audit")
     if not state.is_dir() or not directory.is_dir() or watch.redirected(directory):
         raise ValueError("missing local evidence")
     watch.check_record_paths(state)
@@ -104,20 +140,26 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
         tick = base + call["hour"] * 3600 + 2400
         if since is not None and tick < since:
             continue
-        path = directory / f"projection-{tick}.json"
-        if watch.redirected(path):
-            raise ValueError("redirected projection")
-        forecast = audit.read_projection(path, now) if path.exists() else None
+        forecast = projection_at(directory, tick, now, strict_shared)
         receipt = by_interval.get(tick // 1800)
         row = dict(call, comparison="no_projection", receipt_present=receipt is not None,
                    date=datetime.fromtimestamp(tick, watch.BEIJING).date().isoformat())
         if forecast:
-            if strict_shared != (forecast.get("policy") == "strict_shared"):
-                raise ValueError("mixed dispatch policies")
             row["comparison"] = audit.outcome(forecast, records, now)
             if forecast["selection"] != "same_task":
                 reason, win_job, sidecar = audit.selection_gap(forecast)
                 row["gap"] = dict(reason=reason, windows=win_job, sidecar=sidecar)
+        if joint_pin is not None:
+            strict = projection_at(other, tick, now, True)
+            joint = joint_choice(forecast, strict, joint_pin)
+            row["joint_selection"] = joint
+            if strict and strict["selection"] != "same_task":
+                reason, win_job, sidecar = audit.selection_gap(strict)
+                row["strict_gap"] = dict(reason=reason, windows=win_job, sidecar=sidecar)
+            if joint != "same_task":
+                row["comparison"] = joint
+            elif audit.outcome(strict, records, now) != row["comparison"]:
+                raise ValueError("conflicting execution evidence")
         if receipt:
             reserved, observed = receipt["reserved"], receipt["observed"]
             if ((reserved is not None and (type(reserved) is not int or not 0 <= reserved <= audit.schedule.LIMIT))
@@ -129,7 +171,9 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
         if call["status"] != "no_invocation_record":
             start = watch.load(journal / f"start-{tick}.json")
             row["call_delay_s"] = start["started"] - tick
-            if forecast and start["environment_sha256"] != forecast["environment"]:
+            if joint_pin is not None and start["environment_sha256"] != joint_pin:
+                row["comparison"] = "version_drift"
+            elif joint_pin is None and forecast and start["environment_sha256"] != forecast["environment"]:
                 raise ValueError("invocation environment changed")
         # A receipt without a terminal can be historical or interrupted.
         if row["comparison"] in ("matched_execution", "matched_calibration"):
@@ -140,7 +184,7 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
         counts[row["comparison"]] += 1
         rows.append(row)
     return dict(schema="cfip.dispatch.evidence.v1", day=datetime.fromtimestamp(now, watch.BEIJING).date().isoformat(),
-                policy="strict_shared" if strict_shared else "sidecar",
+                policy="joint" if joint_pin is not None else "strict_shared" if strict_shared else "sidecar",
                 rows=rows, counts=dict(counts), apply=False, migration_authorized=False,
                 days=days, since=since, power_checked=power, coverage=dict(Counter(r["coverage"] for r in rows)),
                 scheduler_wake_verified=False, production_samples=0)
@@ -151,11 +195,14 @@ if __name__ == "__main__":
     parser.add_argument("--days", type=int, default=1)
     parser.add_argument("--since", type=int, help="First eligible schedule tick, Unix seconds")
     parser.add_argument("--windows-power", action="store_true")
-    parser.add_argument("--strict-shared", action="store_true", help="compare only strict shared projections")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--strict-shared", action="store_true", help="compare only strict shared projections")
+    mode.add_argument("--joint-pin", help="compare both policies once per invocation under this environment SHA256")
     args = parser.parse_args()
     try:
         print(json.dumps(report(watch.rotation.HOME, int(time.time()), days=args.days,
-                                power=args.windows_power, since=args.since, strict_shared=args.strict_shared),
+                                power=args.windows_power, since=args.since, strict_shared=args.strict_shared,
+                                joint_pin=args.joint_pin),
                          sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, IndexError,
             ElementTree.ParseError, subprocess.SubprocessError):

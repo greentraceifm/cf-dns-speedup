@@ -143,6 +143,54 @@ class DispatchAudit(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         evidence.report(home, now)
 
+    def test_joint_policy_requires_identical_inputs_and_own_version(self):
+        code = Path(schedule.__file__).read_bytes()
+        policy = Path(replay.__file__).read_bytes()
+        old = dict(self.capture(), planner=inv.digest(code))
+        strict = dict(old, policy="strict_shared", planner=inv.digest(code+b"\0"+policy))
+        pin = old["environment"]
+        self.assertEqual(evidence.joint_choice(old, strict, pin), "same_task")
+        for item, reason in ((None, "missing_projection"), (dict(strict, inputs="d"*64), "different_inputs"),
+                             (dict(strict, selection="different"), "no_common_task"),
+                             (dict(strict, planner=old["planner"]), "version_drift"),
+                             (dict(strict, environment="e"*64), "version_drift"),
+                             (dict(strict, executor="e"*64), "version_drift")):
+            self.assertEqual(evidence.joint_choice(old, item, pin), reason)
+        for key, value in (("windows", None), ("windows_skip", "budget"), ("tick", self.tick+1800),
+                           ("reserved", 1)):
+            with self.assertRaisesRegex(ValueError, "conflicting Windows"):
+                evidence.joint_choice(old, dict(strict, **{key: value}), pin)
+
+    def test_joint_counts_one_invocation_not_two_predictions(self):
+        home = self.root
+        for name in ("rotation", "invocations", "dispatch-audit", "dispatch-strict-shared"):
+            (home / name).mkdir()
+        code = Path(schedule.__file__).read_bytes()
+        old = dict(self.capture(), planner=inv.digest(code))
+        strict = dict(old, policy="strict_shared", planner=inv.digest(code+b"\0"+Path(replay.__file__).read_bytes()))
+        for name, item in (("dispatch-audit", old), ("dispatch-strict-shared", strict)):
+            inv.save(home/name/f"projection-{self.tick}.json", dict(projection=item, sha256=inv.digest(inv.encode(item))))
+        start = dict(schema=evidence.watch.SCHEMA, tick=self.tick, started=self.tick+2,
+                     task="candidate", environment_sha256=old["environment"])
+        now = self.tick+1200
+        with patch.object(audit.rotation, "HOME", home), \
+                patch.object(audit.rotation.qualification, "history", return_value=[self.item]), \
+                patch.object(evidence.watch, "checked_outcome", return_value=self.item):
+            def read(pin=old["environment"]):
+                return evidence.report(home, now, since=self.tick, joint_pin=pin)
+
+            self.assertEqual(read()["counts"], {"unconfirmed_invocation": 1})
+            inv.save(home/"invocations"/f"start-{self.tick}.json", start)
+            inv.save(home/"invocations"/f"end-{self.tick}.json",
+                     dict(start, ended=now, status="isolated_complete", reason="rotation_receipt", intent_present=True))
+            result = read()
+            self.assertEqual((result["policy"], result["counts"]), ("joint", {"matched_execution": 1}))
+            self.assertEqual(len(result["rows"]), 1)
+            self.assertEqual(result["rows"][0]["reserved_bytes"], 2*schedule.GROUP)
+            self.assertFalse(result["apply"] or result["production_samples"] or result["migration_authorized"])
+            self.assertEqual(read("0"*64)["counts"], {"version_drift": 1})
+            self.assertNotIn(self.task, json.dumps(result))
+
     def test_synthetic_day_never_credits_a_real_execution(self):
         with patch.object(audit.dynamic, "audit", side_effect=AssertionError), \
                 patch.object(audit.rotation.qualification, "history", side_effect=AssertionError), \
