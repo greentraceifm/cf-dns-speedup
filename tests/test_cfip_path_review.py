@@ -271,6 +271,87 @@ class Review(unittest.TestCase):
             with self.subTest(start=start), self.assertRaisesRegex(ValueError, "path changed"):
                 path.check_witness(self.records, report, witness, path.fingerprint(witness))
 
+    def transit_fixture(self):
+        records = [path.q.receipt(*fixture(calibration=True))]
+        witness = self.observations(records)
+        transit = {name: dict(schema="cfip.transit.v1", role=name, issuer_sha256=path.fingerprint(name), rows=[])
+                   for name in path.TRANSIT}
+        for i, leg in enumerate(witness["legs"]):
+            binding = leg["binding"]
+            sample = records[0]["samples"][i]
+            key = binding["socket_sha256"]
+            for name, (left, right) in path.TRANSIT.items():
+                item = dict(epoch=sample["epoch"], matches=1, reused=False,
+                            raw_sha256=path.fingerprint([name, i, "raw"]))
+                item[left] = key
+                key = binding["request_sha256"] if name == "target" else path.fingerprint([name, i, "link"])
+                item[right] = key
+                if name in ("uplink", "edge"):
+                    item["peer"] = sample["peer"]
+                if name == "target":
+                    item.update({k: sample[k] for k in ("http", "received", "sha256")})
+                transit[name]["rows"].append(item)
+        return records, witness, transit
+
+    def verify_transit(self, records, witness, transit, pins=None):
+        if pins is None:
+            pins = {k: path.fingerprint(v) for k, v in transit.items()}
+        return path.check_transit(records, path.dossier(records, NOW, ENV, PIN), witness,
+                                  path.fingerprint(witness), transit, pins)
+
+    def test_transit_joins_unordered_exports_without_promoting(self):
+        records, witness, transit = self.transit_fixture()
+        transit["edge"]["rows"].reverse()
+        transit["target"]["rows"].reverse()
+        result = self.verify_transit(records, witness, transit)
+        self.assertEqual((result["legs"], result["sources"], result["status"]), (4, 5, "CONSISTENT_ONLY"))
+        for k in ("independence_verified", "source_authenticity_verified", "request_binding_verified",
+                  "egress_verified", "production_samples", "apply", "production_authorized"):
+            self.assertFalse(result[k])
+        self.assertNotIn(SLOTS["auto"], str(result))
+        for name, (_, right) in path.TRANSIT.items():
+            bad = copy.deepcopy(transit)
+            a, b = bad[name]["rows"][:2]
+            a[right], b[right] = b[right], a[right]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.verify_transit(records, witness, bad)
+
+    def test_transit_rejects_missing_reused_late_and_substituted_links(self):
+        records, witness, transit = self.transit_fixture()
+        now = records[0]["samples"][0]["epoch"]
+        for name, field, value in (
+                ("edge", "peer", SLOTS["auto1"]), ("uplink", "peer", SLOTS["auto2"]),
+                ("edge", "matches", True), ("origin", "reused", True), ("origin", "matches", 2),
+                ("edge", "epoch", now-1), ("tunnel", "epoch", now+6), ("target", "epoch", True),
+                ("target", "received", 20971519), ("target", "http", 204), ("target", "sha256", "0"*64),
+                ("tunnel", "stream_sha256", witness["legs"][0]["binding"]["socket_sha256"]),
+                ("origin", "raw_sha256", transit["edge"]["rows"][0]["raw_sha256"]),
+                ("origin", "stream_sha256", transit["origin"]["rows"][1]["stream_sha256"]),
+                ("edge", "self_verified", True)):
+            bad = copy.deepcopy(transit)
+            bad[name]["rows"][0][field] = value
+            with self.subTest(name=name, field=field), self.assertRaises(ValueError):
+                self.verify_transit(records, witness, bad)
+        pins = {k: path.fingerprint(v) for k, v in transit.items()}
+        with self.assertRaises(ValueError):
+            self.verify_transit(records, witness, transit, dict(pins, edge="e"*64))
+        for name in path.TRANSIT:
+            bad = copy.deepcopy(transit)
+            bad[name]["issuer_sha256"] = witness["sources"]["binding"]
+            with self.assertRaises(ValueError):
+                self.verify_transit(records, witness, bad)
+            bad = copy.deepcopy(transit)
+            bad[name]["rows"].pop()
+            with self.assertRaises(ValueError):
+                self.verify_transit(records, witness, bad)
+            del bad[name]
+            with self.assertRaises(ValueError):
+                self.verify_transit(records, witness, bad)
+        for kwargs in (dict(transit={}), dict(transit_pins={}), dict(transit={}, transit_pins={}),
+                       dict(transit={}, transit_pins={}, witness={}, witness_pin=PIN, attestation={})):
+            with self.assertRaisesRegex(ValueError, "transit"):
+                path.audit(PIN, **kwargs)
+
     def test_private_inputs_reject_duplicate_keys_and_partial_options(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp)/"input.json"

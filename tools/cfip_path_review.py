@@ -233,6 +233,90 @@ def check_witness(records: list[dict], report: dict, witness: dict, witness_pin:
                 production_samples=0, production_authorized=False, apply=False)
 
 
+# Join by independent observations of each link, not by timestamps or list position.
+# The dial includes the observed peer and any independently reconciled NAT mapping.
+TRANSIT = {
+    "uplink": ("socket_sha256", "dial_sha256"),
+    "edge": ("dial_sha256", "upgrade_sha256"),
+    "tunnel": ("upgrade_sha256", "stream_sha256"),
+    "origin": ("stream_sha256", "exit_sha256"),
+    "target": ("exit_sha256", "request_sha256"),
+}
+
+
+def check_transit(records: list[dict], report: dict, witness: dict, witness_pin: str,
+                  transit: dict, pins: dict) -> dict:
+    """Compare detached per-hop exports with a complete local binding and egress witness."""
+    checked = check_witness(records, report, witness, witness_pin)
+    if (type(transit) is not dict or type(pins) is not dict or set(transit) != TRANSIT.keys()
+            or set(pins) != TRANSIT.keys()):
+        raise ValueError("transit scope")
+    rows = {r["source_sha256"]: r for r in records}
+    samples = [s for d in report["evidence"]["receipts"] for s in rows[d]["samples"]]
+    used = {"0"*64, witness_pin, report["evidence_sha256"], witness["environment_sha256"],
+            *witness["sources"].values(), *rows, report["evidence"]["flows_sha256"],
+            report["evidence"]["pairs_sha256"]}
+    for record in records:
+        used.update(record.get("environment", {}).values())
+        used.add(record.get("response_sha256"))
+        for sample in record.get("samples", []):
+            used.update((sample["flow_sha256"], sample["sha256"]))
+    for leg in witness["legs"]:
+        for observation in leg.values():
+            used.update(v for k, v in observation.items() if k.endswith("_sha256"))
+
+    def unique(value: str) -> None:
+        if type(value) is not str or not q.HASH.fullmatch(value) or value in used:
+            raise ValueError("transit duplicate or invalid identity")
+        used.add(value)
+
+    indexes = {}
+    for name, (left, right) in TRANSIT.items():
+        source = transit[name]
+        unique(pins[name])
+        if (type(source) is not dict or set(source) != {"schema", "role", "issuer_sha256", "rows"}
+                or source["schema"] != "cfip.transit.v1" or source["role"] != name
+                or fingerprint(source) != pins[name] or type(source["rows"]) is not list
+                or len(source["rows"]) != checked["legs"]):
+            raise ValueError("transit source")
+        unique(source["issuer_sha256"])
+        index = {}
+        for item in source["rows"]:
+            fields = {left, right, "epoch", "matches", "reused", "raw_sha256"}
+            if name in ("uplink", "edge"):
+                fields.add("peer")
+            if name == "target":
+                fields.update(("http", "received", "sha256"))
+            if (type(item) is not dict or set(item) != fields or type(item["epoch"]) is not int
+                    or type(item["matches"]) is not int or item["matches"] != 1 or item["reused"] is not False
+                    or type(item[left]) is not str or item[left] in index or type(item[right]) is not str):
+                raise ValueError("transit observation")
+            unique(item["raw_sha256"])
+            if name != "target":
+                unique(item[right])
+            index[item[left]] = item
+        indexes[name] = index
+    for sample, leg in zip(samples, witness["legs"], strict=True):
+        binding = leg["binding"]
+        key = binding["socket_sha256"]
+        previous = sample["epoch"] - 5
+        for name, (_, right) in TRANSIT.items():
+            item = indexes[name].pop(key, None)
+            if (item is None or not previous <= item["epoch"] <= sample["epoch"]+sample["seconds"]
+                    or name in ("uplink", "edge") and item["peer"] != sample["peer"]):
+                raise ValueError("transit chain")
+            previous, key = item["epoch"], item[right]
+            if name == "target" and (key != binding["request_sha256"] or previous < sample["epoch"]
+                    or any(type(item[k]) is not type(sample[k]) or item[k] != sample[k]
+                           for k in ("http", "received", "sha256"))):
+                raise ValueError("transit target")
+    return dict(status="CONSISTENT_ONLY", legs=len(samples), sources=len(indexes),
+                witness_sha256=witness_pin, transit_sha256=fingerprint(pins),
+                source_authenticity_verified=False, independence_verified=False,
+                request_binding_verified=False, egress_verified=False,
+                production_samples=0, apply=False, production_authorized=False)
+
+
 def check_review(records: list[dict], current: dict, now: int, pin: str, attestation: dict,
                  review_pin: str, *, witness: dict | None = None, witness_pin: str | None = None) -> dict:
     """Match an independently pinned review to exactly the receipts available at approval."""
@@ -407,6 +491,7 @@ def gate_v1(report: dict) -> None:
 
 def audit(pin: str, attestation: dict | None = None, review_pin: str | None = None, *,
           witness: dict | None = None, witness_pin: str | None = None,
+          transit: dict | None = None, transit_pins: dict | None = None,
           observe_hooks: bool = False, windows_through: date | None = None,
           windows_since: int | None = None, dispatch_trial: bool = False) -> dict:
     """Recheck live identity, archived deliveries and budget around the immutable receipts."""
@@ -414,6 +499,9 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
         raise ValueError("missing Windows horizon")
     if (witness is None) != (witness_pin is None):
         raise ValueError("incomplete witness")
+    if ((transit is None) != (transit_pins is None)
+            or transit is not None and (witness is None or attestation is not None)):
+        raise ValueError("incomplete or out-of-scope transit")
     if (attestation is None) != (review_pin is None):
         raise ValueError("incomplete review")
     live, stamp, slots = rotation.preflight()
@@ -470,6 +558,9 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
     if attestation is not None:
         report["review"] = check_review(series, current, now, pin, attestation, review_pin,
                                         witness=witness, witness_pin=witness_pin)
+    elif transit is not None:
+        report["transit"] = check_transit(series, report, witness, witness_pin, transit, transit_pins)
+        report["witness"] = check_witness(series, report, witness, witness_pin)
     elif witness is not None:
         report["witness"] = check_witness(series, report, witness, witness_pin)
     if attestation is not None or witness is not None:
@@ -507,6 +598,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-pin")
     parser.add_argument("--witness", type=Path, help="Private redacted per-leg observations")
     parser.add_argument("--witness-pin", help="Independently supplied canonical witness SHA-256")
+    parser.add_argument("--transit", type=Path, help="Private detached per-hop receipts, requires --witness")
+    parser.add_argument("--transit-pins", type=Path, help="Separately approved per-hop canonical digests")
     parser.add_argument("--observe-hooks", action="store_true", help="Read netdev hook counts only")
     parser.add_argument("--dispatch-trial", action="store_true",
                         help="Compare frozen remaining-day queues in memory on .110 without dispatching")
@@ -518,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         verified = audit(args.environment_pin, load_private(args.review) if args.review else None,
                          args.review_pin, witness=load_private(args.witness) if args.witness else None,
+                         transit=load_private(args.transit) if args.transit else None,
+                         transit_pins=load_private(args.transit_pins) if args.transit_pins else None,
                          witness_pin=args.witness_pin, observe_hooks=args.observe_hooks, windows_through=args.windows_through,
                          windows_since=args.windows_since, dispatch_trial=args.dispatch_trial)
     except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, ArithmeticError):

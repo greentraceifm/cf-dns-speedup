@@ -318,6 +318,22 @@ CFIP-20261219-002 根据现场只读观察增加混合入口。保留单 SOCKS �
 
 `LOCAL_COUNTER_OBSERVED` 只涵盖本机 `live` 双读；不验证外部 443 连接、关闭后 `final` 读数或下载时限。禁止据此重判已失败的记录。现行轮测不调用该诊断。
 
+## 跨隧道回执核对（029）
+
+现役路径的外层 WebSocket 升级和内层测速请求属于不同连接层次。[官方 HTTP 字段](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/zone/http_requests/)中的 `EdgeServerIP` 是回源侧地址。[WebSocket 计数说明](https://developers.cloudflare.com/network/websockets/)仅把初始升级计作 HTTP 请求。升级成功或隧道末端的回环源地址，都不能单独定位 VM36 的测速拨号。
+
+`cfip_path_review.py` 在原有 `--witness` 和 `--witness-pin` 之外可同时指定 `--transit` 与 `--transit-pins`，不得与 `--review` 合用。两份私有 JSON 均须保存在仓库外。前者按下表角色分别提供 `{schema:"cfip.transit.v1", role, issuer_sha256, rows}`，后者按同名角色提供经独立渠道核准的各份规范 JSON 摘要。不得用待核材料自行生成批准摘要。所有连接标识只对本次测试有效。
+
+| 角色 | 必须由该观察点独立核实的关联 |
+|---|---|
+| uplink | 本机套接字 `socket_sha256` 到实际出口拨号 `dial_sha256`，含已核对的地址转换和实际 `peer` |
+| edge | 同一 `dial_sha256`、实际 `peer` 到外层 `upgrade_sha256`，不可拿回源地址替代 |
+| tunnel | 升级到单次转发 `stream_sha256`，不是整个连接器实例 |
+| origin | 单次转发到实际目标连接 `exit_sha256`，不得用隧道回环地址推断 |
+| target | 目标收到的该连接到内层 `request_sha256`，以及 `http`、`received`、`sha256` |
+
+每行另含起始时间 `epoch`（UTC 秒）、原始回执摘要 `raw_sha256`、`matches=1`、`reused=false`。按连接标识逐跳关联，不依赖列表顺序；各跳时间不得倒退，允许首跳在本段开始前最多五秒，目标请求必须落在本段内。缺段、歧义、错配和重复拒绝。摘要的生成依据和映射来源须另行审查。工具只能检查导出材料的一致性，无法证明来源真实或排除多个来源共同误报。没有观察源时不提供文件，不能伪造编号拼接或据此计算热备。
+
 ## 评审及恢复
 
 独立评审需核验任务与请求绑定、实际 TCP 对端、出口、传输条件、目标、拨号分支差异、采样顺序和独立观察来源。检查生产与独立路径使用同址同目标，HTTP 200，正文各 20,971,520 字节、摘要一致，两段不重叠且总窗口不超过 120 秒。
