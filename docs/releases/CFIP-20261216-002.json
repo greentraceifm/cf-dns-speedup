@@ -1,0 +1,9 @@
+{
+  "id": "CFIP-20261216-002",
+  "reason": "Verify remote tree and both push workflow results for each registered commit",
+  "scope": ["development", "ci"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_v3.py", "tools/cfip_reconcile.py --github"],
+  "deploy": [],
+  "rollback": "40c5753a585a999b4a8ed2b0ac4d0f5da39b83ae"
+}

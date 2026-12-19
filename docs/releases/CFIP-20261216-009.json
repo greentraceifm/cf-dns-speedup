@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-009",
+  "reason": "Refresh expired strong same-day isolated candidates in existing revisit slots",
+  "scope": ["rotation", "shadow"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_rotation.py"],
+  "deploy": [],
+  "rollback": "357f7ad9ed899269f0316b1344861fa71011beff",
+  "pending": "Verify rotation on VM36. Isolated evidence cannot grant production eligibility."
+}

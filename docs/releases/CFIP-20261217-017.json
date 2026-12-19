@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-017",
+  "reason": "Prepare pending review pairs from complete calibration receipts",
+  "scope": ["shadow", "tests"],
+  "risk": "low",
+  "tests": ["test_same_ip_calibration"],
+  "deploy": [],
+  "rollback": "dcd755a11f83f49b5a99a0e9601d47ef3a3d4edf",
+  "pending": "Independent verification of observation and path required"
+}

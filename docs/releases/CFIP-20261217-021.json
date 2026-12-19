@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-021",
+  "reason": "Require complete accounting and environment evidence before submitting calibration pairs for review",
+  "scope": ["calibration", "tests"],
+  "risk": "low",
+  "tests": ["test_cfip_rotation.py"],
+  "deploy": [],
+  "rollback": "3851dbd7efb2d3dd6d1ddc305682054bcf4e9148",
+  "pending": "Independent path review required. No production eligibility."
+}

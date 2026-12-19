@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-032",
+  "reason": "Restore bidirectional idle-flow counters after an incomplete local experiment and reject malformed baselines",
+  "scope": ["lib", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "66b6d85bb62934f7c2f5138113afeed4683175d7",
+  "pending": "No DNS or scheduler change. Windows lacks native flock and shellcheck. Active production measurement requires successful Linux CI and independent attribution."
+}

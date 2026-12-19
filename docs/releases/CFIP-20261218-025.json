@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-025",
+  "reason": "Test a direct single-request Xray child without session logs while a separate process uses the same endpoint. Align HTTP request version, encoding, rate and body cap with the VM36 profile.",
+  "scope": ["isolated Xray fixture", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-curl-route.c", "tests/test-xray-client-route.py", "tests/test_cfip_flow_v2.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert this isolated control only. No persistent listener, production service or scheduler was changed.",
+  "pending": "The private process cannot establish ownership within the shared production process. Live equivalence and independent review are pending."
+}

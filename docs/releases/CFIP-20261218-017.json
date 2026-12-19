@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-017",
+  "reason": "The Ubuntu CI image lacked curl/curl.h in Linux runs 50179267035 and 50179277886. Declare and check the callback build dependency on the disposable runner.",
+  "scope": ["CI", "dependencies"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-prereq.c", "tests/test-xray-client-route.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert with the isolated callback experiment. No device packages are changed.",
+  "pending": "Strict Linux verification at the corrected revision."
+}

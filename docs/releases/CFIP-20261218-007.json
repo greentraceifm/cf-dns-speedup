@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-007",
+  "reason": "Close the gap between production quiet-window sampling and the first calibration reservation. Check the same edge identities and counters after baseline collection.",
+  "scope": ["tools", "lib", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the previous on-demand drill, observer and response parser together. Preserve the budget and all evidence. Recheck the executor fingerprint.",
+  "pending": "No persistent installation. Activity after reservation can still invalidate the sample. Independent review and observed production pairs remain required."
+}

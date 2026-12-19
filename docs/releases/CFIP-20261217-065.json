@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-065",
+  "reason": "Separate host-wide preflight TCP opens from verified stationary proxy and edge snapshots. Preserve the independent transfer veto.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test_cfip_qualification.py", "tests/test-cfip-observer.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "After the task exits restore the on-demand driver and receipt parser from cbf0c0e1eea6e88bed50abb371ea0b0b23639257. Preserve reservations and evidence.",
+  "pending": "Observe the new precheck on VM36. No waiver for production transfer competition, missing counters, or review."
+}

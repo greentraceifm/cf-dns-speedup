@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-009",
+  "reason": "Two guarded checks stopped at the ingress lock. Variable preflight latency makes the short interval after health publication hard to target.",
+  "scope": ["optional passive health alignment", "TLS diagnostic guard", "pinned shell manifest", "tests and operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --align-health or restore the 008 driver, shell and manifest together. No service changes.",
+  "pending": "Verify the aligned check after CI. A healthy frame is only a timing hint. No changes to the production observer, downloads or qualification."
+}

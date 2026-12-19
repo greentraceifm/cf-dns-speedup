@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-029",
+  "reason": "Quote the comma-separated Docker tmpfs options as one Bash array element after both Linux runs rejected the unquoted literal with SC2054.",
+  "scope": ["isolated Xray fixture", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the CI fixture change with its parent if needed. No production rollback required.",
+  "pending": "Retain failed Linux runs 50194907128 and 50194912602. VM36 production equivalence is unverified."
+}

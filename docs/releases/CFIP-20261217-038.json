@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-038",
+  "reason": "Prove per-request loopback progress independently of the current upstream and body counters",
+  "scope": ["lib", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["VM36 loopback-only parser", "tests/test-cfip-observer.sh", "tests/test_cfip_rotation.py", "tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "267e0a546925848b507a5ce7b58a401108a02ff0",
+  "pending": "On-demand observation only. No modified production files. Calibration, independent review and renewal validation still required."
+}

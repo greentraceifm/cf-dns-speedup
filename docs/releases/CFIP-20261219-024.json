@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-024",
+  "reason": "Differentiate early TLS edge snapshot refusals from socket verification failures while preserving the same rejection rules.",
+  "scope": ["on-demand diagnostics", "TLS receipt validators", "dependency pins", "tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "early snapshot failure mapping", "local TLS exchange", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the diagnostic shell, TLS client, parser, dependency pins and tests together from 18c38dad1b16961e863baf73b568cee29e426924.",
+  "pending": "Diagnostic classification only. A local delta does not prove request binding or egress."
+}

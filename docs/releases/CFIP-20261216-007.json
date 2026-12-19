@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-007",
+  "reason": "Distinguish production peer rejection causes without retaining raw connection details",
+  "scope": ["calibration", "receipts"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test-profile-drill-limits.sh"],
+  "deploy": [],
+  "rollback": "f74986c83e517fdf03b463f9b1f28c0f9ed51a65",
+  "pending": "Next eligible measurement, no retroactive attribution"
+}

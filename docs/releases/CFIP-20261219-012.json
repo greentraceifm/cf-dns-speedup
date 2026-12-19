@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-012",
+  "reason": "A missing baseline row interrupted the TLS observation. Determine when a completed background request can be identified independently in a disconnected fixture.",
+  "scope": ["lab-only marked socket validation", "two concurrent fixed-target calls with ordered termination", "independent receiver checks", "path review and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the flow module and the four fixture files together from 77c7ae590c9c0f917df317400602e97ee68b7d87. No installed components.",
+  "pending": "Unidentified baseline losses remain blocked. The isolated fixture cannot grant calibration or production eligibility. Independent request and egress evidence is still required."
+}

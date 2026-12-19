@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-019",
+  "reason": "Track a unique initial SYN without counting it as an established observation",
+  "scope": ["rotation", "tests"],
+  "risk": "medium",
+  "tests": ["test-profile-drill-limits.sh"],
+  "deploy": [],
+  "rollback": "879f1a67f39062e5a5a17273ee3b79a6233bf19d",
+  "pending": "Reject changed tuples, competing dials and ambiguous transitions"
+}

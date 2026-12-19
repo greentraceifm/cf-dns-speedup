@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-029",
+  "reason": "Reject splicing a tunnel-local connection or an outer upgrade onto a different inner request or target egress.",
+  "scope": ["read-only calibration dossier", "optional independent transit receipts", "path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "unordered same-address chain joins and substitution controls", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the dossier, tests and review notes from cb1ccc6ab3bb80746d575e39bd3e3a0fa8b4691f; no service, scheduler or ledger rollback.",
+  "pending": "Receipt consistency only. No production issuers, authenticated cross-hop link, independent path approval or qualification."
+}

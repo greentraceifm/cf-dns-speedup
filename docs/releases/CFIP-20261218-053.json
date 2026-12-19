@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-053",
+  "reason": "The Windows rotation only publishes its intent after preflight, queue, cooldown and budget checks. Five elapsed windows lacked an explanation.",
+  "scope": ["Windows invocation journal", "governance and Linux regression", "operations"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation_watch.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Return the one Windows task to the previous pinned scheduled entry point at the next unused tick. Keep all invocation records, attempts and debits.",
+  "pending": "Review CI before switching the existing owner. Require a natural window for verification. The journal does not attest the scheduler, a download, or an L3 sample."
+}

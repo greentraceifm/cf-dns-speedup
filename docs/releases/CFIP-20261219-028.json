@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-028",
+  "reason": "Check the v2 counter on a self-owned VM36 loopback greeting without a destination, using real process and socket identity checks.",
+  "scope": ["optional path diagnostics", "shadow counter", "loopback and rejection tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-counter.sh", "tests/test_cfip_path_shape.py", "Linux strict regression", "bounded VM36 compatibility check after CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore diagnostic sources and tests from 2870bb854d3e34c6499a83c231d07b8fb0b9f017. The temporary image uses the existing cleanup trap.",
+  "pending": "Loopback only. No proof of the external flow, final body counters, request binding, or production eligibility. No rotation changes."
+}

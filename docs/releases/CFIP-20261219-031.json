@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-031",
+  "reason": "Distinguish Windows sleep coverage and missing evidence from failed measurements without inferring a scheduler wake.",
+  "scope": ["local dispatch audit", "regression tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "Windows System power event readback", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the dispatch evidence reader, tests and instructions from 377e45fc18fa6ec4f1b304fc19d33c0c949bb3ad. Keep the original journals.",
+  "pending": "No new download owner or catch-up. A missing journal without a full sleep interval remains unexplained."
+}

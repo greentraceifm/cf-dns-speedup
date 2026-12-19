@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-034",
+  "reason": "Linux push 50456773355 failed the lab held-body progress check while PR 50456776456 passed. Bound the first block and distinguish delayed ACK from evidence failure.",
+  "scope": ["disconnected paired TLS fixture", "lab flow verifier", "regression tests and path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "Windows discovery", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the disconnected fixtures, verifier and tests from 2de916848b4033e932ab6520421c8f79a6adb3e6. Do not retry a production transfer.",
+  "pending": "The earlier generic failure does not identify which counter lagged. No production sample, deployment, eligibility or dispatch change."
+}

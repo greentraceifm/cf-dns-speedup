@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-002",
+  "reason": "The VM36 observer found a SOCKS listener alongside TCP redirect and UDP transparent inbounds. Three SOCKS listeners alone did not exercise the different original and accepted destinations.",
+  "scope": ["disconnected native client", "mixed inbound Linux fixture", "lab attribution tests and path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/test-xray-client-route.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the test clients, flow helper, unit tests and CI harness from 001 together. All network rules live only in the disposable network-none client.",
+  "pending": "UDP ownership is listener-only. The production request, actual exit, tunnel boundary and independent review still require live evidence."
+}

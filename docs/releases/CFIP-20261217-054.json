@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-054",
+  "reason": "Classify failures before rotation intent without recording raw remote output and reject ambiguous live summary fields.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore cfip_rotation.py from a078a7e3d354dc34b87a868f32c7996fb07aad16 and recheck executor fingerprint before calibration.",
+  "pending": "No scheduler, proxy or DNS changes. Live calibration, independent review and sustained renewal remain outstanding."
+}

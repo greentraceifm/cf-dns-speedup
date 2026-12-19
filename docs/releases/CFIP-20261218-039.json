@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-039",
+  "reason": "Test a witnessed unrelated open after an independently bound request. Reject a pre-existing pair plus an unseen short connection and recheck midway through the body.",
+  "scope": ["disconnected Linux fixture", "lab flow verification", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the previous disconnected fixture, diagnostic verifier and tests together. No production changes.",
+  "pending": "The lab holds both descriptors and controls the receiver. VM36 does not have these production witnesses. No eligibility or scheduling change."
+}

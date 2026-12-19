@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-003",
+  "reason": "A tunnel backend cannot identify VM36's outer edge socket. Verify the local caller and the actual Xray inbound independently before testing an outbound.",
+  "scope": ["optional VM36 loopback greeting", "temporary socket audit", "Linux loopback tests", "operations and path review"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit the optional ingress flag and restore the 002 client and socket audit together. The temporary diagnostic and locks expire with the check.",
+  "pending": "Verify the greeting on VM36 after CI. Outbound request attribution, interface evidence, calibration and independent review remain open."
+}

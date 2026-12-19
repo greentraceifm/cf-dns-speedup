@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-024",
+  "reason": "Exercise libcurl's prerequisite callback through the native SOCKS and TLS fixture. Verify client ownership, authenticated ingress, independent origin denial and full body delivery.",
+  "scope": ["isolated Xray fixture", "CI"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-curl-route.c", "tests/test-xray-client-route.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the isolated libcurl fixture and runner staging. No production deployment or budget change.",
+  "pending": "Runner libcurl does not certify production VM36 curl or shared direct dialing. Independent calibration and review remain required."
+}

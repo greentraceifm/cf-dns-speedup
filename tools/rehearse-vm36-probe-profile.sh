@@ -17,6 +17,8 @@ drill_limits() {
   account=0
   extra_dns_retry=0
   completed_legs=0
+  attempted_legs=0
+  incumbent_failed=0
   object_host=greentrace-speedtest.pages.dev
   object_path=/20mb.bin
   object_bytes=20971520
@@ -36,6 +38,29 @@ drill_limits() {
       ports=(1070 19171 19171 1070)
       account=1
       timing=" timing=contrast_v1"
+      ;;
+    --calibration-window|--calibration-environment)
+      account=1
+      ;;
+    --calibrate-active|--calibrate-pair)
+      # Charge phase alignment against the same end-to-end deadline.
+      if [[ -n ${cfip_phase_wait+x} ]]; then
+        [[ $cfip_phase_wait =~ ^(0|[1-9][0-9]?)$ ]] && (( cfip_phase_wait <= 52 )) || return 64
+        if (( cfip_phase_wait > 20 )); then group_seconds=$((320-cfip_phase_wait)); fi
+      fi
+      ports=(1070 19170 19170 1070)
+      account=1
+      timing=" timing=active_calibration_v1"
+      if [[ $1 == --calibrate-pair ]]; then
+        ports=(1070 19170)
+        timing=" timing=active_pair_v1"
+      fi
+      ;;
+    --measure-renew)
+      ports=(19171 19171)
+      account=1
+      extra_dns_retry=1
+      timing=" timing=renew_v1"
       ;;
     --measure-retest)
       ports=(19170 19171 19171 19170)
@@ -64,6 +89,34 @@ drill_limits() {
     *) return 64 ;;
   esac
 }
+
+drill_budgeted() {
+  [[ ${measure:-} == --measure-retest || ${measure:-} == --calibrate-active || ${measure:-} == --measure-renew ]]
+}
+
+drill_reserve() (
+  APP_DIR=/root/cf-dns-speedup
+  local stamp
+  stamp=$(date +%s) || return 1
+  [[ $object_bytes == 20971520 ]] || return 1
+  if [[ $measure == --calibrate-active && $timing == ' timing=active_pair_v1' ]]; then
+    [[ ${ports[*]} == '1070 19170' ]] || return 1
+    reserve_pair_budget "$stamp" "$object_bytes" calibrate || return 1
+    echo CAL_PAIR_RESERVED=41943040
+  elif [[ $measure == --measure-renew ]]; then
+    [[ ${ports[*]} == '19171 19171' ]] || return 1
+    reserve_pair_budget "$stamp" "$object_bytes" renew || return 1
+    echo RENEW_RESERVED=41943040
+  else
+    [[ ${#ports[@]} == 4 ]] && drill_budgeted || return 1
+    reserve_pair_budget "$stamp" "$object_bytes" || return 1
+    if [[ $measure == --calibrate-active ]]; then
+      echo CALIBRATION_RESERVED=83886080
+    else
+      echo RETEST_RESERVED=83886080
+    fi
+  fi
+)
 
 drill_time_allowed() {
   # Reserve the entire run before locking. Beijing 04:15-05:05 is off limits.
@@ -121,6 +174,17 @@ drill_leg_budget() {
 drill_lock() {
   local lock=$1 fd
   [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || return 1
+  # Private L2 legs never use the production inlet. Allow the monitor's
+  # short read snapshots, while excluding writers and all other probes.
+  if [[ ( ${measure:-} == --calibration-window || ${measure:-} == --calibration-environment ||
+          ${measure:-} == --measure-retest || ${measure:-} == --measure-renew ) &&
+        ${lock##*/} == cfip-sidecar-auto-sync.lock ]]; then
+    [[ -f $lock ]] || return 1
+    exec {fd}<"$lock" || return 1
+    lock_fds+=("$fd")
+    flock -sn "$fd"
+    return
+  fi
   exec {fd}>>"$lock" || return 1
   lock_fds+=("$fd")
   flock -n "$fd"
@@ -409,52 +473,152 @@ drill_counter_match() {
 drill_delta_frame() {
   # A disappearing old dial can look like a replacement. Require every old
   # endpoint to remain, and match both sides of the curl -> 1070 connection.
+  local pinned=0 isolated_edge="" private_incumbent=0
+  if [[ ${measure:-} == --calibration-window || ${measure:-} == --calibrate-active ]] &&
+     declare -F cfip_observe_frame >/dev/null && declare -F cfip_edge_snapshot >/dev/null; then
+    pinned=1
+  fi
+  # The private incumbent may share its destination with production. Keep
+  # that set in both snapshots. Only an unused candidate needs an empty set.
+  if [[ $3 == 1 && -n ${candidate:-} && -n ${incumbent:-} && $candidate != "$incumbent" &&
+        ( ${measure:-} == --measure-renew || ${measure:-} == --measure-retest ) ]] &&
+     declare -F cfip_private_sockets >/dev/null && declare -F cfip_candidate_clear >/dev/null &&
+     declare -F cfip_observe_frame >/dev/null; then
+    if [[ ${port:-} == 19171 ]]; then
+      isolated_edge="$candidate:443"
+    elif [[ ${port:-} == 19170 && $measure == --measure-retest ]]; then
+      private_incumbent=1
+    fi
+  fi
   { printf '%s\n' "$1"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
-    awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" \
-        -v report="${4:-0}" '
-    $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad=1; next}
+    awk -v owner="$pid/" -v client="$2/" -v edge="$incumbent:443" -v base="$3" -v isolated="$isolated_edge" \
+        -v report="${4:-0}" -v handshake="${5:-0}" -v pinned="$pinned" -v done_client="${6:-}" \
+        -v private_incumbent="$private_incumbent" '
+    $1=="old" && !header {if(NF!=3 || old[$2 SUBSEP $3]++)bad="baseline"; next}
+    $1=="retiring" && !header {
+      key=$2 SUBSEP $3
+      if(!pinned || NF!=4 || old[key]++)bad="baseline"
+      retiring[key]=$4
+      next
+    }
     $1=="Proto" && /PID\/Program/ {header++; next}
     $1~/^tcp/ {
       l=$4; r=$5; sub(/^::ffff:/,"",l); sub(/^::ffff:/,"",r)
-      if(!header || NF!=7)bad=1
-      if(r==edge && $6!="TIME_WAIT" && $7=="-")bad=1
+      if(!header || NF!=7)bad="format"
+      if(isolated!="" || private_incumbent) {
+        if($6=="TIME_WAIT")next
+        if(l~/^127[.]0[.]0[.]1:1917[01]$/ || r~/^127[.]0[.]0[.]1:1917[01]$/)bad="competing"
+        if(isolated!="") {
+          if(r==isolated)bad="competing"
+          next
+        }
+        if(r!=edge)next
+      }
+      if(done_client && ((l==done_client && r=="127.0.0.1:1070") ||
+         (r==done_client && l=="127.0.0.1:1070"))) {
+        if($6=="TIME_WAIT" && $7=="-" && !$2 && !$3)retired++
+        else if($6!="ESTABLISHED" || $7=="-")bad="owner_missing"
+      }
+      if(r==edge && $6!="TIME_WAIT") {
+        if($6=="SYN_SENT" || $6=="SYN_RECV")edge_open++
+        else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)edge_close++
+        if($7=="-")bad="owner_missing"
+        else if(index($7,owner)!=1)bad="other_owner"
+      }
       if(index($7,client)==1 && r=="127.0.0.1:1070" && $6=="ESTABLISHED"){c=l; nc++}
       if(index($7,owner)!=1)next
       key=l SUBSEP r
-      if($6!="ESTABLISHED")transient++
-      if(seen[key]++)bad=1
+      # A quiescent half-close on another IPv4 tuple can persist for minutes.
+      # Pin its exact state across the entire baseline and transfer. No new,
+      # missing, reactivated or queued tuple can match this exception.
+      if(pinned && $2=="0" && $3=="0" && l~/^[0-9.]+:[0-9]+$/ && r~/^[0-9.]+:[0-9]+$/ &&
+         l!~/:1070$/ && r!~/:1070$/ && r!=edge && l!=edge &&
+         $6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/ &&
+         (base || ((key in retiring) && retiring[key]==$6))) {
+        if(seen[key]++)bad="duplicate"
+        if(base)print "retiring",l,r,$6
+        next
+      }
+      if(key in retiring)bad="baseline"
+      if($6!="ESTABLISHED") {
+        transient++
+        if(r==edge)edge_transition++
+        else if(l=="127.0.0.1:1070")inlet_transition++
+        else other_transition++
+        if($6=="SYN_SENT" && r==edge && !(key in old))opening++
+        else if($6~/^(FIN_WAIT1|FIN_WAIT2|CLOSE_WAIT|LAST_ACK|CLOSING)$/)closing++
+      }
+      if(seen[key]++)bad="duplicate"
       if(base){print "old",l,r; next}
       if(key in old)next
       if(l=="127.0.0.1:1070"){ingress[r]++; ni++; next}
       if(r!=edge || l!~/^[0-9.]+:[0-9]+$/)unexpected++
+      else target++
       dial=l; n++
     }
     END {
       for(l in old)if(!(l in seen))lost++
+      if(handshake && !base && header==1 && !bad && !unexpected && !lost &&
+         transient==1 && opening==1 && n==1 && nc==1 && ni==1 && ingress[c]==1) {
+        print "pending",c,dial
+        exit 0
+      }
       if(header!=1 || bad || transient || unexpected || lost || n>1 || nc>1 || ni>1) {
+        if(report && edge_open)print "EDGE_REJECT=opening" > "/dev/stderr"
+        if(report && edge_close)print "EDGE_REJECT=closing" > "/dev/stderr"
+        if(report && (target>1 || ni>1 || nc>1 || bad=="other_owner"))print "EDGE_REJECT=competing" > "/dev/stderr"
+        if(report && n)printf "CAL_DIALS=target:%d other:%d\n",target,unexpected > "/dev/stderr"
+        if(report && (header!=1 || bad))printf "CAL_INVALID=%s\n",(header!=1 ? "header" : bad) > "/dev/stderr"
+        if(report && transient)printf "CAL_TRANSIENT=%s\n", (opening ? "opening" : (closing ? "closing" : "other")) > "/dev/stderr"
+        if(report && transient)printf "CAL_SCOPE=edge:%d inlet:%d other:%d\n",edge_transition,inlet_transition,other_transition > "/dev/stderr"
         if(report)printf "ordinary_frame invalid=%d transient=%d unexpected=%d lost=%d outbound=%d caller=%d inbound=%d\n",
           (header!=1 || bad),transient,unexpected,lost,n,nc,ni > "/dev/stderr"
         exit 1
       }
-      if(!base && n==1 && nc==1 && ingress[c]==1)print c,dial
+      if(retired && (retired!=1 || n || nc || ni))exit 1
+      if(pinned && retired==1 && !base && !handshake)print "closed"
+      else if(!base && n==1 && nc==1 && ingress[c]==1)print c,dial
     }'
 }
 
 drill_baseline() {
-  local attempt before anchor snapshot
+  local attempt before anchor snapshot private=0 a b c d e f
+  if [[ ${measure:-} == --measure-retest || ${measure:-} == --measure-renew ]] &&
+     [[ ${port:-} == 19170 || ${port:-} == 19171 ]] &&
+     declare -F cfip_private_sockets >/dev/null && declare -F cfip_observe_frame >/dev/null; then
+    private=1
+  fi
   delta=0
   # Wait for two matching snapshots before spending bytes on a diagnostic.
   # Six-leg replays keep their original timing and total budget.
   for ((attempt=1; attempt<=10; attempt++)); do
     drill_require_time 4
     if opens=$(drill_opens) && prior=$(drill_delta_frame "" 0 1) &&
-       before=$(drill_opens) && [[ $before == "$opens" ]]; then
+       before=$(drill_opens) && [[ $before == "$opens" || $private == 1 ]]; then
       if (( !account )); then delta=1; return; fi
-      if [[ -n ${anchor+x} && $anchor == "$opens" && $snapshot == "$prior" ]]; then
-        delta=1
-        return
+      if (( private )); then
+        read -r c d <<<"$opens"
+        read -r e f <<<"$before"
+        if (( e < c || f < d )); then die "TCP counter reset"; fi
       fi
-      anchor=$opens
+      if [[ -n ${anchor+x} && $snapshot == "$prior" ]]; then
+        if (( private )); then
+          # Recheck the empty candidate edge independently of netstat before
+          # accepting the baseline. The private child has not started yet.
+          read -r a b <<<"$anchor"
+          if (( c < a || d < b )); then die "TCP counter reset"; fi
+          if [[ $port == 19171 ]] && declare -F cfip_candidate_clear >/dev/null; then
+            cfip_candidate_clear "$candidate" || die "candidate edge busy before transfer"
+          fi
+          printf 'PRIVATE_OPENS=%d %d %d\n' "$((attempted_legs+1))" "$((e-a))" "$((f-b))"
+          return 0
+        fi
+        if [[ $anchor == "$opens" ]]; then
+          delta=1
+          return
+        fi
+      fi
+      anchor=$before
       snapshot=$prior
     else
       unset anchor
@@ -465,8 +629,165 @@ drill_baseline() {
   die "ordinary baseline busy; leg=$((completed_legs+1)) skipped completed_legs=$completed_legs verified_bytes=$((completed_legs*object_bytes))"
 }
 
+# Require a quiet interval before charging an active group. This cannot
+# establish transfer attribution, which is checked separately on each leg.
+drill_quiet_window() {
+  local first snapshot final i current stable=0 last_change=frame edge_before edge_after changed
+  local a b c d prev total_active=0 total_passive=0 scoped=0
+  local anchor_opens anchor_scope
+  unset quiet_edge quiet_prior quiet_opens quiet_scope
+  quiet_issue=counters
+  first=$(drill_opens) || return 1
+  prev=$first
+  quiet_issue=frame
+  snapshot=$(drill_delta_frame "" 0 1 1) || return 1
+  if declare -F cfip_edge_snapshot >/dev/null; then
+    edge_before=$(cfip_edge_snapshot "$incumbent") || return 1
+    if [[ ${measure:-} == --calibration-window || ${measure:-} == --calibrate-active ]] &&
+       declare -F cfip_observe_frame >/dev/null; then
+      scoped=1
+    fi
+  fi
+  for i in 1 2 3 4 5 6; do
+    drill_require_time 5
+    sleep 1 || return 1
+    # For the first production leg, bracket the last two matching frames
+    # with the same counters and scope required for a separate baseline.
+    if (( scoped && stable == 1 )) && [[ ${1:-} == baseline ]]; then
+      quiet_issue=frame
+      anchor_scope=$(cfip_scope_snapshot) || return 1
+      quiet_issue=counters
+      anchor_opens=$(drill_opens) || return 1
+      [[ $anchor_opens =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+      read -r a b <<<"$prev"
+      read -r c d <<<"$anchor_opens"
+      (( c >= a && d >= b )) || return 1
+    fi
+    quiet_issue=frame
+    final=$(drill_delta_frame "" 0 1 1) || return 1
+    changed=0
+    if [[ -n ${edge_before+x} ]]; then
+      edge_after=$(cfip_edge_snapshot "$incumbent") || return 1
+      if [[ $edge_before != "$edge_after" ]]; then
+        changed=1
+        last_change=edge_change
+        if [[ $(cut -d' ' -f1-3 <<<"$edge_before") == "$(cut -d' ' -f1-3 <<<"$edge_after")" ]]; then
+          last_change=edge_activity
+        fi
+      fi
+    fi
+    quiet_issue=counters
+    current=$(drill_opens) || return 1
+    # No request exists yet. Only the independent, stationary edge and
+    # unchanged proxy can isolate background opens during this precheck.
+    if (( scoped )); then
+      [[ $prev =~ ^[0-9]+\ [0-9]+$ && $current =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+      read -r a b <<<"$prev"
+      read -r c d <<<"$current"
+      (( c >= a && d >= b )) || return 1
+      if (( stable == 1 )) && [[ ${anchor_opens+x} ]]; then
+        local x y
+        read -r x y <<<"$anchor_opens"
+        (( c >= x && d >= y )) || return 1
+      fi
+      prev=$current
+    fi
+    if (( changed )) || [[ $snapshot != "$final" || ( $scoped == 0 && $first != "$current" ) ]]; then
+      if (( !changed )); then
+        last_change=tcp_change
+        if [[ $snapshot != "$final" ]]; then last_change=socket_change; fi
+      fi
+      stable=0
+      total_active=0 total_passive=0
+      # Restart all three observations together, even after an edge-only change.
+      first=$current
+      quiet_issue=frame
+      snapshot=$(drill_delta_frame "" 0 1 1) || return 1
+      if [[ -n ${edge_before+x} ]]; then
+        edge_before=$(cfip_edge_snapshot "$incumbent") || return 1
+      fi
+    else
+      if (( scoped )); then
+        total_active=$((total_active+c-a))
+        total_passive=$((total_passive+d-b))
+      fi
+      stable=$((stable+1))
+      if (( stable == 3 )); then
+        if (( scoped )); then quiet_edge=$edge_after; fi
+        if [[ ${anchor_opens:-} == "$current" && ${anchor_scope+x} ]]; then
+          quiet_prior=$final quiet_opens=$current quiet_scope=$anchor_scope
+        fi
+        if (( total_active || total_passive )); then
+          printf 'CAL_PRE_OPENS=%d %d\n' "$total_active" "$total_passive"
+        fi
+        return 0
+      fi
+    fi
+  done
+  quiet_issue=$last_change
+  return 1
+}
+
+# A successful window can go stale while netstat waits for two stable reads.
+# Bind the first reservation to the last quiet observation, including an empty set.
+drill_confirm_quiet_edge() {
+  [[ ${quiet_edge+x} && ${edge_baseline+x} ]] || return 1
+  cfip_compare_edge "$edge_baseline" "$quiet_edge"
+}
+
+# Retry only before reservation. A closing connection must disappear before a
+# fresh uninterrupted quiet window starts. Never join frames across a gap.
+drill_wait_quiet() {
+  local attempt limit=3 deadline
+  if [[ ${measure:-} == --calibrate-active || ${measure:-} == --calibration-window ]]; then
+    drill_require_time 6
+    deadline=$((tick+15))
+    limit=8
+  fi
+  for ((attempt=1; attempt<=limit; attempt++)); do
+    if drill_quiet_window "$@"; then return 0; fi
+    # Delimit rejected observations even when the deadline prevents a last pass.
+    printf 'CAL_RETRY=%d %s\n' "$attempt" "$quiet_issue" >&2
+    if (( attempt == limit )); then return 1; fi
+    # A burst can change a complete frame as well as interrupt one. Retry
+    # only before reservation, with fresh counters, tuples and edge owners.
+    case "$quiet_issue" in
+      frame) ;;
+      tcp_change|socket_change|edge_change|edge_activity)
+        [[ -n ${deadline:-} ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+    drill_require_time 6
+    # Limit retry starts. The final pass retains its own complete diagnostics.
+    if [[ -n ${deadline:-} ]]; then
+      if (( tick+1 >= deadline )); then return 1; fi
+      if (( tick+7 >= deadline )); then limit=$((attempt+1)); fi
+    fi
+    sleep 1 || return 1
+  done
+}
+
+drill_transfer_baseline() {
+  unset scope_before
+  if [[ $port == 1070 ]] && (( !attempted_legs )); then
+    drill_wait_quiet baseline || die "production baseline busy before reservation reason=$quiet_issue"
+    if [[ ${quiet_prior+x} && ${quiet_scope+x} && -n ${quiet_opens:-} ]]; then
+      prior=$quiet_prior opens=$quiet_opens scope_before=$quiet_scope delta=1
+      return 0
+    fi
+  fi
+  if [[ $port == 1070 ]] && declare -F cfip_scope_snapshot >/dev/null; then
+    scope_before=$(cfip_scope_snapshot) || unset scope_before
+  fi
+  drill_baseline
+}
+
 drill_note_frame() {
-  if [[ -n $observed && $1 != "$observed" ]]; then
+  if [[ $1 == closed && ${2:-0} == 1 ]]; then
+    # A terminal snapshot is never a new observation. No later live frame
+    # may reuse the tuple, even if all three port numbers match.
+    production_closed=1
+  elif [[ ${production_closed:-0} == 1 || ( -n $observed && $1 != "$observed" ) ]]; then
     delta=0
   elif [[ -n $1 ]]; then
     observed=$1
@@ -474,9 +795,16 @@ drill_note_frame() {
   fi
 }
 
+drill_production_complete() {
+  [[ $measure == --calibrate-active && $port == 1070 && -n $observer_id &&
+     $observed == "$byte_pair" && ( -z $pending_pair || $pending_pair == "$observed" ) ]] &&
+    (( delta && linked >= 2 && observer_frames == byte_frames && loop_frames >= 2 &&
+       loop_frames <= observer_frames )) && drill_body_complete
+}
+
 # Independent byte check for the ordinary leg. Ignore unrelated traffic
 # outside the measured edge, but reject a second new dial to the same edge.
-# Keep the aggregate TCP-open veto in drill_current_result independent.
+# The aggregate TCP counters remain an independent veto at completion.
 drill_flow_pair() {
   { printf '%s\n' "$prior"; drill_timeout 3 netstat -ntp 2>/dev/null; } |
     awk -v owner="$pid/" -v client="$curl_pid/" -v edge="$incumbent:443" '
@@ -517,18 +845,47 @@ drill_reset_body() {
   : >"$tmp/body"
 }
 
+drill_body_complete() {
+  local size
+  drill_budgeted || return 1
+  (( byte_valid && byte_frames >= 2 )) && [[ -n $byte_pair ]] || return 1
+  size=$(wc -c <"$tmp/body") || return 1
+  (( size == object_bytes ))
+}
+
 drill_note_bytes() {
   local pair=${1:-} size reply
   [[ -s $tmp/body ]] || return 0
   drill_require_time 7
   size=$(wc -c <"$tmp/body") || { byte_issue=size; return 1; }
+  # A completed body may outlive its socket. Never count it as another live frame.
+  if [[ $measure == --calibrate-active ]] && (( size == object_bytes && byte_frames >= 2 )); then
+    return 0
+  fi
   if [[ -z $pair ]]; then pair=$(drill_flow_pair) || { byte_issue=pair; return 1; }; fi
   reply=$(drill_reply_bytes "$pair") || { byte_issue=counter_read; return 1; }
   [[ -z $byte_pair || $pair == "$byte_pair" ]] || { byte_issue=pair; return 1; }
   (( size >= last_size && reply >= last_reply && reply >= size && reply <= 26214400 )) ||
     { byte_issue=progress; return 1; }
+  if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
+    cfip_observe_frame "$pair" "$size" "$reply" || { byte_issue=identity; return 1; }
+  fi
   if (( size > last_size && reply > last_reply )); then byte_frames=$((byte_frames+1)); fi
   byte_pair=$pair last_size=$size last_reply=$reply
+}
+
+drill_abort_unattributed() {
+  local size
+  # Never signal a proxy here. EXIT reaps only the registered child after
+  # checking its parent and birth time. The file may grow before cleanup.
+  [[ $measure == --calibrate-active && $port == 1070 && $byte_valid == 0 ]] &&
+    declare -F cfip_observe_rejection >/dev/null || return 0
+  cfip_observe_rejection >&2
+  printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${byte_issue:-frame_lost}" "$byte_frames" >&2
+  if size=$(wc -c <"$tmp/body") && (( size >= 0 && size <= object_bytes )); then
+    printf 'CAL_ABORT=%d body_min=%d\n' "$attempted_legs" "$size" >&2
+  fi
+  die "calibration byte attribution rejected"
 }
 
 drill_byte_result() {
@@ -543,7 +900,9 @@ drill_byte_result() {
     return 0
   fi
   printf ' byte_check=unknown byte_frames=%d' "$byte_frames"
-  if [[ ${measure:-} == --measure-retest ]]; then printf ' byte_issue=%s' "$issue"; fi
+  if drill_budgeted; then
+    printf ' byte_issue=%s' "$issue"
+  fi
 }
 
 # VM36 sleep accepts whole seconds only. A private empty pipe gives Bash
@@ -556,7 +915,7 @@ drill_poll_init() {
 
 drill_poll_wait() {
   local unused
-  if [[ $measure == --measure-retest ]] && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
+  if drill_budgeted && (( byte_valid && byte_frames < 2 && fast_polls < 8 )); then
     fast_polls=$((fast_polls+1))
     if read -r -t 0.25 -u "$poll_fd" unused; then return 1; else [[ $? == 142 ]]; fi
   else
@@ -572,9 +931,13 @@ drill_current_result() {
   fi
   read -r active passive <<<"$opens"
   read -r current accepted <<<"$after"
-  if (( delta && linked >= 2 )) && [[ $observed == "127.0.0.1:$local_port "* ]] &&
-     drill_counter_match "$opens" "$after"; then
-    printf ' corroborated_peer=%s:443 socket_delta=1' "$incumbent"
+  if (( delta && linked >= 2 )) && [[ $observed == "127.0.0.1:$local_port "* ]]; then
+    if (( account )) && [[ ${port:-} == 1070 && ${measure:-} == --calibrate-active ]] &&
+       declare -F cfip_scope_verify >/dev/null && ! cfip_scope_verify; then
+      printf ' scope=unverified'
+    elif drill_counter_match "$opens" "$after"; then
+      printf ' corroborated_peer=%s:443 socket_delta=1' "$incumbent"
+    fi
   fi
   if (( account )); then
     printf ' active_delta=%d passive_delta=%d matching_frames=%d continuous=%d' \
@@ -599,6 +962,13 @@ drill_transfer_phases() {
     }'
 }
 
+drill_allow_fallback() {
+  [[ $measure == --measure-retest && $port == 19170 && $mode == isolated_fixed_incumbent &&
+     ( $attempted_legs == 1 || $attempted_legs == 4 ) &&
+     $rc =~ ^(6|7|28|35|52|55|56)$ && $http =~ ^(000|200)$ &&
+     $bytes =~ ^[0-9]{1,8}$ && $bytes == "$1" && $bytes -lt 20971520 ]]
+}
+
 drill_transfer_diagnostic() {
   local status=rejected
   if [[ $rc == 0 && $http == 200 && $bytes == "$object_bytes" && $1 == "$object_bytes" &&
@@ -606,7 +976,7 @@ drill_transfer_diagnostic() {
     status=complete
   fi
   printf 'leg=%d mode=%s transfer=%s rc=%s http=%s bytes=%s file_bytes=%s elapsed=%s %s\n' \
-    "$((completed_legs+1))" "$mode" "$status" "$rc" "$http" "$bytes" "$1" "$elapsed" \
+    "${attempted_legs:-1}" "$mode" "$status" "$rc" "$http" "$bytes" "$1" "$elapsed" \
     "$(drill_transfer_phases "$tls_ready" "$first_byte" "$elapsed" "$bytes")" >&2
   [[ $status == complete ]]
 }
@@ -694,6 +1064,8 @@ drill_limits "${2:-}"
 . /root/cf-dns-speedup/router-candidate-gate.sh
 candidate=$1
 measure=${2:-}
+# Both calibration layouts use the identical locks, observer and cleanup path.
+if [[ $measure == --calibrate-pair ]]; then measure=--calibrate-active; fi
 drill_init
 if [[ -n $measure ]]; then
   drill_begin
@@ -726,7 +1098,9 @@ for slot in auto auto1 auto2 auto3 auto4; do
   name=$slot.greentraceifm.top
   drill_lookup_slot "$name" 127.0.0.1 || die "local slot resolver failed"
   ip=$resolved_slot
-  is_cloudflare_ipv4 "$ip" && [[ $ip != "$candidate" && ! ${occupied[$ip]+x} ]] ||
+  is_cloudflare_ipv4 "$ip" && [[ ! ${occupied[$ip]+x} ]] &&
+    [[ $ip != "$candidate" || ( $slot == auto && ( $measure == --calibrate-active ||
+      $measure == --calibration-window || $measure == --calibration-environment ) ) ]] ||
     die "unexpected slot or candidate already occupied"
   for resolver in 192.168.1.1 1.1.1.1; do
     drill_lookup_slot "$name" "$resolver" || die "slot resolver failed"
@@ -738,12 +1112,61 @@ for slot in auto auto1 auto2 auto3 auto4; do
 done
 
 compgen -G '/tmp/cfip-profile-drill.*' >/dev/null && die "previous drill still present"
+if drill_budgeted || [[ $measure == --calibration-window || $measure == --calibration-environment ]]; then
+  declare -F cfip_observe_frame >/dev/null && [[ $(uname -m) == x86_64 &&
+    -r /proc/net/tcp6 && -r /proc/net/tcp && -r /proc/$pid/fdinfo ]] ||
+    die "flow observer unavailable"
+fi
+calibration_environment() {
+  local pw xr deps binary
+  pw=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) || return 1
+  xr=$(drill_timeout 4 "$parser" version) || return 1
+  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == 'Xray 26.11.9 '* ]] || return 1
+  binary=$(sha256sum <"$parser") || return 1
+  deps=$(sha256sum "$(command -v curl)" "$(command -v bash)" "$(command -v jq)" \
+    "$(command -v flock)" "$(command -v awk)") || return 1
+  local value hash
+  for value in "$pw" "$xr" "$deps"; do
+    hash=$(printf '%s' "$value" | sha256sum) || return 1
+    printf '%s ' "${hash%% *}"
+  done
+  printf '%s %s' "${binary%% *}" "${baseline_sha%% *}"
+}
+if [[ $measure == --calibration-environment ]]; then
+  [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
+  baseline_sha=$(sha256sum <"$RUNTIME_JSON")
+  fingerprint=$(calibration_environment) || die "calibration environment rejected"
+  drill_require_time 5
+  drill_runtime_intact && [[ $(sha256sum <"$RUNTIME_JSON") == "$baseline_sha" ]] ||
+    die "production changed"
+  drill_close_locks || die "project lock release failed"
+  printf 'CAL_ENV=%s\n' "$fingerprint"
+  exit 0
+fi
+if [[ $measure == --calibration-window || $measure == --calibrate-active ]]; then
+  [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
+  if [[ $measure == --calibration-window ]]; then
+    drill_wait_quiet || die "production baseline busy before reservation reason=$quiet_issue"
+    drill_runtime_intact || die "production changed"
+    echo 'CAL_WINDOW=quiet reserved=0 observed=0 qualified=0'
+    exit 0
+  fi
+fi
 registering=1
 tmp=$(mktemp -d /tmp/cfip-profile-drill.XXXXXXXX)
 drill_arm_guard || die "private cleanup guard unavailable"
 drill_registered
 cp -- "$RUNTIME_JSON" "$tmp/baseline"
 baseline_sha=$(sha256sum <"$tmp/baseline")
+if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
+  initial_environment=$(calibration_environment) || die "calibration environment rejected"
+  if [[ ${cfip_scheduled_env+x} ]]; then
+    [[ $cfip_scheduled_env == "$initial_environment" ]] || die "calibration environment rejected"
+  fi
+  if [[ $measure == --measure-renew ]]; then
+    [[ ${cfip_renew_env:-} == "$initial_environment" ]] || die "calibration environment rejected"
+  fi
+fi
 cp -- "$tmp/baseline" "$tmp/profile.json"
 check_config() {
   local output
@@ -827,27 +1250,46 @@ if [[ -n $measure ]]; then
       $4~/:(19170|19171)$/ {if(index($7,owner)!=1 || $4!~/^127[.]0[.]0[.]1:/) bad=1; n++}
       END{exit (bad || n!=2)}' || die "unexpected private listeners"
   }
-  if [[ $measure == --measure-retest ]]; then drill_poll_init || die "poll timer unavailable"; fi
+  if drill_budgeted; then
+    drill_poll_init || die "poll timer unavailable"
+  fi
   for port in "${ports[@]}"; do
-    if [[ $measure == --measure-retest ]]; then
+    if (( incumbent_failed )) && [[ $port == 19170 ]]; then break; fi
+    if drill_budgeted; then
       awk 'NR==1 {exit !($1<1.0)}' /proc/loadavg || die "system busy"
-      drill_baseline
-      if (( !completed_legs )); then
-        ( APP_DIR=/root/cf-dns-speedup; reserve_pair_budget "$(date +%s)" "$object_bytes" ) ||
-          die "shadow budget unavailable"
-        echo RETEST_RESERVED=83886080
+      drill_transfer_baseline
+      if [[ $port == 1070 ]]; then
+        edge_baseline=$(cfip_edge_snapshot "$incumbent") ||
+          die "production edge busy before transfer reason=frame"
+        if declare -F cfip_scope_snapshot >/dev/null; then
+          [[ ${scope_before+x} ]] && scope_check=$(cfip_scope_snapshot) && cfip_scope_compare "$scope_before" "$scope_check" ||
+            die "production edge busy before transfer reason=frame"
+          scope_before=$scope_check
+        fi
+        if (( !attempted_legs )); then
+          drill_confirm_quiet_edge || die "production edge busy before reservation reason=window_changed"
+        fi
+        saved_prior=$prior
+      fi
+      if (( !attempted_legs )); then
+        drill_reserve || die "shadow budget unavailable"
       fi
     fi
+    attempted_legs=$((attempted_legs+1))
     auth=(); peer=unknown; tuple=unknown; mode=production_socks_1070
-    delta=0; linked=0; prior=""; observed=""; corroboration=""
+    delta=0; linked=0; prior=""; observed=""; corroboration=""; pending_pair=""
     byte_pair="" byte_frames=0 byte_valid=1 last_size=0 last_reply=0 byte_edge=$incumbent
-    byte_issue="" fast_polls=0
+    byte_issue="" fast_polls=0 production_closed=0
+    observer_id="" observer_trace="" observer_frames=0 observer_issue=""
+    loop_sent=0 loop_received=0 loop_frames=0
     if [[ $port != 1070 ]]; then
       auth=(--config "$tmp/curl.conf")
       mode=isolated_fixed_incumbent; expected=$incumbent
       if [[ $port == 19171 ]]; then mode=isolated_fixed_candidate; expected=$candidate; fi
       byte_edge=$expected
       start_private
+    elif [[ $measure == --calibrate-active ]]; then
+      prior=$saved_prior delta=1
     else
       drill_baseline
     fi
@@ -879,11 +1321,17 @@ if [[ -n $measure ]]; then
       drill_require_time
       (( tick <= leg_end )) || die "download deadline exceeded"
       if (( account && byte_valid && port == 1070 )); then
-        drill_note_bytes || byte_valid=0
+        if ! drill_note_bytes; then
+          byte_valid=0
+          drill_abort_unattributed
+        fi
       fi
       if [[ $port != 1070 ]]; then
         drill_require_time 4
         drill_owned_child "$probe_pid" "$probe_birth" || die "private process changed"
+        # Only a body already complete before netstat can explain a closed socket.
+        private_done=0
+        if (( account )) && drill_body_complete; then private_done=1; fi
         # Isolated process, one caller, mux off. Reject additional sockets,
         # including another private lane or an unexpected outbound.
         frame=$(drill_timeout 3 netstat -ntp 2>/dev/null | awk -v xp="$probe_pid/" -v cp="$curl_pid/" \
@@ -900,17 +1348,25 @@ if [[ -n $measure ]]; then
         if [[ -n $frame ]]; then
           [[ -z $cl || $frame == "$cl $tuple" ]] || die "private connection changed"
           read -r cl tuple <<<"$frame"
-          if (( account && byte_valid )); then drill_note_bytes "$frame" || byte_valid=0; fi
-        elif (( account )) && [[ -n $cl || -s $tmp/body ]]; then
+          if (( account && byte_valid && !private_done )); then drill_note_bytes "$frame" || byte_valid=0; fi
+        elif (( account && !private_done )) && [[ -n $cl || -s $tmp/body ]]; then
           if (( byte_valid )); then byte_issue=frame_lost; fi
           byte_valid=0
         fi
       elif (( delta )); then
         drill_require_time 4
-        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1); then
+        handshake=0
+        if [[ $measure == --calibrate-active && -z $observed && ! -s $tmp/body ]]; then handshake=1; fi
+        terminal=0 done_client=""
+        if drill_production_complete; then terminal=1 done_client=${observed% *}; fi
+        if ! frame=$(drill_delta_frame "$prior" "$curl_pid" 0 1 "$handshake" "$done_client"); then
           delta=0
+        elif [[ $frame != closed && -n $pending_pair && ${frame#pending } != "$pending_pair" ]]; then
+          delta=0
+        elif [[ $frame == "pending "* ]]; then
+          pending_pair=${frame#pending }
         else
-          drill_note_frame "$frame"
+          drill_note_frame "$frame" "$terminal"
         fi
       fi
       drill_poll_wait || die "poll timer failed"
@@ -932,8 +1388,42 @@ if [[ -n $measure ]]; then
       sha=unknown
       if [[ -f $tmp/body ]]; then sha=$(sha256sum <"$tmp/body"); sha=${sha%% *}; fi
       file_bytes=$(wc -c <"$tmp/body")
-      drill_transfer_diagnostic "${file_bytes//[[:space:]]/}" ||
-        die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
+      if ! drill_transfer_diagnostic "${file_bytes//[[:space:]]/}"; then
+        drill_allow_fallback "${file_bytes//[[:space:]]/}" ||
+          die "incomplete or changed object mode=$mode rc=$rc http=$http bytes=$bytes"
+        drill_owned_child "$probe_pid" "$probe_birth" || die "private child changed"
+        drill_stop_child "$probe_pid" "$probe_birth" || die "private child failed to stop"
+        probe_pid=""
+        incumbent_failed=$attempted_legs
+        timing=" timing=candidate_only_v1"
+        printf 'INCUMBENT_FAILED=%d\n' "$incumbent_failed"
+        continue
+      fi
+      if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
+        if [[ $corroboration != *" byte_check=consistent "* ]]; then
+          cfip_observe_rejection >&2
+          printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${corroboration##* byte_issue=}" "$byte_frames" >&2
+          die "calibration byte attribution rejected"
+        fi
+        cfip_observe_finish || die "calibration flow identity rejected"
+      fi
+      if [[ $measure == --calibrate-active ]]; then
+        if [[ $port == 1070 ]]; then
+          if [[ $corroboration != *" corroborated_peer=$incumbent:443 socket_delta=1 "* ]]; then
+            if [[ $corroboration == *" opens=unavailable"* ]]; then issue=counters_unavailable
+            elif [[ $corroboration == *" scope=unverified"* ]]; then issue=scope_unverified
+            elif (( !delta )); then issue=frame_ambiguous
+            elif (( linked < 2 )); then issue=few_frames
+            elif [[ $observed != "127.0.0.1:$local_port "* ]]; then issue=caller_mismatch
+            else issue=tcp_counts
+            fi
+            printf 'CAL_PEER_REJECT=%s\n' "$issue" >&2
+            die "calibration production peer rejected"
+          fi
+        else
+          [[ $port == 19170 && $peer == "$incumbent:443" ]] || die "calibration isolated peer rejected"
+        fi
+      fi
       rate=$(awk -v t="$elapsed" -v limit="$budget" -v size="$object_bytes" \
         'BEGIN{if(t<=0 || t>limit)exit 1; printf "%.3f",size/1048576/t}')
       [[ $port == 1070 || $peer != unknown ]] || die "unattributed private leg"
@@ -948,5 +1438,10 @@ if [[ -n $measure ]]; then
       probe_pid=""
     fi
   done
+fi
+if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
+  final_environment=$(calibration_environment) || die "calibration environment rejected"
+  [[ $initial_environment == "$final_environment" ]] || die "calibration environment rejected"
+  printf 'CAL_ENV=%s\n' "$final_environment"
 fi
 drill_finish

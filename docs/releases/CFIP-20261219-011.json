@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-011",
+  "reason": "The first verified TLS handshake ended with an ambiguous outbound delta. The old receipt could not distinguish a missing snapshot, concurrent traffic, or an identity change.",
+  "scope": ["TLS-only refusal reasons", "require final comparison command success", "pinned helpers", "synthetic and loopback tests", "operations and audit evidence"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --observe-tls or restore the 010 driver, both helpers and dependency pins together. No persistent install.",
+  "pending": "Check the new diagnostic against the live path after review and CI. A diagnostic cannot establish request binding, egress, calibration or production eligibility."
+}

@@ -71,12 +71,19 @@ class Arrival:
 
 
 class LabOrigin(http.server.ThreadingHTTPServer):
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), Origin)
+    def __init__(self, port=0, upstream_ip=LOOPBACK):
+        super().__init__((LOOPBACK, port), Origin)
+        self.upstream_ip = upstream_ip
         self.arrivals = []
         self.arrival_lock = threading.Lock()
         self.body_gates = {}
         self.fixed_gate = None
+        self.midpoint = None
+        self.tls_context = None
+        self.tls_outcomes = []
+        self.allow_pair_head = False
+        self.pair_checkpoint = None
+        self.curl_expected = False
         self.handler_failed = threading.Event()
 
     def received(self, request):
@@ -88,24 +95,90 @@ class LabOrigin(http.server.ThreadingHTTPServer):
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
+    def setup(self):
+        # Do not read any of the inner ClientHello into the PROXY header buffer.
+        if getattr(self.server, "tls_context", None):
+            self.rbufsize = 0
+        super().setup()
+
     def handle(self):
         # Freedom writes its inbound TCP source, then its origin destination.
         # This is read before HTTP on the very same accepted stream.
         header = self.rfile.readline(108)
-        match = re.fullmatch(rb"PROXY TCP4 127\.0\.0\.1 127\.0\.0\.1 (\d{1,5}) (\d{1,5})\r\n", header)
+        source = re.escape(self.server.upstream_ip.encode("ascii"))
+        match = re.fullmatch(rb"PROXY TCP4 " + source + rb" 127\.0\.0\.1 (\d{1,5}) (\d{1,5})\r\n", header)
         if not match or int(match[2]) != self.server.server_port or not 0 < int(match[1]) <= 65535:
             return
-        self.upstream_source = (LOOPBACK, int(match[1]))
+        self.upstream_source = (self.server.upstream_ip, int(match[1]))
+        context = getattr(self.server, "tls_context", None)
+        if context:
+            self.rfile.close()
+            self.wfile.close()
+            with context.wrap_socket(self.connection, server_side=True) as tls:
+                self.connection = tls
+                self.rfile = tls.makefile("rb")
+                self.wfile = tls.makefile("wb", buffering=0)
+                super().handle()
+                with self.server.arrival_lock:
+                    self.server.tls_outcomes.append((self.upstream_source, len(self.raw_requestline)))
+            return
         super().handle()
 
+    def checkpoint(self, stage):
+        if self.server.pair_checkpoint:
+            self.server.pair_checkpoint(self.pair_id, self.upstream_source, self.client_address, stage)
+
+    def do_HEAD(self):
+        if self.path == "/finish" and getattr(self, "body_sent", False):
+            if (self.headers.get_all("Host") != [FIXED_HOST] or self.request_version != "HTTP/1.1"
+                    or self.headers.get_all("Connection") != ["close"]
+                    or self.headers.get_all("X-Lab-Request") != [self.pair_id]):
+                self.send_error(400)
+                return
+            self.checkpoint("finish")
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.send_header("X-Lab-Request", self.pair_id)
+            self.end_headers()
+            return
+        # Only the disconnected, address-preserving peer is allowed to issue
+        # a pre-body receipt. A second HEAD must not reuse this connection.
+        if (not self.server.allow_pair_head or not isinstance(self.connection, ssl.SSLSocket)
+                or self.path != "/20MiB" or self.headers.get_all("Host") != [FIXED_HOST]
+                or self.request_version != "HTTP/1.1" or hasattr(self, "pair_id")):
+            self.send_error(400)
+            return
+        self.pair_id = uuid.uuid4().hex
+        self.checkpoint("head")
+        self.close_connection = False
+        self.send_response(200)
+        self.send_header("Connection", "keep-alive")
+        self.send_header("Content-Length", str(len(OBJECT)))
+        self.send_header("X-Lab-Request", self.pair_id)
+        self.send_header("X-Lab-Source", "%s:%d" % self.upstream_source)
+        self.end_headers()
+
     def do_GET(self):
+        held = hasattr(self, "pair_id") and self.request_version == "HTTP/1.1"
+        if held:
+            if (hasattr(self, "body_sent") or self.headers.get_all("Host") != [FIXED_HOST]
+                    or self.headers.get_all("X-Lab-Request") or self.headers.get_all("Connection") != ["keep-alive"]):
+                self.send_error(400)
+                return
+            self.close_connection = False
+            self.connection.settimeout(12)
+        if self.server.curl_expected and (self.request_version != "HTTP/1.1" or
+                                          self.headers.get_all("Accept-Encoding") != ["identity"]):
+            self.send_error(400)
+            return
         if self.path != "/20MiB":
             self.send_error(404)
             return
         request = self.headers["X-Lab-Request"]
         fixed = request is None and self.headers["Host"] == FIXED_HOST
         if fixed:
-            request = uuid.uuid4().hex
+            request = self.pair_id if hasattr(self, "pair_id") else uuid.uuid4().hex
         if not re.fullmatch("[a-f0-9]{32}", request or ""):
             self.send_error(400)
             return
@@ -114,13 +187,31 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(OBJECT)))
         self.send_header("X-Lab-Origin-Peer", self.client_address[0])
+        if held:
+            self.send_header("Connection", "keep-alive")
         self.send_header("X-Lab-Request", request)
         self.end_headers()
         self.wfile.write(CHUNK)
+        if held and self.rfile.peek(1)[:1] != b"H":
+            # The client starts its pipelined HEAD only after both first-block
+            # snapshots. Leave the line buffered for the normal HTTP parser.
+            raise EvidenceError("missing held first-block release")
+        if held:
+            self.checkpoint("block")
         gate = self.server.fixed_gate if fixed else self.server.body_gates.get(request)
         if gate is not None and not gate.wait(timeout=30):
             return
-        self.wfile.write(memoryview(OBJECT)[len(CHUNK):])
+        offset = len(CHUNK)
+        if fixed and self.server.midpoint is not None:
+            middle, finish = self.server.midpoint
+            self.wfile.write(memoryview(OBJECT)[offset:len(OBJECT)//2])
+            middle.wait()
+            if not finish.wait(timeout=25):
+                return
+            offset = len(OBJECT)//2
+        self.wfile.write(memoryview(OBJECT)[offset:])
+        if held:
+            self.body_sent = True
 
     def log_message(self, *_):
         pass
@@ -154,6 +245,12 @@ def read_exact(stream, length):
 
 
 def owned_tcp(pid, state="01"):
+    return set(owned_ipv4(pid, "tcp", state))
+
+
+def owned_ipv4(pid, protocol, state):
+    if protocol not in {"tcp", "udp"}:
+        raise EvidenceError("unexpected socket table")
     inodes = set()
     for fd in Path(f"/proc/{pid}/fd").iterdir():
         try:
@@ -167,11 +264,14 @@ def owned_tcp(pid, state="01"):
         address, port = raw.split(":")
         return socket.inet_ntoa(bytes.fromhex(address)[::-1]), int(port, 16)
 
-    flows = set()
-    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+    flows = {}
+    for line in Path("/proc/net", protocol).read_text().splitlines()[1:]:
         row = line.split()
         if row[3] == state and row[9] in inodes:
-            flows.add((endpoint(row[1]), endpoint(row[2])))
+            conn = endpoint(row[1]), endpoint(row[2])
+            if conn in flows:
+                raise EvidenceError("ambiguous owned IPv4 socket")
+            flows[conn] = row[9]
     return flows
 
 
@@ -413,48 +513,158 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
                 raise AssertionError("test ingress failed to reject unauthorized client")
 
 
-def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None):
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock, sock.makefile("rb") as stream:
-        expected_auth = b"\x01\x00" if password is not None else b"\x05\x00"
-        if socks_auth(sock, stream, password) != expected_auth:
-            raise ConnectionError("SOCKS negotiation failed")
-        if on_connect:
-            on_connect(sock.getsockname())
-        name = (FIXED_HOST if request is None else f"{request}.route.test").encode("ascii")
-        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", origin_port))
-        prefix = read_exact(stream, 4)
-        if prefix[:3] != b"\x05\x00\x00":
-            raise ConnectionError("SOCKS connect failed")
-        address_size = {1: 4, 4: 16}.get(prefix[3])
-        if address_size is None:
-            if prefix[3] != 3:
-                raise AssertionError("unexpected SOCKS address type")
-            address_size = read_exact(stream, 1)[0]
-        read_exact(stream, address_size + 2)
+def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
+             tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None,
+             redirected=False, time_left=None, pair_head=None, before_close=None):
+    if before_close and (not pair_head or not first_block):
+        raise EvidenceError("live completion requires a witnessed lab pair")
+    if pair_head and (not tls_context or not before_get or request is not None or curl_cert or redirected):
+        raise EvidenceError("missing fixed TLS preflight")
+    if redirected and (port != origin_port or expected_peer != LOOPBACK or request is not None
+                       or password is not None or on_connect or observe_caller or curl_cert or not tls_context
+                       or not before_get or not first_block or not mid_body):
+        raise EvidenceError("redirect is limited to the fixed loopback TLS fixture")
+    if observe_caller and (curl_cert or not tls_context or not before_get):
+        raise EvidenceError("caller observations require both native socket checkpoints")
+    if curl_cert:
+        if not tls_context or request is not None or not before_get or not first_block or mid_body:
+            raise EvidenceError("libcurl requires fixed HTTPS and both checkpoints")
+        return curl_download(port, origin_port, password, curl_cert, before_get, first_block)
+    with contextlib.ExitStack() as stack:
+        sock = stack.enter_context(socket.create_connection((LOOPBACK, port),
+                                   timeout=min(10, time_left()) if time_left else 10))
+        stream = stack.enter_context(sock.makefile("rb"))
+        if not redirected:
+            expected_auth = b"\x01\x00" if password is not None else b"\x05\x00"
+            if socks_auth(sock, stream, password) != expected_auth:
+                raise ConnectionError("SOCKS negotiation failed")
+            if on_connect:
+                on_connect(sock.getsockname())
+            if observe_caller:
+                observe_caller(sock)
+            name = (FIXED_HOST if request is None else f"{request}.route.test").encode("ascii")
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", origin_port))
+            prefix = read_exact(stream, 4)
+            if prefix[:3] != b"\x05\x00\x00":
+                raise ConnectionError("SOCKS connect failed")
+            address_size = {1: 4, 4: 16}.get(prefix[3])
+            if address_size is None:
+                if prefix[3] != 3:
+                    raise AssertionError("unexpected SOCKS address type")
+                address_size = read_exact(stream, 1)[0]
+            read_exact(stream, address_size + 2)
+        if tls_context:
+            stream.close()
+            sock = stack.enter_context(tls_context.wrap_socket(sock, server_hostname=FIXED_HOST))
+            stream = stack.enter_context(sock.makefile("rb"))
+            if observe_caller:
+                observe_caller(sock)
+            if pair_head:
+                sock.sendall(f"HEAD /20MiB HTTP/1.1\r\nHost: {FIXED_HOST}\r\n\r\n".encode("ascii"))
+                if stream.readline(256) != b"HTTP/1.0 200 OK\r\n":
+                    raise EvidenceError("missing lab preflight")
+                response = http.client.parse_headers(stream)
+                if (response.get_all("Connection") != ["keep-alive"]
+                        or response.get_all("Content-Length") != [str(len(OBJECT))]):
+                    raise EvidenceError("invalid lab preflight")
+                pair_head((sock.getsockname(), sock.getpeername()), response)
+            if not before_get((sock.getsockname(), sock.getpeername())):
+                return None
+        if time_left:
+            sock.settimeout(time_left())
         fields = f"Host: {FIXED_HOST}" if request is None else f"Host: localhost\r\nX-Lab-Request: {request}"
-        sock.sendall(f"GET /20MiB HTTP/1.0\r\n{fields}\r\n\r\n".encode("ascii"))
+        version = "1.1" if before_close else "1.0"
+        if before_close:
+            fields += "\r\nConnection: keep-alive"
+        sock.sendall(f"GET /20MiB HTTP/{version}\r\n{fields}\r\n\r\n".encode("ascii"))
         status = stream.readline()
         if not status:
             raise ConnectionError("upstream closed")
         if status.split()[:2] != [b"HTTP/1.0", b"200"]:
             raise AssertionError("unexpected HTTP response")
         headers = http.client.parse_headers(stream)
+        if pair_head and headers.get_all("X-Lab-Request") != response.get_all("X-Lab-Request"):
+            raise EvidenceError("preflight did not survive GET")
         if ((request is not None and (headers["X-Lab-Origin-Peer"] != expected_peer
                                       or headers["X-Lab-Request"] != request))
-                or headers["Content-Length"] != str(len(OBJECT))):
+                or headers.get_all("Content-Length") != [str(len(OBJECT))] or "Transfer-Encoding" in headers):
             raise AssertionError("wrong upstream, request or declared length")
         digest = hashlib.sha256(read_exact(stream, len(CHUNK)))
         if first_block:
-            sock.settimeout(35)
+            sock.settimeout(time_left() if time_left else 35)
             first_block((sock.getsockname(), sock.getpeername()))
+        if before_close:
+            sock.sendall(b"HEAD /finish HTTP/1.1\r\n")
         received = len(CHUNK)
         while received < len(OBJECT):
+            if time_left:
+                sock.settimeout(time_left())
             part = read_exact(stream, min(len(CHUNK), len(OBJECT) - received))
             received += len(part)
             digest.update(part)
+            if mid_body and received == len(OBJECT)//2:
+                mid_body()
+        if time_left:
+            sock.settimeout(time_left())
+        if before_close:
+            # Only this controlled fixture holds the same TLS stream until the
+            # observer has read the complete body's counters. No timed sleep.
+            if (headers.get_all("Connection") != ["keep-alive"] or received != len(OBJECT)
+                    or digest.hexdigest() != OBJECT_SHA):
+                raise EvidenceError("invalid held body")
+            before_close((sock.getsockname(), sock.getpeername()), int(status.split()[1]),
+                         received, digest.hexdigest())
+            rid = headers["X-Lab-Request"]
+            sock.sendall((f"Host: {FIXED_HOST}\r\n"
+                          f"X-Lab-Request: {rid}\r\nConnection: close\r\n\r\n").encode("ascii"))
+            if stream.readline(256) != b"HTTP/1.0 200 OK\r\n":
+                raise EvidenceError("unexpected trailing data or missing finish")
+            final = http.client.parse_headers(stream)
+            if final.get_all("Connection") != ["close"] or final.get_all("X-Lab-Request") != [rid]:
+                raise EvidenceError("unconfirmed finish")
         if stream.read(1) or digest.hexdigest() != OBJECT_SHA:
             raise AssertionError("wrong body length or digest")
         return headers["X-Lab-Request"]
+
+
+def curl_download(port, origin_port, password, cert, before_get, first_block):
+    """Require the actual libcurl callback and an independently owned client socket."""
+    args = ["/lab/curl/ld-linux-x86-64.so.2", "--library-path", "/lab/curl", "/lab/curl/client",
+            str(port), str(origin_port), str(cert)]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write((password or "").encode("ascii") + b"\n")
+            proc.stdin.flush()
+            stream = proc.stdout
+            raw = stream.readline(8)
+            if not re.fullmatch(rb"[1-9]\d{0,4}\n", raw):
+                raise EvidenceError("missing libcurl pre-request event")
+            connection = ((LOOPBACK, int(raw)), (LOOPBACK, port))
+            if owned_tcp(proc.pid) != {connection}:
+                raise EvidenceError("wrong libcurl socket owner")
+            allowed = before_get(connection)
+            proc.stdin.write(b"1" if allowed else b"0")
+            proc.stdin.close()
+            if not allowed:
+                if stream.read(1) or proc.wait(timeout=5) != 42:  # CURLE_ABORTED_BY_CALLBACK
+                    raise EvidenceError("libcurl failed to abort before HTTP")
+                return None
+            if stream.readline(256).split()[:2] != [b"HTTP/1.0", b"200"]:
+                raise EvidenceError("unexpected libcurl HTTP status")
+            headers = http.client.parse_headers(stream)
+            if headers.get_all("Content-Length") != [str(len(OBJECT))]:
+                raise EvidenceError("unexpected libcurl content length")
+            digest = hashlib.sha256(read_exact(stream, len(CHUNK)))
+            first_block(connection)
+            for _ in range(len(OBJECT)//len(CHUNK)-1):
+                digest.update(read_exact(stream, len(CHUNK)))
+            if stream.read(1) or proc.wait(timeout=5) or digest.hexdigest() != OBJECT_SHA:
+                raise EvidenceError("incorrect libcurl body or completion")
+            return only(headers.get_all("X-Lab-Request", []), "libcurl origin receipt")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 @dataclass(frozen=True)
@@ -697,8 +907,11 @@ def assert_closed(port):
         pass
 
 
-def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False, split=False):
+def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late_port=None, mutations=False,
+                 split=False, observer=None, direct=False, tls_context=None, curl_cert=None, sibling=None):
     lanes = {lane.listener[1]: lane for lane in FIXED_LANES}
+    if sibling is not None and (sibling == pid or not direct or not curl_cert or ports != [TEST_PORT, ORDINARY_PORT]):
+        raise EvidenceError("invalid independent direct control")
     if any(local in {lane.listener for lane in FIXED_LANES} for local, _ in owned_tcp(pid)):
         raise AssertionError("fixed-target window started with a busy lane")
     paths = (directory / "access", directory / "info")
@@ -723,10 +936,31 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
     ingress = {}
     ready = threading.Barrier(len(ports) + 1, timeout=10)
     release = origin.fixed_gate = threading.Event()
+    if observer:
+        middle = threading.Barrier(len(ports)+1, timeout=12)
+        finish = threading.Event()
+        origin.midpoint = middle, finish
+        generation = tcp_stamp(pid).generation
+        profile = hashlib.sha256((directory / "client.json").read_bytes()).hexdigest()
+        task = uuid.uuid4().hex
+
+        def binding(index, proof):
+            return observer.Binding(f"{task}:{index}", profile, proof.session, generation, proof.ingress, proof.dial)
 
     def first_block(index, connection):
         ingress[index] = connection
         ready.wait()
+
+    handshake = threading.Barrier(len(ports)+1, timeout=10)
+    decision = threading.Event()
+    permit = False
+
+    def before_get(index, connection):
+        ingress[index] = connection
+        handshake.wait()
+        if not decision.wait(timeout=10):
+            raise EvidenceError("no pre-request verdict")
+        return permit
 
     def proofs(access, info, window_ports):
         results = {}
@@ -734,25 +968,74 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
             if port not in lanes:
                 continue
             args = (lanes[port], ingress[index], target, edges[index], access, info, sockets)
-            if window_ports.count(port) > 1:
+            if direct:
+                # The stock direct transport has no established Freedom record.
+                # A dedicated child can still be checked against the server oracle.
+                must_reject(fixed_peer_evidence, *args)
+                if any("proxy/freedom: connection opened" in line or
+                       "transport/internet: redirecting request" in line for line in info):
+                    raise EvidenceError("direct control used instrumented dialer")
+                if sibling is None and len(window_ports) != 1:
+                    try:
+                        observer.private_dial(ingress[index], edges[index], sockets)
+                    except ValueError:
+                        continue
+                    raise EvidenceError("shared direct connection attributed")
+                dial = observer.private_dial(ingress[index], edges[index], sockets)
+                results[index] = DirectPeer(lanes[port], ingress[index], "private-child", dial)
+            elif window_ports.count(port) > 1:
                 must_reject(fixed_peer_evidence, *args)
             else:
                 results[index] = fixed_peer_evidence(*args)
         return results
 
+    origin.curl_expected = bool(curl_cert)
     with concurrent.futures.ThreadPoolExecutor(len(ports)) as pool:
         futures = [pool.submit(download, port, origin.server_port, None, None,
-                               lambda connection, i=i: first_block(i, connection), passwords.get(port))
+                               lambda connection, i=i: first_block(i, connection), passwords.get(port),
+                               tls_context=tls_context, before_get=lambda conn, i=i: before_get(i, conn),
+                               curl_cert=curl_cert)
                    for i, port in enumerate(ports)]
         try:
+            if tls_context:
+                handshake.wait()
+                sockets = owned_tcp(pid)
+                initial = proofs(*read_window(), ports)
+                pre = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in initial.items()}
+                permit = len(initial) == 1 and 0 in initial
+                if sibling is not None:
+                    background = owned_tcp(sibling)
+                    background_dial = observer.private_dial(ingress[1], edges[1], background)
+                    if not permit or background & sockets or background_dial == initial[0].dial:
+                        raise EvidenceError("direct children not independent")
+                decision.set()
+                if not permit:
+                    if not direct or len(ports) != 2 or initial:
+                        raise EvidenceError("unexpected pre-request rejection")
+                    return 0, 1
             ready.wait()
             sockets = owned_tcp(pid)
+            if sibling is not None and owned_tcp(sibling) != background:
+                raise EvidenceError("background control changed")
+            combined = sockets | background if sibling is not None else sockets
             oracle_sockets = owned_tcp(upstream_pid)
             for edge in set(edges):
-                if sum(remote == edge for _, remote in sockets) != edges.count(edge):
+                if sum(remote == edge for _, remote in combined) != edges.count(edge):
                     raise AssertionError("wrong simultaneous fixed-target dial count")
             access, info = read_window()
             live = proofs(access, info, ports)
+            if tls_context and initial != live:
+                raise EvidenceError("session changed after TLS handshake")
+            if observer:
+                first = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in live.items()}
+                release.set()
+                middle.wait()
+                short_ordinary_connection()
+                if direct and live and owned_tcp(pid) != sockets:
+                    raise EvidenceError("private child changed during transfer")
+                second = {i: observer.observe(binding(i, p), tcp_stamp) for i, p in live.items()}
+                if not all(second[i].opens > f.opens for i, f in first.items()):
+                    raise EvidenceError("unrelated connection was not exercised")
             if mutations:
                 a, b = live.values()
                 args = (a.lane, a.ingress, target, (NORMAL, UPSTREAM_PORT), access, info, sockets)
@@ -779,9 +1062,16 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
                 must_reject(fixed_peer_evidence, *args[:6], sockets - {a.dial})
                 must_reject(fixed_peer_evidence, *args[:6], sockets - {(a.ingress[1], a.ingress[0])})
         finally:
+            decision.set()
             release.set()
+            if observer:
+                finish.set()
+                origin.midpoint = None
             receipts = [future.result() for future in futures]
+            if tls_context and not permit and any(r is not None for r in receipts):
+                raise EvidenceError("refused request received HTTP data")
             origin.fixed_gate = None
+            origin.curl_expected = False
     all_ports = list(ports)
     if late_port is not None:
         # This connection never appears in the live snapshot. Its later access
@@ -791,6 +1081,13 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
     final = proofs(*read_window(), all_ports)
     if final != {i: proof for i, proof in live.items() if ports[i] != late_port}:
         raise EvidenceError("fixed-target proof changed before window close")
+    if observer:
+        for i, proof in final.items():
+            frames = ([pre[i]] if tls_context else []) + [first[i], second[i]]
+            verdict = observer.verify(binding(i, live[i]), binding(i, proof), frames, edges[i],
+                                      http=200, received=len(OBJECT), digest=OBJECT_SHA, expected=OBJECT_SHA)
+            if verdict["status"] != "LAB_ONLY" or verdict["production_samples"] != 0 or verdict["global_quiet"]:
+                raise EvidenceError("unexpected lab qualification")
 
     # Independent truth, consulted only after the local verdicts. The origin
     # mints the receipt in its response; all callers sent identical GET bytes.
@@ -802,13 +1099,15 @@ def fixed_window(pid, upstream_pid, directory, origin, passwords, ports, *, late
         if arrival.origin_source[0] != edge[0]:
             raise AssertionError("wrong edge observed at origin")
         dial = (arrival.upstream_source, edge)
-        if (edge, arrival.upstream_source) not in oracle_sockets or dial not in sockets:
+        if (edge, arrival.upstream_source) not in oracle_sockets or dial not in combined:
             raise AssertionError("oracle transport socket absent")
         if (arrival.origin_source, (LOOPBACK, origin.server_port)) not in oracle_sockets:
             raise AssertionError("oracle origin socket absent")
         oracle.append(dial)
     if len(set(oracle)) != len(ports) or any(proof.dial != oracle[i] for i, proof in live.items()):
         raise AssertionError("local attribution disagrees with independent receipt")
+    if sibling is not None and oracle[1] != background_dial:
+        raise EvidenceError("concurrent direct control disagrees with origin")
     return len(final), len(ports) - ports.count(ORDINARY_PORT) - len(final)
 
 
@@ -831,12 +1130,204 @@ def verify_wss_listener(ip, cert):
                         raise AssertionError("wrong WebSocket handshake challenge response")
 
 
+def restricted_pair(baseline, origin_port, secret, *, edge=NORMAL, mark=0):
+    """Synthetic profile only. The original loopback fixture uses no socket mark."""
+    ordinary = dict(baseline["inbounds"][0], sniffing=dict(
+        enabled=True, destOverride=["http", "tls"], domainsExcluded=["excluded.invalid"]))
+    main = baseline["outbounds"][0]
+    stream = dict(main["streamSettings"], sockopt=dict(mark=mark, domainStrategy="UseIP"))
+    reference = dict(
+        log={"loglevel": "none", "access": "none", "error": "none"},
+        env={"XRAY_LOCATION_ASSET": "/lab"}, version={"min": "26.11.9"},
+        policy={"levels": {"0": {"connIdle": 60, "handshake": 8}}},
+        inbounds=[ordinary], outbounds=[dict(main, streamSettings=stream)],
+        routing={"domainStrategy": "AsIs", "rules": [
+            {"ruleTag": "normal", "network": "tcp,udp", "outboundTag": main["tag"]}]})
+    spec = dict(source=ORDINARY_PORT, port=TEST_PORT, ip=edge, host=FIXED_HOST, target_port=origin_port,
+                account={"user": "lab", "pass": secret})
+    program = Path("/lab/cfip-direct-v1.jq").read_text("ascii") + "\n.spec as $s | .base | cfip_child($s)"
+    raw = subprocess.run(["/lab/curl/ld-linux-x86-64.so.2", "--library-path", "/lab/curl",
+                          "/lab/curl/jq", "-ce", program], check=True, timeout=5, capture_output=True,
+                         input=json.dumps(dict(spec=spec, base=reference)).encode())
+    child = json.loads(raw.stdout)
+    if (child["outbounds"][1] != dict(reference["outbounds"][0], tag="test-path")
+            or child["inbounds"][0]["sniffing"] != ordinary["sniffing"]
+            or any(reference[k] != child[k] for k in ("env", "version", "policy", "log"))):
+        raise EvidenceError("native child changed the reference profile")
+    return reference, child
+
+
+def shared_native_window(observer, pid, upstream_pid, origin, cert, profile, scenario):
+    """One ordinary listener, native direct dial and no access/session logs."""
+    edge = (NORMAL, UPSTREAM_PORT)
+    # Let the startup listener check close before opening the evidence window.
+    deadline = time.monotonic()+2
+    while owned_tcp(pid, "08") and time.monotonic() < deadline:
+        time.sleep(.01)
+    baseline = quiet_frame(pid, baseline=True)
+    if baseline.flows or origin.tls_outcomes:
+        raise EvidenceError("shared baseline busy")
+    competing = scenario == "competing"
+    count = 2 if competing else 1
+    handshake = threading.Barrier(count+1, timeout=12)
+    decision = threading.Event()
+    permit = False
+    callers = []
+    ready = threading.Event()
+    release = origin.fixed_gate = threading.Event()
+    middle = threading.Barrier(2, timeout=12)
+    finish = threading.Event()
+    origin.midpoint = middle, finish
+    origin.curl_expected = True
+
+    def before_get(connection):
+        callers.append(connection)
+        handshake.wait()
+        if not decision.wait(timeout=10):
+            raise EvidenceError("missing shared pre-request verdict")
+        return permit
+
+    def first_block(connection):
+        if callers != [connection]:
+            raise EvidenceError("shared ingress changed")
+        ready.set()
+
+    def checkpoint(frame, snapshot, witness=None):
+        start, end = initial.stamp, snapshot.stamp
+        if start.generation != end.generation:
+            raise EvidenceError("shared process changed")
+        observer.shared_checkpoint(frame, (start.active, start.passive), (end.active, end.passive),
+                                   snapshot.flows, witness)
+
+    with concurrent.futures.ThreadPoolExecutor(count) as pool:
+        tasks = [pool.submit(curl_download, ORDINARY_PORT, origin.server_port, None, cert,
+                             before_get, first_block) for _ in range(count)]
+        try:
+            handshake.wait()
+            initial = quiet_frame(pid)
+            if competing:
+                if len(set(callers)) != 2 or sum(dst == edge for _, _, dst in initial.flows) != 2:
+                    raise EvidenceError("same-address overlap missing")
+                for ingress in callers:
+                    must_reject(quiet_peer, None, ingress, edge, baseline, initial, initial, initial.stamp)
+            else:
+                ingress, = callers
+                dial = quiet_peer(None, ingress, edge, baseline, initial, initial, initial.stamp)
+                binding = observer.Binding(uuid.uuid4().hex, profile, "shared-tls", initial.stamp.generation,
+                                           ingress, dial)
+                pre = observer.observe(binding, tcp_stamp)
+                if scenario == "witnessed":
+                    try:
+                        observer.lookup(dial, required_mark=73)
+                    except ValueError as exc:
+                        if str(exc) != "mark_unavailable":
+                            raise
+                    else:
+                        raise EvidenceError("missing socket mark accepted")
+                confirmed = quiet_frame(pid)
+                quiet_peer(None, ingress, edge, baseline, initial, confirmed, confirmed.stamp)
+                checkpoint(pre, confirmed)
+                permit = True
+                decision.set()
+                if not ready.wait(timeout=10):
+                    raise EvidenceError("missing first block")
+                first = observer.observe(binding, tcp_stamp)
+                checkpoint(first, quiet_frame(pid))
+                release.set()
+                middle.wait()
+                # The unrelated caller negotiates SOCKS on the same PID but
+                # never sends CONNECT. Both ends remain held during observation.
+                with socket.create_connection(ingress[1], timeout=5) as sock, sock.makefile("rb") as stream:
+                    if socks_auth(sock, stream, None) != b"\x05\x00":
+                        raise EvidenceError("unrelated negotiation failed")
+                    other = (sock.getsockname(), sock.getpeername())
+                    caller = observer.lookup(other)
+                    accepted = observer.lookup(other[::-1])
+                    if caller.inode != os.fstat(sock.fileno()).st_ino:
+                        raise EvidenceError("unrelated caller owner")
+                    latest = observer.observe(binding, tcp_stamp)
+                    snapshot = quiet_frame(pid)
+                    checkpoint(latest, snapshot, (other, accepted))
+                    if observer.lookup(other[::-1]).cookie != accepted.cookie:
+                        raise EvidenceError("unrelated socket replaced")
+                    upstream = owned_tcp(upstream_pid)
+                    if scenario == "hidden":
+                        short_ordinary_connection()
+                        extra = observer.observe(binding, tcp_stamp)
+                        hidden = quiet_frame(pid)
+                        if snapshot.flows != hidden.flows or extra.opens != latest.opens+1:
+                            raise EvidenceError("transient control missing")
+                        try:
+                            checkpoint(extra, hidden, (other, accepted))
+                        except ValueError as exc:
+                            if str(exc) != "unaccounted_activity":
+                                raise
+                        else:
+                            raise EvidenceError("unknown connection accepted")
+        finally:
+            decision.set()
+            release.set()
+            finish.set()
+            receipts = [task.result() for task in tasks]
+            origin.midpoint = origin.fixed_gate = None
+            origin.curl_expected = False
+    until = time.monotonic()+5
+    while len(origin.tls_outcomes) < count and time.monotonic() < until:
+        time.sleep(.01)
+    outcomes = list(origin.tls_outcomes)
+    if (len(outcomes) != count or len({src for src, _ in outcomes}) != count
+            or any((size == 0) != competing for _, size in outcomes)):
+        raise EvidenceError("shared pre-request decision disagrees with origin")
+    origin.tls_outcomes.clear()
+    if competing:
+        if receipts != [None, None]:
+            raise EvidenceError("competing requests received HTTP bytes")
+        return
+    if scenario == "hidden":
+        return
+    if tcp_stamp(pid) != snapshot.stamp:
+        raise EvidenceError("shared activity after midpoint")
+    verdict = observer.verify(binding, binding, [pre, first, latest], edge, http=200,
+                              received=len(OBJECT), digest=OBJECT_SHA, expected=OBJECT_SHA)
+    arrival = only(origin.received(receipts[0]), "shared origin")
+    if (verdict["opens_delta"] != 1 or verdict["production_samples"] or verdict["status"] != "LAB_ONLY"
+            or (arrival.upstream_source, edge) != dial or dial[::-1] not in upstream
+            or arrival.origin_source[0] != edge[0]
+            or (arrival.origin_source, (LOOPBACK, origin.server_port)) not in upstream):
+        raise EvidenceError("shared observation disagrees with independent origin")
+
+
+def check_target_rejection(pid, password, target_port, context):
+    """A fixed TLS target on a wrong port or with a different SNI must not connect."""
+    for host, port in (("cfip.test", target_port), (FIXED_HOST, target_port % 65535 + 1)):
+        before = tcp_stamp(pid)
+        with socket.create_connection((LOOPBACK, TEST_PORT), timeout=5) as sock, sock.makefile("rb") as stream:
+            if socks_auth(sock, stream, password) != b"\x01\x00":
+                raise EvidenceError("restricted lane authentication failed")
+            name = host.encode("ascii")
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack("!H", port))
+            if read_exact(stream, 4) != b"\x05\x00\x00\x01":
+                raise EvidenceError("unexpected SOCKS reply")
+            read_exact(stream, 6)
+            stream.close()
+            try:
+                with context.wrap_socket(sock, server_hostname=host):
+                    raise EvidenceError("restricted lane allowed an unexpected destination")
+            except (ConnectionResetError, ssl.SSLEOFError):
+                pass
+        # The disconnected namespace has no other jobs during these probes.
+        # Reject a denial by the upstream instead of by our local test lane.
+        after = tcp_stamp(pid)
+        if before.generation != after.generation or after.active != before.active + 1:
+            raise EvidenceError("unexpected dial during destination rejection")
+
+
 def exercise_transport(transport):
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         d = Path(work)
         cert, key = d / "cert.pem", d / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=cfip.test", "-addext", "subjectAltName=DNS:cfip.test",
+                        "-subj", "/CN=cfip.test", "-addext", f"subjectAltName=DNS:cfip.test,DNS:{FIXED_HOST}",
                         "-keyout", key, "-out", cert], check=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
         identity = str(uuid.uuid4())
@@ -933,8 +1424,102 @@ def exercise_transport(transport):
 
         exercise_normal()
         if transport == "ws":
+            import cfip_flow_v2
+
             a, b = [lane.listener[1] for lane in FIXED_LANES]
             secrets = {port: uuid.uuid4().hex for port in (a, b)}
+            # Fresh process per arm. Same authenticated listener, fixed GET,
+            # edge, VMess, WS, TLS and origin. Only dialerProxy is toggled.
+            for direct, competing in ((True, False), (False, False), (False, True), (True, True)):
+                settings = lane_settings(FIXED_LANES[0], NORMAL, secrets[a])
+                if direct:
+                    del settings[1]["streamSettings"]["sockopt"]
+                pid, stop_control = activate_lanes([settings])
+                try:
+                    control = fixed_window(pid, server_pids[NORMAL], d, origin, secrets,
+                                           [a, ORDINARY_PORT] if competing else [a],
+                                           observer=cfip_flow_v2, direct=direct)
+                    expected = (0, 1) if direct and competing else (1, 0)
+                    if control != expected:
+                        raise EvidenceError("unexpected same-address control")
+                finally:
+                    stop_control()
+            print("LAB_OK same_target_abba direct_private=1 direct_shared=UNAVAILABLE "
+                  "freedom_private=1 freedom_shared=1 global_quiet=0 production_pairs=0")
+            # Both lanes finish authenticated end-to-end TLS before either GET.
+            # The origin independently counts request bytes on the denied arm.
+            origin.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            origin.tls_context.load_cert_chain(cert, key)
+            client_tls = ssl.create_default_context(cafile=str(cert))
+            try:
+                for scenario in ("competing", "hidden", "witnessed"):
+                    reference, _ = restricted_pair(baseline, origin_port, secrets[a])
+                    path.write_text(json.dumps(reference))
+                    pid, stop_control = start_client()
+                    try:
+                        shared_native_window(cfip_flow_v2, pid, server_pids[NORMAL], origin, cert,
+                                             hashlib.sha256(path.read_bytes()).hexdigest(), scenario)
+                    finally:
+                        stop_control()
+                        assert_closed(ORDINARY_PORT)
+                print("LAB_OK shared_native_tls competing_http_bytes=0 witnessed_socks_open=1 "
+                      "unknown_open_rejected=1 oracle_mismatches=0 production_pairs=0 missing_mark_rejected=1")
+                for direct, curl_cert, separate in ((True, None, False), (False, None, False),
+                                                    (True, cert, False), (False, cert, False),
+                                                    (True, cert, "plain"), (True, cert, "restricted")):
+                    settings = lane_settings(FIXED_LANES[0], NORMAL, secrets[a])
+                    if direct:
+                        del settings[1]["streamSettings"]["sockopt"]
+                    sibling = None
+                    if separate:
+                        # One fresh, authenticated direct child without access or
+                        # session logs. Ordinary traffic runs in another PID.
+                        silent = {"loglevel": "none", "access": "none", "error": "none"}
+                        peer_path = d / "ordinary.json"
+                        peer = dict(baseline, log=silent)
+                        child = dict(peer, inbounds=[settings[0]])
+                        if separate == "restricted":
+                            peer, child = restricted_pair(baseline, origin_port, secrets[a])
+                        peer_path.write_text(json.dumps(peer))
+                        sibling, stop_sibling = start_xray(stack, peer_path, LOOPBACK, ORDINARY_PORT)
+                        path.write_text(json.dumps(child))
+                        pid, stop_control = start_xray(stack, path, LOOPBACK, a)
+                        if separate == "restricted":
+                            check_test_auth(a)
+                            check_target_rejection(pid, secrets[a], origin_port, client_tls)
+                            if origin.tls_outcomes:
+                                raise EvidenceError("unexpected origin traffic during refusal")
+                    else:
+                        pid, stop_control = activate_lanes([settings])
+                    try:
+                        result = fixed_window(pid, server_pids[NORMAL], d, origin, secrets, [a, ORDINARY_PORT],
+                                              observer=cfip_flow_v2, direct=direct, tls_context=client_tls,
+                                              curl_cert=curl_cert, sibling=sibling)
+                        until = time.monotonic()+5
+                        while len(origin.tls_outcomes) < 2 and time.monotonic() < until:
+                            time.sleep(.01)
+                        outcomes = list(origin.tls_outcomes)
+                        denied = direct and not separate
+                        if (result != ((0, 1) if denied else (1, 0)) or len(outcomes) != 2
+                                or len({src for src, _ in outcomes}) != 2
+                                or any((count == 0) != denied for _, count in outcomes)):
+                            raise EvidenceError("TLS pre-request decision disagrees with origin")
+                        origin.tls_outcomes.clear()
+                    finally:
+                        stop_control()
+                        if separate:
+                            stop_sibling()
+                            assert_closed(a)
+                            assert_closed(ORDINARY_PORT)
+            finally:
+                origin.tls_context = None
+            print("LAB_OK tls_before_get direct_shared_http_bytes=0 freedom_shared_verified=1 production_pairs=0")
+            print("LAB_OK libcurl_socks_tls direct_shared_http_bytes=0 freedom_shared_verified=1 "
+                  "body_bytes=20971520 digest_match=1 production_pairs=0")
+            print("LAB_OK libcurl_direct_child same_target_other_pid=1 http11_identity=1 "
+                  "native_session_logs=0 dialer_proxy=0 oracle_mismatches=0 production_pairs=0")
+            print("LAB_OK restricted_direct_child tls_sniff=1 policy=1 same_target_other_pid=1 "
+                  "wrong_target_denied=1 wrong_port_denied=1 socket_mark_tested=0 production_pairs=0")
             pid, stop_fixed = activate_lanes([lane_settings(lane, NORMAL, secrets[lane.listener[1]])
                                               for lane in FIXED_LANES])
             check_test_auth(a, secrets[b])
@@ -944,7 +1529,8 @@ def exercise_transport(transport):
             for extra, late in (([], None), ([a], None), ([b], None), ([], a)):
                 ports = [ORDINARY_PORT, a, b, ORDINARY_PORT] + extra
                 ok, unknown = fixed_window(pid, server_pids[NORMAL], d, origin, secrets, ports,
-                                           late_port=late, mutations=not extra and late is None)
+                                           late_port=late, mutations=not extra and late is None,
+                                           observer=cfip_flow_v2)
                 verified += ok
                 rejected += unknown
                 scenarios.append((ok, unknown))
@@ -952,6 +1538,7 @@ def exercise_transport(transport):
                 raise AssertionError("unexpected fixed-window attribution counts")
             stop_fixed()
             print(f"fixed_target=ws+tls local_verified={verified} ambiguous_requests_rejected={rejected} "
+                  "observer=cfip.flow.v2 unrelated_open=observed "
                   "oracle_mismatches=0 crossed_claims_rejected=1 after_snapshot_extra_request_rejected=1")
         pid, stop_client = activate(CANDIDATE)
         check_test_auth()

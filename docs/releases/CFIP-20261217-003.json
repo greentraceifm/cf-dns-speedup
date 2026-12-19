@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-003",
+  "reason": "Replay capped inventory, observation list, L2 renewal priority and budget demand",
+  "scope": ["inventory", "shadow", "budget-replay"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_v2.py", "cfip_dynamic.py --audit"],
+  "deploy": [],
+  "rollback": "e201cfd84e7d92af1ba24eb6756dd9450aa3844e",
+  "pending": "Production scheduling and L3 unchanged. No transfers."
+}

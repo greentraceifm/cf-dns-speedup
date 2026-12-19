@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-023",
+  "reason": "Separate missing invocations, partial journals, scheduler disagreements and delayed intents from confirmed matching dispatch receipts.",
+  "scope": ["local dispatch evidence", "tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_rotation_watch.py", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Stop using the local evidence command. Prior dispatch and download tools are unchanged.",
+  "pending": "No scheduler migration, production qualification or automatic takeover."
+}

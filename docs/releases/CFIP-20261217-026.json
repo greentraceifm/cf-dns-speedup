@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-026",
+  "reason": "Reduce isolated renewal cost while preserving full discovery and calibration evidence",
+  "scope": ["rotation", "budget", "schedule", "tests"],
+  "risk": "medium",
+  "tests": ["test_cfip_rotation.py", "test_cfip_schedule.py", "test-profile-drill-limits.sh", "test-vm36-paired-probe.sh"],
+  "deploy": [],
+  "rollback": "ef5f3c0c6be7b9e1ffc3728981e8bfe7d370e511",
+  "pending": "First naturally due renewal and matched ledger. No L3 credit."
+}

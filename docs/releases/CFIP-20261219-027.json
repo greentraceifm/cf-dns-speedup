@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-027",
+  "reason": "Test same-peer concurrency with independent pre-GET and completion receipts and a measured target egress, retaining the unbound negative control.",
+  "scope": ["disconnected native Xray fixtures", "flow evidence tests", "path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "two same-peer callers and swapped receipts", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the offline flow helper, fixtures and review notes from 1150422dca2bfbff98f2865ac77e01b312bd214b. No service rollback required.",
+  "pending": "Lab only. The address-preserving first hop is not established for production. No eligibility, production HEAD, executor pin or scheduler change."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-049",
+  "reason": "Allow a fresh bounded pre-reservation observation after transient counter or socket changes. Never reuse partial quiet windows or retry downloads.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test-cfip-observer.sh", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the task-local drill and tests together from fc8f67f423bb1a1ae4b0ac6fbe23b8ab43b86487. Retain all budget and qualification receipts.",
+  "pending": "Independent attribution, live calibration coverage and scheduler handoff remain outstanding. No new production writer or scheduled job."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-021",
+  "reason": "Bind independent path review to the full uninterrupted calibration history, sample order, flow digests and pinned environment. Reconcile read-only budget and isolate projections from real qualifications.",
+  "scope": ["read-only audit", "review dossier", "CI"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Stop using the optional report and revert its command and CI tests. No changes to the installed observer or ledger.",
+  "pending": "No session-level evidence in v1. An external review and live calibration are still required."
+}

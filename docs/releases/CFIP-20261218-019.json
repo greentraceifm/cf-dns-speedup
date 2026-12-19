@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-019",
+  "reason": "Reserve full retests across Beijing dates for eligible single-day inventory and compare competing tasks under a single frozen budget.",
+  "scope": ["offline planning", "CI"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_retest_plan.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Remove the read-only planner and both test invocations. No live job or accounting changes.",
+  "pending": "Replay never submits tasks, extends L2 or approves a change of scheduler."
+}

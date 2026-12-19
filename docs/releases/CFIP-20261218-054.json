@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-054",
+  "reason": "Separate transient preflight skips from unresolved invocations and validate legacy rotation records before adopting the Windows journal.",
+  "scope": ["Windows rotation journal", "offline history checks", "regression tests", "operations"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation_watch.py", "tests/test_cfip_qualification.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Keep the pinned Windows entry point and preserve the original invocation, rotation, qualification and budget records. Do not retry a used tick.",
+  "pending": "Verify both CI events before adoption. No download owner change, new calibration, production qualification or DNS change."
+}

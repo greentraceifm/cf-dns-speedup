@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-025",
+  "reason": "Distinguish a settled isolated counter-read rejection from interrupted work without granting a sample or retry.",
+  "scope": ["Windows invocation journal", "read-only history checks", "tests", "operations"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation_watch.py", "rejected receipt replay", "duplicate invocation and cleanup failure", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the Windows journal reader and its test from 08bb0755b6d3cec9bc5c37f4148e4073ab792dee. Pause on unresolved history; never change the ledger.",
+  "pending": "Windows reference change requires verified CI. No executor, environment, DNS, eligibility or budget change. Counter-read errors remain failures."
+}

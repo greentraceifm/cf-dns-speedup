@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-018",
+  "reason": "Avoid extra progress sampling after full body and classify calibration byte failures",
+  "scope": ["rotation", "tests"],
+  "risk": "medium",
+  "tests": ["test_calibration_byte_reason", "test-profile-drill-limits.sh"],
+  "deploy": [],
+  "rollback": "101d7d3b85ccc19979090375b2c204b5255f8d49",
+  "pending": "Full peer and final byte verification remain required"
+}

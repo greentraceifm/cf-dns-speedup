@@ -15,9 +15,237 @@ drill_limits --measure-current-low-speed
    $timing == ' timing=current_low_speed_v1' ]] || fail slow_current_only
 drill_limits --measure-contrast
 [[ ${ports[*]} == '1070 19171 19171 1070' && $account == 1 && $timing == ' timing=contrast_v1' ]] || fail contrast_order
+drill_limits --calibrate-active
+[[ ${ports[*]} == '1070 19170 19170 1070' && $account == 1 && $timing == ' timing=active_calibration_v1' &&
+   $object_bytes == 20971520 ]] || fail calibration_order
+(
+  drill_limits --calibrate-pair
+  measure=--calibrate-active
+  [[ ${ports[*]} == '1070 19170' && $account == 1 && $timing == ' timing=active_pair_v1' ]]
+  reserve_pair_budget() { [[ $2 == 20971520 && $3 == calibrate ]]; }
+  [[ $(drill_reserve) == CAL_PAIR_RESERVED=41943040 ]]
+  ports+=(1070)
+  if drill_reserve; then fail extra_pair_leg; fi
+)
+(
+  cfip_phase_wait=52
+  drill_limits --calibrate-active
+  [[ $group_seconds == 268 ]] || fail monitor_deadline
+  cfip_phase_wait=53
+  if drill_limits --calibrate-active; then fail monitor_overrun; fi
+)
+(
+  measure=--measure-renew
+  drill_limits "$measure"
+  [[ ${ports[*]} == '19171 19171' && $timing == ' timing=renew_v1' && $account == 1 ]]
+  object_bytes=20971520
+  reserve_pair_budget() { [[ $2 == 20971520 && $3 == renew ]]; }
+  [[ $(drill_reserve) == RENEW_RESERVED=41943040 ]]
+  ports+=(19170)
+  if drill_reserve; then exit 1; fi
+)
 drill_limits --measure-retest
+(
+  dir=$(mktemp -d)
+  sync="$dir/cfip-sidecar-auto-sync.lock"
+  other="$dir/cfip-candidate-gate.lock"
+  trap 'rm -f "$sync" "$other"; rmdir "$dir"' EXIT
+  measure=--calibration-window
+  lock_fds=()
+  if drill_lock "$sync"; then fail missing_sync; fi
+  exec 9>"$sync"
+  flock -sn 9
+  drill_lock "$sync" || fail passive_vs_monitor
+  drill_close_locks
+  measure=--calibration-environment
+  drill_limits "$measure"
+  [[ ${#ports[@]} == 0 ]] || fail environment_ports
+  if drill_budgeted; then fail environment_charge; fi
+  drill_lock "$sync" || fail environment_vs_monitor
+  flock -u 9
+  if flock -n 9; then fail sync_overlapping_passive; fi
+  drill_lock "$other" || fail observer_lock
+  if flock -sn "$other" true; then fail duplicate_observer; fi
+  drill_close_locks
+  flock -n 9 || fail release_passive
+  if drill_lock "$sync"; then fail passive_vs_writer; fi
+  drill_close_locks
+  for measure in --measure-retest --measure-renew; do
+    if drill_lock "$sync"; then fail "writer overlapped $measure"; fi
+    drill_close_locks
+    flock -sn 9
+    drill_lock "$sync" || fail "monitor before $measure"
+    drill_lock "$other" || fail "candidate lock $measure"
+    flock -u 9
+    flock -sn "$sync" true || fail "monitor during $measure"
+    if flock -n "$sync" true; then fail "sync during $measure"; fi
+    if flock -sn "$other" true; then fail "second probe during $measure"; fi
+    drill_close_locks
+    flock -n 9 || fail "leaked sync lock $measure"
+  done
+  flock -sn 9
+  for measure in --calibrate-active --measure-current --measure-contrast --measure-isolated; do
+    if drill_lock "$sync"; then fail "unexpected sharing $measure"; fi
+    drill_close_locks
+  done
+)
 [[ ${ports[*]} == '19170 19171 19171 19170' && $account == 1 && $timing == ' timing=retest_v1' &&
    $object_bytes == 20971520 ]] || fail retest_order
+(
+  drill_limits --calibration-window
+  [[ ${#ports[@]} == 0 ]] || fail window_ports
+  drill_require_time() { return 0; }
+  sleep() { ((elapsed+=1)); }
+  drill_opens() { echo "20 10"; }
+  drill_delta_frame() { echo "old a b"; }
+  elapsed=0
+  drill_quiet_window || fail idle
+  [[ $elapsed == 3 ]] || fail short_window
+  drill_opens() { echo "$elapsed 10"; }
+  if drill_quiet_window; then fail tcp_churn; fi
+  drill_opens() { echo "20 10"; }
+  drill_delta_frame() { echo "old a $elapsed"; }
+  if drill_quiet_window; then fail socket_churn; fi
+  [[ $elapsed == 15 && $quiet_issue == socket_change ]] || fail unbounded_churn
+  elapsed=0
+  drill_delta_frame() { echo "old a $((elapsed < 3 ? elapsed : 3))"; }
+  drill_quiet_window || fail transient_change
+  [[ $elapsed == 6 ]] || fail insufficient_stability
+  elapsed=0
+  drill_delta_frame() { echo "old a $((elapsed / 2))"; }
+  if drill_quiet_window; then fail nonconsecutive; fi
+  elapsed=0
+  drill_delta_frame() { (( elapsed >= 2 )) || return 1; echo "old a b"; }
+  drill_wait_quiet || fail transient_recovery
+  [[ $elapsed == 5 ]] || fail short_recovery
+  elapsed=0
+  drill_delta_frame() { return 1; }
+  if drill_wait_quiet; then fail persistent_ambiguity; fi
+  [[ $elapsed == 2 ]] || fail unbounded_recovery
+  (
+    measure=--calibrate-active elapsed=0
+    drill_require_time() { tick=$elapsed; }
+    drill_delta_frame() { (( elapsed >= 5 )) || return 1; echo "old a b"; }
+    drill_wait_quiet || fail late_idle
+    [[ $elapsed == 8 ]] || fail joined_late_idle
+    elapsed=0
+    drill_delta_frame() { return 1; }
+    if drill_wait_quiet; then fail persistent_active; fi
+    [[ $elapsed == 7 ]] || fail active_retry_bound
+  )
+  (
+    measure=--calibration-window incumbent=192.0.2.1
+    drill_require_time() { tick=$elapsed; }
+    drill_delta_frame() { echo "old a b"; }
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$((elapsed < 6 ? elapsed : 6))"; }
+    elapsed=0
+    drill_wait_quiet || fail burst_recovery
+    [[ $elapsed == 10 ]] || fail stitched_burst
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
+    elapsed=0
+    if drill_wait_quiet; then fail ongoing_traffic; fi
+    [[ $quiet_issue == edge_activity && $elapsed == 20 ]] || fail burst_retry_bound
+    drill_opens() { return 1; }
+    elapsed=0
+    if drill_wait_quiet; then fail missing_counters; fi
+    [[ $quiet_issue == counters && $elapsed == 0 ]] || fail retried_missing_counters
+  )
+  incumbent=192.0.2.1
+  drill_delta_frame() { echo "old a b"; }
+  cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
+  if drill_quiet_window || [[ $quiet_issue != edge_activity ]]; then fail idle_counter_change; fi
+  cfip_edge_snapshot() { echo "idle local $elapsed bytes=1/bytes=1"; }
+  if drill_quiet_window || [[ $quiet_issue != edge_change ]]; then fail idle_identity_change; fi
+  elapsed=0
+  drill_opens() { echo "$((20 + (elapsed >= 3))) 10"; }
+  drill_delta_frame() { echo "old a $((elapsed >= 3))"; }
+  cfip_edge_snapshot() { echo "idle local $((74 + (elapsed >= 3))) bytes=1/bytes=1"; }
+  drill_quiet_window || fail simultaneous_change
+  [[ $elapsed == 6 ]] || fail premature_window
+  elapsed=0
+  cfip_edge_snapshot() { echo "idle local $((74 + (elapsed >= 4))) bytes=1/bytes=1"; }
+  if drill_quiet_window || [[ $quiet_issue != edge_change ]]; then fail joined_windows; fi
+  (
+    measure=--calibrate-active elapsed=0
+    cfip_observe_frame() { :; }
+    drill_delta_frame() { echo "old a b"; }
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=1"; }
+    drill_opens() { echo "$((20+elapsed)) $((10+2*elapsed))"; }
+    [[ $(drill_quiet_window) == 'CAL_PRE_OPENS=3 6' ]] || fail background_opens
+    (
+      port=1070 attempted_legs=0 tick=0
+      cfip_scope_snapshot() { echo "scope $elapsed"; }
+      drill_baseline() { prior=fallback; }
+      drill_opens() { echo "20 10"; }
+      drill_transfer_baseline
+      [[ $prior == 'old a b' && $opens == '20 10' && $scope_before == 'scope 2' &&
+         $elapsed == 3 && $delta == 1 ]] || fail quiet_baseline
+      elapsed=0
+      drill_delta_frame() { echo "old a $((elapsed>=3))"; }
+      drill_transfer_baseline
+      [[ $prior == 'old a 1' && $scope_before == 'scope 5' && $elapsed == 6 ]] || fail stale_anchor
+      drill_opens() { echo "$((20+elapsed)) 10"; }
+      drill_transfer_baseline >/dev/null
+      [[ $prior == fallback && $scope_before == "scope $elapsed" ]] || fail anchor_churn
+      drill_opens() { echo '20 10'; }
+      cfip_scope_snapshot() { return 1; }
+      if drill_quiet_window baseline || [[ ${quiet_prior+x} ]]; then fail missing_anchor; fi
+      cfip_scope_snapshot() { :; }
+      drill_delta_frame() { :; }
+      drill_transfer_baseline
+      [[ $scope_before == "" && $prior == "" ]] || fail empty_anchor
+      attempted_legs=3
+      drill_transfer_baseline
+      [[ $prior == fallback ]] || fail stale_first_leg
+    )
+    (
+      cfip_compare_edge() { [[ $1 == "$2" ]]; }
+      drill_quiet_window >/dev/null || fail missing_window
+      edge_baseline='idle local 74 bytes=1/bytes=1'
+      drill_confirm_quiet_edge || fail consistent_edge
+      edge_baseline='idle local 74 bytes=1/bytes=2'
+      if drill_confirm_quiet_edge; then fail resumed_traffic; fi
+      cfip_edge_snapshot() { :; }
+      drill_quiet_window >/dev/null || fail empty_window
+      edge_baseline=""
+      drill_confirm_quiet_edge || fail empty_edge
+      cfip_edge_snapshot() { return 1; }
+      if drill_quiet_window || drill_confirm_quiet_edge; then fail stale_quiet_edge; fi
+    )
+    (
+      # Discard the first two increments and the jump at the transition.
+      drill_opens() { echo "$((20+elapsed+90*(elapsed>=3))) $((10+2*elapsed+70*(elapsed>=3)))"; }
+      cfip_edge_snapshot() { echo "idle local $((74+(elapsed>=3))) bytes=1/bytes=1"; }
+      [[ $(drill_quiet_window) == 'CAL_PRE_OPENS=3 6' ]] || fail reopened_edge_totals
+      cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=1"; }
+      drill_delta_frame() { echo "old a $((elapsed>=3))"; }
+      [[ $(drill_quiet_window) == 'CAL_PRE_OPENS=3 6' ]] || fail reopened_proxy_totals
+    )
+    drill_opens() { echo "$((20-elapsed)) 10"; }
+    if drill_quiet_window || [[ $quiet_issue != counters ]]; then fail precheck_reset; fi
+    drill_opens() { echo "$((20+elapsed)) 10"; }
+    drill_delta_frame() { echo "old a $elapsed"; }
+    if drill_quiet_window; then fail proxy_churn; fi
+    drill_delta_frame() { echo "old a b"; }
+    cfip_edge_snapshot() { echo "idle local 74 bytes=1/bytes=$elapsed"; }
+    if drill_quiet_window; then fail concurrent_edge; fi
+    cfip_edge_snapshot() { return 1; }
+    if drill_quiet_window; then fail missing_edge; fi
+  )
+)
+(
+  measure=--measure-retest port=19170 mode=isolated_fixed_incumbent attempted_legs=1
+  http=200 bytes=11307320 rc=28
+  drill_allow_fallback "$bytes" || fail incumbent_timeout
+  attempted_legs=4 bytes=1241326
+  drill_allow_fallback "$bytes" || fail last_timeout
+  if port=19171 drill_allow_fallback "$bytes"; then fail candidate_timeout; fi
+  if measure=--calibrate-active drill_allow_fallback "$bytes"; then fail calibration_timeout; fi
+  if rc=0 drill_allow_fallback "$bytes"; then fail changed_object; fi
+  if drill_allow_fallback 22; then fail counter_mismatch; fi
+  if http=206 drill_allow_fallback "$bytes"; then fail partial_response; fi
+  if rc=23 drill_allow_fallback "$bytes"; then fail storage_error; fi
+)
 drill_limits ""
 [[ ${#ports[@]} == 0 && $account == 0 ]] || fail parse_only_download
 drill_limits --measure-low-speed
@@ -266,6 +494,37 @@ tcp 0 0 192.0.2.9:1001 192.0.2.1:443 ESTABLISHED 101/xray'
   table=$base
   before=$(drill_delta_frame "" 0 1)
   [[ $before == "old 192.0.2.9:1001 192.0.2.1:443" ]] || fail old_connections
+  (
+    measure=--measure-retest port=19171 candidate=192.0.2.2
+    cfip_observe_frame() { :; }
+    cfip_private_sockets() { :; }
+    cfip_candidate_clear() { :; }
+    table="${base/ESTABLISHED/CLOSE_WAIT}"
+    drill_delta_frame "" 0 1 || fail unrelated_production_close
+    if (port=19170; drill_delta_frame "" 0 1); then fail same_target_incumbent; fi
+    (
+      port=19170
+      table="$base"$'\n''tcp 0 0 192.0.2.9:1020 192.0.2.8:443 CLOSE_WAIT 101/xray'
+      [[ $(drill_delta_frame "" 0 1) == "$before" ]] || fail unrelated_incumbent_close
+      if (measure=--calibrate-active; drill_delta_frame "" 0 1); then fail calibration_still_shared; fi
+      if (unset -f cfip_private_sockets; drill_delta_frame "" 0 1); then fail missing_private_owner; fi
+      table="${table/CLOSE_WAIT/ESTABLISHED}"
+      [[ $(drill_delta_frame "" 0 1) == "$before" ]] || fail unrelated_incumbent_dial
+      table="${table/192.0.2.8:443/::ffff:192.0.2.1:443}"
+      [[ $(drill_delta_frame "" 0 1) != "$before" ]] || fail lost_incumbent_competitor
+      if (table="${table/101\/xray/303\/other}"; drill_delta_frame "" 0 1); then fail wrong_incumbent_owner; fi
+      for endpoint in 127.0.0.1:19170 127.0.0.1:19171; do
+        if (table="${table/192.0.2.9:1020/$endpoint}"; drill_delta_frame "" 0 1); then fail private_inlet_busy; fi
+      done
+      if (table="$base"$'\n''tcp bad'; drill_delta_frame "" 0 1); then fail truncated_private_table; fi
+    )
+    if (unset -f cfip_candidate_clear; drill_delta_frame "" 0 1); then fail unobserved_candidate; fi
+    for state in ESTABLISHED SYN_SENT CLOSE_WAIT FIN_WAIT2; do
+      table="${base/192.0.2.1:443/::ffff:192.0.2.2:443}"
+      table="${table/ESTABLISHED/$state}"
+      if drill_delta_frame "" 0 1; then fail "candidate contention $state"; fi
+    done
+  )
   incoming='tcp 0 0 127.0.0.1:4000 127.0.0.1:1070 ESTABLISHED 202/curl
 tcp 0 0 127.0.0.1:1070 127.0.0.1:4000 ESTABLISHED 101/xray'
   new='tcp 0 0 192.0.2.9:1002 192.0.2.1:443 ESTABLISHED 101/xray'
@@ -287,9 +546,50 @@ $new"
     [[ $delta == 0 ]] || fail intermittent_frames
   done
   full=$table
+  (
+    measure=--calibrate-active port=1070 observer_id=verified
+    cfip_observe_frame() { :; }
+    cfip_edge_snapshot() { :; }
+    tmp=$(mktemp -d)
+    trap 'rm -f -- "$tmp/body"; rmdir -- "$tmp"' EXIT
+    printf abc >"$tmp/body"
+    object_bytes=3 observed=$frame byte_pair=$frame pending_pair=$frame
+    delta=1 linked=2 byte_valid=1 byte_frames=2 observer_frames=2 loop_frames=2
+    drill_production_complete || fail complete_live_evidence
+    for change in 'port=19170' 'measure=--measure-current' 'observer_id=' 'linked=1' 'delta=0' \
+      'byte_valid=0' 'loop_frames=1' 'observer_frames=1' 'byte_frames=1' 'object_bytes=4' \
+      'byte_pair=changed' 'pending_pair=changed'; do
+      ( export "$change"; if drill_production_complete; then fail "premature terminal $change"; fi )
+    done
+    closed='tcp 0 0 127.0.0.1:4000 127.0.0.1:1070 TIME_WAIT -'
+    table="$base"$'\n'"$closed"
+    [[ -z $(drill_delta_frame "$before" 202 0) ]] || fail unconfirmed_close
+    terminal_frame() { drill_delta_frame "$before" 202 0 0 0 "${frame% *}"; }
+    [[ $(terminal_frame) == closed ]] || fail confirmed_close
+    drill_note_frame closed 1
+    drill_note_frame closed 1
+    [[ $linked == 2 && $delta == 1 ]] || fail invented_terminal_observation
+    drill_note_frame "$frame" 1
+    [[ $delta == 0 ]] || fail terminal_reuse
+    for row in "" "${closed/4000/4001}"; do
+      table="$base"$'\n'"$row"
+      [[ -z $(terminal_frame) ]] || fail missing_terminal_observation
+    done
+    for row in "$closed" "$new" "$incoming" "${new/ESTABLISHED 101\/xray/FIN_WAIT2 -}" \
+      "${new/101/303}" "${new/1002/1003}"; do
+      table="$base"$'\n'"$closed"$'\n'"$row"
+      if terminal_frame; then fail ambiguous_terminal; fi
+    done
+  )
   table="$full
 tcp 0 0 192.0.2.9:1003 192.0.2.2:443 ESTABLISHED 101/xray"
   if drill_delta_frame "$before" 202 0; then fail unrelated_new_dial; fi
+  (
+    table="$table"$'\n'"${new/1002/1004}"
+    if details=$(drill_delta_frame "$before" 202 0 1 2>&1); then fail mixed_competition; fi
+    [[ $details == *'CAL_DIALS=target:2 other:1'* && $details == *'EDGE_REJECT=competing'* &&
+       $details == *'unexpected=1 lost=0 outbound=3 caller=1 inbound=1'* ]] || fail dial_counts
+  )
   busy=$(drill_delta_frame "" 0 1)
   table=$full
   if drill_delta_frame "$busy" 202 0; then fail other_edge_lost; fi
@@ -306,6 +606,51 @@ ${new/1002/1003}"
   if drill_flow_pair; then fail old_byte_flow; fi
   table="${full/1002 192.0.2.1:443 ESTABLISHED/1002 192.0.2.1:443 SYN_SENT}"
   if drill_delta_frame "$before" 202 0; then fail unfinished_dial; fi
+  [[ $(drill_delta_frame "$before" 202 0 0 1) == "pending $frame" ]] || fail pending_dial
+  (
+    table="${table/SYN_SENT 101\/xray/SYN_SENT -}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail ownerless; fi
+    [[ $details == *EDGE_REJECT=opening* && $details == *CAL_INVALID=owner_missing* ]] || fail ownerless_details
+    table="${full/1002 192.0.2.1:443 ESTABLISHED 101/1002 192.0.2.1:443 ESTABLISHED 303}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail competing_owner; fi
+    [[ $details == *EDGE_REJECT=competing* && $details == *CAL_INVALID=other_owner* ]] || fail other_owner_details
+  )
+  if drill_delta_frame "$before" 203 0 0 1; then fail wrong_pending_caller; fi
+  ( table="${table/SYN_SENT/CLOSE_WAIT}"; if drill_delta_frame "$before" 202 0 0 1; then fail closing; fi )
+  (
+    table="${table/SYN_SENT/CLOSE_WAIT}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail closing_edge; fi
+    [[ $details == *"CAL_SCOPE=edge:1 inlet:0 other:0"* ]] || fail edge_scope
+    table="${table/1002 192.0.2.1/1002 192.0.2.2}"
+    table="${table/4000 ESTABLISHED 101/4000 CLOSE_WAIT 101}"
+    if details=$(drill_delta_frame "" 0 1 1 2>&1); then fail closing_elsewhere; fi
+    [[ $details == *"CAL_SCOPE=edge:0 inlet:1 other:1"* ]] || fail unrelated_scope
+  )
+  ( table="$table"$'\n'"${new/1002/1003}"; if drill_delta_frame "$before" 202 0 0 1; then fail competing; fi )
+  (
+    measure=--calibration-window
+    idle='tcp 0 0 192.0.2.9:1003 192.0.2.2:443 CLOSE_WAIT 101/xray'
+    table="$base"$'\n'"$idle"
+    if drill_delta_frame "" 0 1; then fail missing_observer; fi
+    cfip_observe_frame() { :; }
+    cfip_edge_snapshot() { :; }
+    pinned_before=$(drill_delta_frame "" 0 1) || fail retiring_baseline
+    [[ $pinned_before == *'retiring 192.0.2.9:1003 192.0.2.2:443 CLOSE_WAIT' ]] || fail pin
+    measure=--calibrate-active
+    table="$full"$'\n'"$idle"
+    [[ $(drill_delta_frame "$pinned_before" 202 0) == "$frame" ]] || fail stable_retiring
+    if drill_delta_frame "$before" 202 0; then fail new_close; fi
+    for row in "" "${idle/CLOSE_WAIT/ESTABLISHED}" "${idle/CLOSE_WAIT/FIN_WAIT1}" \
+      "${idle/101/303}" "${idle/0 0/1 0}" "${idle/0 0/0 1}" "${idle/1003/1004}"; do
+      table="$full"$'\n'"$row"
+      if drill_delta_frame "$pinned_before" 202 0; then fail changed_retiring; fi
+    done
+    for row in "${idle/192.0.2.2/192.0.2.1}" "${idle/1003/1070}" "${idle/443/1070}" \
+      "${idle/0 0/0 1}" "${idle/CLOSE_WAIT/SYN_SENT}"; do
+      table="$base"$'\n'"$row"
+      if drill_delta_frame "" 0 1; then fail unsafe_close; fi
+    done
+  )
   drill_counter_match '30 10' '32 11' || fail expected_opens
   for counts in '32 12' '33 11' '31 11' '32 10' '' 'bad'; do
     if drill_counter_match '30 10' "$counts"; then fail unexpected_opens; fi
@@ -314,6 +659,17 @@ ${new/1002/1003}"
   drill_opens() { printf '%s\n' "$counts"; }
   evidence=' corroborated_peer=192.0.2.1:443 socket_delta=1'
   [[ $(drill_current_result) == "$evidence active_delta=2 passive_delta=1 matching_frames=2 continuous=1" ]] || fail current_result
+  (
+    port=1070 measure=--calibrate-active
+    cfip_scope_verify() { return 1; }
+    [[ $(drill_current_result) == ' scope=unverified '* ]] || fail unverifiable_scope
+    cfip_scope_verify() { return 0; }
+    [[ $(drill_current_result) == "$evidence "* ]] || fail exact_counts
+    # A competing dial may have disappeared before both final reads.
+    for counts in '33 11' '32 12' '33 12' '31 12' '32 10' '29 12'; do
+      [[ $(drill_current_result) != *corroborated* ]] || fail unexplained_counters
+    done
+  )
   account=0
   [[ $(drill_current_result) == "$evidence" ]] || fail paired_result
   for change in 'linked=1' 'local_port=4001' 'delta=0' 'counts=33 11'; do
@@ -363,6 +719,23 @@ ${new/1002/1003}"
   table=${fixture_reply/22000000/200}
   drill_note_bytes
   [[ $byte_frames == 2 ]] || fail byte_progress
+  (
+    measure=--measure-retest object_bytes=3 byte_valid=1
+    drill_body_complete || fail private_complete
+    for change in 'byte_frames=1' 'byte_pair=' 'object_bytes=4' 'byte_valid=0'; do
+      ( export "$change"; if drill_body_complete; then fail premature_completion; fi )
+    done
+  )
+  (
+    measure=--calibrate-active object_bytes=3
+    drill_flow_pair() { return 1; }
+    drill_note_bytes || fail completed_body
+    [[ $byte_frames == 2 ]] || fail invented_frame
+    byte_frames=1
+    if drill_note_bytes; then fail missing_live_sample; fi
+    byte_valid=0
+    [[ $(drill_byte_result) == *" byte_issue=pair" ]] || fail missing_reason
+  )
   table=${fixture_reply/22000000/120}
   if drill_note_bytes; then fail reply_decreased; fi
   measure=--measure-retest
@@ -412,6 +785,26 @@ ${new/1002/1003}"
   [[ $completed_legs == 0 ]] || fail reset_leg_count
   drill_baseline
   [[ $waited == 2 && $delta == 0 ]] || fail delayed_pair
+)
+
+(
+  measure=--measure-retest port=19171 waited=0
+  drill_limits "$measure"
+  drill_require_time() { :; }
+  sleep() { ((waited+=1)); }
+  cfip_observe_frame() { :; }
+  cfip_private_sockets() { :; }
+  drill_opens() { echo "$((30+waited)) 20"; }
+  drill_delta_frame() { echo "old client edge"; }
+  [[ $(drill_baseline) == 'PRIVATE_OPENS=1 1 0' ]] || fail private_background
+  if (port=1070; drill_baseline) 2>/dev/null; then fail shared_background; fi
+  if (measure=--calibrate-active; drill_baseline) 2>/dev/null; then fail calibration_background; fi
+  if (unset -f cfip_private_sockets; drill_baseline) 2>/dev/null; then fail private_unobserved; fi
+  drill_delta_frame() { echo "old client edge$waited"; }
+  if (drill_baseline) 2>/dev/null; then fail private_production_churn; fi
+  drill_delta_frame() { echo "old client edge"; }
+  drill_opens() { echo "$((30-waited)) 20"; }
+  if (drill_baseline) 2>/dev/null; then fail private_reset; fi
 )
 
 if [[ $OSTYPE != linux* ]]; then
@@ -464,6 +857,32 @@ exec 8>>"${locks[2]}"
 flock -n 8
 run_case 75 take_locks
 exec 8>&-
+check_released
+
+abort_calibration() {
+  take_locks
+  tmp=$fixture/abort
+  mkdir "$tmp"
+  printf 'partial' >"$tmp/body"
+  cfip_observe_rejection() { echo FLOW_REJECT=edge_activity; }
+  measure=--calibrate-active port=1070 attempted_legs=1 object_bytes=20971520
+  byte_issue=identity byte_frames=2 byte_valid=1
+  drill_abort_unattributed
+  byte_valid=0
+  (port=19170; drill_abort_unattributed)
+  (measure=--measure-current; drill_abort_unattributed)
+  drill_exec_child sleep 20 &
+  curl_pid=$!
+  drill_stat "$curl_pid"
+  curl_birth=$proc_birth
+  printf '%s\n' "$curl_pid" >"$fixture/aborted"
+  drill_abort_unattributed
+  fail missed_abort
+}
+run_case 1 abort_calibration
+grep -qx 'CAL_ABORT=1 body_min=7' "$fixture/err" || fail abort_bytes
+grep -qx 'CAL_BYTE_REJECT=identity frames=2' "$fixture/err" || fail abort_reason
+[[ ! -e $fixture/abort && ! -d /proc/$(<"$fixture/aborted") ]] || fail abort_cleanup
 check_released
 
 interrupted() {

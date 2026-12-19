@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-050",
+  "reason": "Keep bounded diagnostics from each rejected pre-charge observation, including the scope of transient sockets. Preserve the full attribution gate.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test_cfip_qualification.py", "tests/test-cfip-observer.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore drill and rotation parser together from 8df0750d67c3bb40aec44fe1a0f8c3e4a35afaf1. Keep all intents, receipts and reservations.",
+  "pending": "Live attribution, independent equivalence review, renewal validation and scheduler handoff. No production deployment."
+}

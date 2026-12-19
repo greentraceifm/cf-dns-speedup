@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-043",
+  "reason": "Expose the inventory repeat-day bottleneck and compare post-review targeted repeats against the unchanged baseline",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "Linux strict CI", "read-only inventory comparison"],
+  "deploy": [],
+  "rollback": "e8d4c110388c848a9b69e2521214d66c673924db",
+  "pending": "Experimental counts only. No approval, promotion, scheduler migration or DNS writes. Compare the results after independent path review."
+}

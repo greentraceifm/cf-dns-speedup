@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-050",
+  "reason": "Distinguish the caller's local SOCKS negotiation from the later remote dial and avoid treating an inconclusive local tuple as a mismatch.",
+  "scope": ["disconnected marked route fixture", "local diagnostic result", "path evidence and operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test_cfip_path_shape.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the 049 offline fixture, verifier, tests and diagnostic reader together. Keep unknown observations out of qualification.",
+  "pending": "The Linux fixture requires a controlled peer and cannot establish production attribution or grant calibration credit."
+}

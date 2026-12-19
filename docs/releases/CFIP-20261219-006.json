@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-006",
+  "reason": "Separate local outbound observations on a single fixed SOCKS request from greeting-only evidence and unrelated existing sockets.",
+  "scope": ["optional VM36 CONNECT diagnostic", "path review", "loopback regression", "diagnostic dependencies"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --observe-connect and restore the 005 shape tool and diagnostic script together. No service changes.",
+  "pending": "Check VM36 after CI. The socket delta cannot attest causality or egress. TLS, link evidence, full calibration and independent review remain required."
+}

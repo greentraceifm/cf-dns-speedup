@@ -1,3 +1,14 @@
 __pycache__/
 *.py[cod]
 tmp/
+.env
+*.local.env
+*.log
+*.sqlite*
+*.key
+*.pem
+*.bak
+.venv/
+.pytest_cache/
+private/
+runtime/

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-023",
+  "reason": "Distinguish private socket retirement after verified body completion from mid-transfer frame loss",
+  "scope": ["rotation", "tests"],
+  "risk": "medium",
+  "tests": ["test-profile-drill-limits.sh"],
+  "deploy": [],
+  "rollback": "972b54988937b5b9226b415cf0cbf68e81b19be6",
+  "pending": "Keep final counter, digest, port and uniqueness checks. Prior rejected receipts remain rejected."
+}

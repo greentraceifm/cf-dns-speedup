@@ -33,7 +33,11 @@ reserve_pair_budget() (
     (( previous <= now && spent <= 1073741824 )) || return 1
     if (( (previous+28800)/86400 < day )); then spent=0; fi
   fi
-  spent=$((spent+4*size))
+  case "$#:${3-}:$size" in
+    2::*) spent=$((spent+4*size)) ;;
+    3:renew:20971520|3:calibrate:20971520) spent=$((spent+2*size)) ;;
+    *) return 1 ;;
+  esac
   (( spent <= 1073741824 )) || return 1
   temp="$(mktemp "$file.XXXXXX")" || return 1
   trap 'rm -f "$temp"' EXIT

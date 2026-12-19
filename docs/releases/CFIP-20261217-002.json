@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-002",
+  "reason": "Check the five current endpoints independently with fixed HTTPS HEAD and replay health events",
+  "scope": ["tools", "shadow"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_health.py", "cfip_health.py --live-head"],
+  "deploy": [],
+  "rollback": "e201cfd84e7d92af1ba24eb6756dd9450aa3844e",
+  "pending": "One-shot only. Direct HEAD cannot establish forwarding health or throughput."
+}

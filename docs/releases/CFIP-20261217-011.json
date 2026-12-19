@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-011",
+  "reason": "Report supply gaps even when the runner skips a group",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test_skip_reports_supply", "test_record_once_even_on_failure"],
+  "deploy": [],
+  "rollback": "d33b4ecb49c55b45bfd70d40d080070db4782ce0",
+  "pending": "No change to the scheduler or production qualification"
+}
