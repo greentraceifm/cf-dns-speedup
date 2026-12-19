@@ -30,6 +30,8 @@ bash "$ROOT/tests/test-router-canary-plan.sh"
 bash "$ROOT/tests/test-router-canary-mock.sh"
 bash "$ROOT/tests/test-vm36-paired-probe.sh"
 bash "$ROOT/tests/test-profile-drill-limits.sh"
+bash "$ROOT/tests/test-cfip-counter.sh"
+if command -v busybox >/dev/null; then bash "$ROOT/tests/test-cfip-counter.sh" busybox; fi
 bash "$ROOT/tests/test-cfip-observer.sh"
 bash "$ROOT/tests/test-sidecar-auto-sync-plan.sh"
 "$PYTHON_BIN" -B "$ROOT/tests/test-midrange-replay.py"

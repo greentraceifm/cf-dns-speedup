@@ -25,6 +25,8 @@ jobs:
       - run: python3 -B tests/test_cfip_dispatch_audit.py
       - run: shellcheck lib/cfip-observer-v1.sh lib/cfip-socket-audit-v1.sh
       - run: bash tests/test-cfip-observer.sh
+      - run: shellcheck lib/cfip-counter-v2.sh
+      - run: bash tests/test-cfip-counter.sh
       - run: python3 -B tests/test_cfip_health.py
       - run: bash tests/test-vm36-health.sh
       - run: bash -n tools/health-loop.sh && sh -n tools/cfip-health.init
