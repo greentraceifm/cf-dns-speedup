@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_dispatch_audit as audit
+import cfip_dispatch_evidence as evidence
 import cfip_dispatch_replay as replay
 import cfip_dispatch_trial as trial
 import cfip_quiet_audit as quiet
@@ -50,6 +51,46 @@ class DispatchAudit(unittest.TestCase):
         path.write_bytes(path.read_bytes().replace(b"b"*64, b"c"*64))
         with self.assertRaises(ValueError):
             self.capture()
+
+    def test_daily_evidence_needs_a_matching_invocation(self):
+        home = self.root
+        self.root = home / "dispatch-audit"
+        (home / "rotation").mkdir()
+        journal = home / "invocations"
+        journal.mkdir()
+        forecast = self.capture()
+        now = self.tick + 1200
+        with patch.object(audit.rotation, "HOME", home), \
+                patch.object(audit.dynamic, "audit", side_effect=AssertionError), \
+                patch.object(audit.rotation.qualification, "history", return_value=[]) as history:
+            result = evidence.report(home, now)
+            self.assertEqual(result["counts"], {"no_projection": 2, "missing": 1})
+            self.assertEqual(result["rows"][-1]["status"], "no_invocation_record")
+            self.assertFalse(result["apply"] or result["production_samples"] or result["migration_authorized"])
+            history.return_value = [self.item]
+            self.assertEqual(evidence.report(home, now)["rows"][-1]["comparison"], "unconfirmed_invocation")
+            start = dict(schema=evidence.watch.SCHEMA, tick=self.tick, started=self.tick + 2,
+                         task="candidate", environment_sha256=forecast["environment"])
+            inv.save(journal / f"start-{self.tick}.json", start)
+            row = evidence.report(home, now)["rows"][-1]
+            self.assertEqual((row["status"], row["comparison"]), ("no_terminal_record", "unconfirmed_invocation"))
+            inv.save(journal / f"end-{self.tick}.json",
+                     dict(start, ended=now, status="isolated_complete", reason="rotation_receipt", intent_present=True))
+            with patch.object(evidence.watch, "checked_outcome", return_value=self.item):
+                row = evidence.report(home, now)["rows"][-1]
+                self.assertEqual((row["comparison"], row["call_delay_s"], row["intent_delay_s"]),
+                                 ("matched_execution", 2, 10))
+                self.assertEqual(row["reserved_bytes"], row["observed_bytes"])
+                self.assertNotIn("104.17.", json.dumps(row))
+                history.return_value = [dict(self.item, start=self.tick+61)]
+                self.assertEqual(evidence.report(home, now)["rows"][-1]["comparison"], "off_tick")
+                history.return_value = [self.item]*2
+                with self.assertRaises(ValueError):
+                    evidence.report(home, now)
+                for value in (True, "private", -1, self.item["reserved"]+1):
+                    history.return_value = [dict(self.item, status="rejected", observed=value)]
+                    with self.assertRaises(ValueError):
+                        evidence.report(home, now)
 
     def test_synthetic_day_never_credits_a_real_execution(self):
         with patch.object(audit.dynamic, "audit", side_effect=AssertionError), \
