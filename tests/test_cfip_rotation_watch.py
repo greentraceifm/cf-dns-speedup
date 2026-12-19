@@ -201,6 +201,62 @@ class Invocations(unittest.TestCase):
                             dict(status="cleanup_failed"), dict(status="transport_unknown"), dict(end=TICK-1)):
                     self.assertFalse(watch.resolved(dict(result, **bad)))
 
+    def counter_stop(self, count=3):
+        intent, base = fixture(TICK)
+        result = {k: base[k] for k in ("start", "ip", "incumbent", "mode", "executor", "source",
+                                         "task_id", "observer_version", "renewal", "cycle", "production_samples")}
+        result["task_reason"] = "test"
+        lines = ["RETEST_RESERVED=83886080"]
+        for i, role in enumerate(ROT.ORDER[:count], 1):
+            lines += [f"PRIVATE_OPENS={i} 1 0",
+                      f"leg={i} mode=isolated_fixed_{role} transfer=complete rc=0 http=200 "
+                      "bytes=20971520 file_bytes=20971520 elapsed=6.000000 tls_ready_s=0.500000 "
+                      "ttfb_s=1.000000 after_tls_s=0.500000 response_s=5.000000 response_MiBps=4.000"]
+            if i != count:
+                lines.append(f"sample={i}")
+        lines += ["CAL_BYTE_REJECT=counter_read frames=4", "calibration byte attribution rejected", "DRILL_RC=1"]
+        ROT.record_response(result, "\n".join(lines).encode(), TICK+40)
+        return intent, result
+
+    def test_isolated_counter_stop_remains_failed_but_not_pending(self):
+        intent, result = self.counter_stop()
+        def invoke(*args, **kwargs):
+            ROT.inv.save(self.state/f"attempt-{TICK//1800}.json", intent)
+            ROT.inv.save(self.state/f"result-{TICK//1800}.json", result)
+            ROT.qualification.publish(self.state, intent, result)
+            watch.time.time.return_value = result["end"]
+            return result
+        ROT.run.side_effect = invoke
+        self.assertEqual(watch.run_once(self.home, PIN)["status"], "rejected")
+        self.assertFalse(watch.read_day(self.home, TICK+40)[-1]["requires_review"])
+        receipt = watch.load(self.state/f"qualification-v1-{TICK//1800}.json")
+        self.assertEqual((receipt["level"], receipt["reserved"], receipt["observed"]),
+                         ("NONE", 83886080, 62914560))
+        with self.assertRaises(ValueError):
+            watch.run_once(self.home, PIN)
+        watch.time.time.return_value = TICK+10800
+        ROT.run.side_effect = None
+        ROT.previous_runs.side_effect = REAL_HISTORY
+        with patch.object(ROT, "executor_digest", return_value=ENV["executor"]):
+            self.assertEqual(watch.run_once(self.home, PIN)["reason"], "no_due_candidate")
+        self.assertEqual(ROT.run.call_count, 2)
+
+    def test_counter_stop_cannot_clear_other_or_inconsistent_failures(self):
+        for count in range(1, 5):
+            _, row = self.counter_stop(count)
+            self.assertTrue(watch.resolved(row))
+            phases = row["transfer_phases"]
+            for bad in (dict(renewal=True), dict(observer_version=True), dict(drill_rc=90),
+                        dict(byte_frames=1), dict(byte_frames=True), dict(byte_issue="pair"),
+                        dict(reason="invalid_receipt"), dict(status="cleanup_failed"),
+                        dict(task_reason="renew"), dict(samples=[]), dict(aborted_leg=count),
+                        dict(observed_bytes=count*20971520-1), dict(complete_legs=count),
+                        dict(reserved_bytes=41943040), dict(private_opens=[]),
+                        dict(transfer_phases=phases[:-1]), dict(production_samples=1),
+                        dict(transfer_phases=[dict(phases[0], role="candidate"), *phases[1:]])):
+                with self.subTest(count=count, bad=bad):
+                    self.assertFalse(watch.resolved(dict(row, **bad)))
+
     def test_failed_transfer_counts_prior_full_legs(self):
         result = dict(start=TICK, mode="isolated", status="transfer_failed", end=TICK+45, drill_rc=1,
                       reason="curl_timeout", failed_leg=2, role="candidate", received=77, complete_legs=1,

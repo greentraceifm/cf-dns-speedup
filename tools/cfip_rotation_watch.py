@@ -77,6 +77,40 @@ def checked_outcome(state: Path, entry: dict, ended: int) -> dict:
     return result
 
 
+def isolated_counter_stop(result: dict) -> bool:
+    """A finished transfer can lack attribution. Never turn it into a sample."""
+    fields = {
+        "byte_frames", "byte_issue", "complete_legs", "cycle", "drill_rc", "end", "executor",
+        "incumbent", "ip", "mode", "observed_bytes", "observed_legs", "observer_version",
+        "private_opens", "production_samples", "reason", "renewal", "reservation_seen",
+        "reserved_bytes", "response_sha256", "source", "start", "status", "task_id",
+        "task_reason", "transfer_phases",
+    }
+    context = {"isolated_multi_day", "minimum_gap", "pending", "production", "retained",
+               "shadow_before", "target_gap"}
+    if not fields <= result.keys() <= fields | context:
+        return False
+    count = result["observed_legs"]
+    phases, opens = result["transfer_phases"], result["private_opens"]
+    if (result["reason"] != "calibration_byte_attribution" or result["byte_issue"] != "counter_read"
+            or result["source"] != "inventory" or result["task_reason"] != "test"
+            or result["renewal"] is not False or type(result["observer_version"]) is not int
+            or result["observer_version"] != 1 or type(result["production_samples"]) is not int
+            or result["production_samples"] != 0 or type(result["byte_frames"]) is not int
+            or not 2 <= result["byte_frames"] <= 99999 or count != result["complete_legs"]+1
+            or result["observed_bytes"] != count*20971520
+            or any(type(rows) is not list or len(rows) != count for rows in (phases, opens))):
+        return False
+    for i, (phase, delta) in enumerate(zip(phases, opens)):
+        if (type(phase) is not dict or type(phase.get("leg")) is not int or phase["leg"] != i+1
+                or phase.get("role") != rotation.ORDER[i] or phase.get("transfer") != "complete"
+                or type(phase.get("received")) is not int or phase["received"] != 20971520
+                or type(delta) is not dict or delta.keys() != {"active", "passive"}
+                or any(type(n) is not int or not 0 <= n < 10**10 for n in delta.values())):
+            return False
+    return True
+
+
 def resolved(result: dict) -> bool:
     status = result["status"]
     if status in rotation.qualification.COMPLETE:
@@ -108,6 +142,9 @@ def resolved(result: dict) -> bool:
                 and type(received) is int and 0 <= received <= 20971520
                 and result["complete_legs"]*20971520 + received <= result["observed_bytes"]
                 <= (failed-1)*20971520 + received)
+    if status == "rejected" and result.get("mode") == "isolated":
+        # rc=1 above is required: failed cleanup or unlock returns 90.
+        return isolated_counter_stop(result)
     return (status == "rejected" and result.get("mode") == "calibration"
             and result.get("reason") in {"calibration_byte_attribution", "calibration_flow_identity"})
 
