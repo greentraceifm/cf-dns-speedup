@@ -324,7 +324,7 @@ CFIP-20261219-002 根据现场只读观察增加混合入口。保留单 SOCKS �
 
 现役路径的外层 WebSocket 升级和内层测速请求属于不同连接层次。[官方 HTTP 字段](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/zone/http_requests/)中的 `EdgeServerIP` 是回源侧地址。[WebSocket 计数说明](https://developers.cloudflare.com/network/websockets/)仅把初始升级计作 HTTP 请求。升级成功或隧道末端的回环源地址，都不能单独定位 VM36 的测速拨号。
 
-`cfip_path_review.py` 在原有 `--witness` 和 `--witness-pin` 之外可同时指定 `--transit` 与 `--transit-pins`，不得与 `--review` 合用。两份私有 JSON 均须保存在仓库外。前者按下表角色分别提供 `{schema:"cfip.transit.v1", role, issuer_sha256, rows}`，后者按同名角色提供经独立渠道核准的各份规范 JSON 摘要。不得用待核材料自行生成批准摘要。所有连接标识只对本次测试有效。
+`cfip_path_review.py` 在原有 `--witness` 和 `--witness-pin` 之外可同时指定 `--transit` 与 `--transit-pins`，只有下述 v3 评审可与这组材料合用。两份私有 JSON 均须保存在仓库外。前者按下表角色分别提供 `{schema:"cfip.transit.v1", role, issuer_sha256, rows}`，后者按同名角色提供经独立渠道核准的各份规范 JSON 摘要。不得用待核材料自行生成批准摘要。所有连接标识只对本次测试有效。
 
 | 角色 | 必须由该观察点独立核实的关联 |
 |---|---|
@@ -355,6 +355,10 @@ CFIP-20261219-002 根据现场只读观察增加混合入口。保留单 SOCKS �
 这个对照依赖可直接观察第一跳的自有实验进程及保留原始来源的转发头。套接字同时存在不能单独证明进程内的配对关系。不能将隧道后端回环当作第一跳，也不能用本实验替代现网跨段证据、独立评审或真实校准。
 
 ## 评审及恢复
+
+036 新增 `cfip.path.review.v3` 外层评审格式。保留 v2 的 `checks`、`review`、`evidence_sha256` 和 `witness_sha256`，另要求 `transit_sha256` 等于五个角色独立核准摘要组成的规范 JSON 的 SHA256。通过 `--review` 和独立的 `--review-pin` 核对整份评审。按批准时点重建账本快照，逐段比对本机及全部五份材料。只替换材料或同时更换对应角色的摘要都不能沿用旧评审。评审后的新校准单独标记，不纳入旧结论。v1/v2 保留原范围，不允许附带未被评审绑定的跨段材料。
+
+`bound_transit` 仅指材料范围，不能验证观察端是否独立可信。即使复核一致，仍为 `REVIEW_ONLY`，现有观察器的生产资格继续 `BLOCKED`。未取得材料时不生成替代文件。
 
 独立评审需核验任务与请求绑定、实际 TCP 对端、出口、传输条件、目标、拨号分支差异、采样顺序和独立观察来源。检查生产与独立路径使用同址同目标，HTTP 200，正文各 20,971,520 字节、摘要一致，两段不重叠且总窗口不超过 120 秒。
 

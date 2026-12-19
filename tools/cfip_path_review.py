@@ -318,16 +318,22 @@ def check_transit(records: list[dict], report: dict, witness: dict, witness_pin:
 
 
 def check_review(records: list[dict], current: dict, now: int, pin: str, attestation: dict,
-                 review_pin: str, *, witness: dict | None = None, witness_pin: str | None = None) -> dict:
+                 review_pin: str, *, witness: dict | None = None, witness_pin: str | None = None,
+                 transit: dict | None = None, transit_pins: dict | None = None) -> dict:
     """Match an independently pinned review to exactly the receipts available at approval."""
-    bound = attestation.get("schema") == "cfip.path.review.v2"
+    routed = attestation.get("schema") == "cfip.path.review.v3"
+    bound = routed or attestation.get("schema") == "cfip.path.review.v2"
     keys = {"schema", "evidence_sha256", "checks", "review"}
     if bound:
         keys.add("witness_sha256")
+    if routed:
+        keys.add("transit_sha256")
     if (type(review_pin) is not str or not q.HASH.fullmatch(review_pin) or fingerprint(attestation) != review_pin
             or set(attestation) != keys or (not bound and attestation["schema"] != "cfip.path.review.v1")
             or bound != (witness is not None) or bound != (witness_pin is not None)
             or (bound and attestation["witness_sha256"] != witness_pin)
+            or routed != (transit is not None) or routed != (transit_pins is not None)
+            or (routed and attestation["transit_sha256"] != fingerprint(transit_pins))
             or type(attestation["checks"]) is not dict or set(attestation["checks"]) != set(CHECKS)
             or not all(v is True for v in attestation["checks"].values())):
         raise ValueError("attestation")
@@ -341,8 +347,10 @@ def check_review(records: list[dict], current: dict, now: int, pin: str, attesta
             or original["evidence"]["receipts"] != review["calibration_receipts"]):
         raise ValueError("inconsistent evidence")
     checked = check_witness(snapshot, original, witness, witness_pin) if bound else None
+    chain = check_transit(snapshot, original, witness, witness_pin, transit, transit_pins) if routed else None
     return dict(status="REVIEW_ONLY", approved=approved, apply=False, production_authorized=False,
-                witness=checked, scope="bound_observations" if bound else "legacy_metadata_only",
+                witness=checked, transit=chain,
+                scope="bound_transit" if routed else "bound_observations" if bound else "legacy_metadata_only",
                 reviewed_sha256=original["evidence_sha256"],
                 newer_evidence=latest["evidence_sha256"] != original["evidence_sha256"],
                 valid_until=min(review["expires"], original["evidence"]["metrics"]["first_expiry"]))
@@ -480,7 +488,7 @@ def gate_v1(report: dict) -> None:
         missing.extend(("request_binding_missing", "egress_evidence_missing"))
     else:
         missing.extend(("source_authenticity_unverified", "source_independence_unverified"))
-    if not review or review["scope"] != "bound_observations":
+    if not review or review["scope"] not in ("bound_observations", "bound_transit"):
         missing.append("bound_review_missing")
     elif review["newer_evidence"]:
         missing.append("review_snapshot_changed")
@@ -499,8 +507,8 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
         raise ValueError("missing Windows horizon")
     if (witness is None) != (witness_pin is None):
         raise ValueError("incomplete witness")
-    if ((transit is None) != (transit_pins is None)
-            or transit is not None and (witness is None or attestation is not None)):
+    if ((transit is None) != (transit_pins is None) or transit is not None and witness is None
+            or attestation is not None and (transit is not None) != (attestation.get("schema") == "cfip.path.review.v3")):
         raise ValueError("incomplete or out-of-scope transit")
     if (attestation is None) != (review_pin is None):
         raise ValueError("incomplete review")
@@ -557,7 +565,8 @@ def audit(pin: str, attestation: dict | None = None, review_pin: str | None = No
         report["device_hooks"] = hooks
     if attestation is not None:
         report["review"] = check_review(series, current, now, pin, attestation, review_pin,
-                                        witness=witness, witness_pin=witness_pin)
+                                        witness=witness, witness_pin=witness_pin,
+                                        transit=transit, transit_pins=transit_pins)
     elif transit is not None:
         report["transit"] = check_transit(series, report, witness, witness_pin, transit, transit_pins)
         report["witness"] = check_witness(series, report, witness, witness_pin)

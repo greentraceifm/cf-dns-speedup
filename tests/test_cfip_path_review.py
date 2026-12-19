@@ -271,14 +271,15 @@ class Review(unittest.TestCase):
             with self.subTest(start=start), self.assertRaisesRegex(ValueError, "path changed"):
                 path.check_witness(self.records, report, witness, path.fingerprint(witness))
 
-    def transit_fixture(self):
-        records = [path.q.receipt(*fixture(calibration=True))]
+    def transit_fixture(self, records=None):
+        if records is None:
+            records = [path.q.receipt(*fixture(calibration=True))]
         witness = self.observations(records)
         transit = {name: dict(schema="cfip.transit.v1", role=name, issuer_sha256=path.fingerprint(name), rows=[])
                    for name in path.TRANSIT}
-        for i, leg in enumerate(witness["legs"]):
+        flat = [s for row in records for s in row["samples"]]
+        for i, (leg, sample) in enumerate(zip(witness["legs"], flat, strict=True)):
             binding = leg["binding"]
-            sample = records[0]["samples"][i]
             key = binding["socket_sha256"]
             for name, (left, right) in path.TRANSIT.items():
                 item = dict(epoch=sample["epoch"], matches=1, reused=False,
@@ -292,6 +293,36 @@ class Review(unittest.TestCase):
                     item.update({k: sample[k] for k in ("http", "received", "sha256")})
                 transit[name]["rows"].append(item)
         return records, witness, transit
+
+    def test_review_pins_entire_transit_snapshot_without_promoting(self):
+        records, witness, transit = self.transit_fixture(self.records)
+        pins = {name: path.fingerprint(v) for name, v in transit.items()}
+        old = dict(self.attestation, schema="cfip.path.review.v2", witness_sha256=path.fingerprint(witness))
+        att = dict(old, schema="cfip.path.review.v3", transit_sha256=path.fingerprint(pins))
+        args = dict(witness=witness, witness_pin=att["witness_sha256"], transit=transit, transit_pins=pins)
+        with self.snapshot(records):
+            report = path.audit(PIN, att, path.fingerprint(att), **args)
+        checked = report["review"]
+        self.assertEqual((checked["scope"], checked["transit"]["legs"]), ("bound_transit", 40))
+        self.assertEqual(checked["transit"]["transit_sha256"], att["transit_sha256"])
+        self.assertEqual((report["status"], report["trusted_pairs"], report["verified_hot"]), ("BLOCKED", 0, 0))
+        self.assertFalse(checked["newer_evidence"] or checked["production_authorized"])
+        self.assertIn("source_independence_unverified", report["trusted_reasons"])
+        later = path.q.receipt(*fixture(calibration=True))
+        with self.snapshot(records+[later]):
+            report = path.audit(PIN, att, path.fingerprint(att), **args)
+        self.assertIn("review_snapshot_changed", report["trusted_reasons"])
+        self.assertEqual(report["review"]["transit"]["legs"], 40)
+        for envelope, changes in ((old, {}), (att, dict(transit=None)), (att, dict(transit_pins=None)),
+                                  (dict(att, transit_sha256="f"*64), {})):
+            with self.assertRaises(ValueError):
+                path.check_review(records, ENV, NOW, PIN, envelope, path.fingerprint(envelope),
+                                  **dict(args, **changes))
+        transit["edge"]["rows"][-1]["raw_sha256"] = path.fingerprint("substitution")
+        for current in (pins, dict(pins, edge=path.fingerprint(transit["edge"]))):
+            with self.assertRaises(ValueError):
+                path.check_review(records, ENV, NOW, PIN, att, path.fingerprint(att),
+                                  **dict(args, transit_pins=current))
 
     def verify_transit(self, records, witness, transit, pins=None):
         if pins is None:
