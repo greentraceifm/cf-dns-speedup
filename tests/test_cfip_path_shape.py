@@ -639,6 +639,10 @@ mode=tls baseline=initial
 edge_snapshot() { echo '4 8 010200C0 2222'; return "$fixture_status"; }
 local_tuple() { echo '1 1 1 1'; }
 sample_socket() { echo "$sample"; }
+fixture_status=0
+for sample in '8 100 1 13' '8 100 12 0' '8 100 0 0'; do
+    if early_checkpoint; then exit 1; fi
+done
 sample='8 100 12 13'
 for fixture_status in 21 23 26 0; do
     outcome=0
@@ -684,14 +688,18 @@ owned_tcp() {
 }
 exec 37<>/dev/null
 client=37
-for mode in tls connect; do
-    for trial in transition conflict reused lost unexpected absent post final changed malformed; do
-        rc=0
-        check_connect || rc=$?
-        socket_receipt "$mode" "$rc"
-    done
+"""
+        # Bound each Git Bash invocation, including on slow Windows runners.
+        trials = ("transition conflict reused lost unexpected", "absent post final changed malformed")
+        batches = [f"mode={mode}\nfor trial in {group}; do" + r"""
+    rc=0
+    check_connect || rc=$?
+    socket_receipt "$mode" "$rc"
 done
+""" for mode in ("tls", "connect") for group in trials]
+        batches.append(r"""
 mode=tls
+trial=malformed
 one_new_edge() {
     echo '4 8 010200C0 2222'
     [[ -z ${selected:-} ]] || return 99
@@ -699,10 +707,13 @@ one_new_edge() {
 rc=0
 check_connect || rc=$?
 socket_receipt "$mode" "$rc"
-"""
-        result = self.shell(program)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [*DELTA_ERRORS, *(["OUTBOUND_DELTA_AMBIGUOUS"] * 12)])
+""")
+        rows = []
+        for batch in batches:
+            result = self.shell(program + batch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows.extend(result.stdout.splitlines())
+        self.assertEqual(rows, [*DELTA_ERRORS, *(["OUTBOUND_DELTA_AMBIGUOUS"] * 12)])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux local SOCKS fixture")
     def test_connect_exact_target_no_payload_and_unobserved_dials(self):

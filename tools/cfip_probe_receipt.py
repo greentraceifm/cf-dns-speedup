@@ -51,6 +51,7 @@ def verify(sha: str, raw: bytes) -> dict:
         actual[path] = value
     drift = [k for k in expected if actual.get(k) != expected[k]]
     return dict(state="DRIFT" if drift else "MATCH", installed=actual.get("manifest.sha256"),
+                components={k: actual[k] for k in components if k in actual},
                 mismatches=drift, checked=len(actual), sha=sha)
 
 
@@ -59,12 +60,20 @@ def readback(sha: str) -> dict:
     # Only fixed paths, never use names from the remote manifest as commands.
     names = " ".join(["manifest.sha256", *(path for _, _, path in FILES)])
     payload = f"""set -eu
+export LC_ALL=C
 cd /opt/cfip-vm36-probe-v1
+for d in /opt /opt/cfip-vm36-probe-v1 tools lib /usr /usr/local /usr/local/sbin; do
+  [ -d "$d" ] && [ ! -L "$d" ] || exit 1
+  ls -ldn "$d" | awk 'NR==1 && $3=="0" && ($1=="drwxr-xr-x" || $1=="drwx------") {{ok=1}} END {{exit !(ok && NR==1)}}'
+done
 for f in {names}; do
   [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+  mode=-rwx------
+  if [ "$f" = manifest.sha256 ]; then mode=-rw-------; fi
+  ls -ldn "$f" | awk -v mode="$mode" 'NR==1 && $3=="0" && $1==mode {{ok=1}} END {{exit !(ok && NR==1)}}'
 done
 test -x {ENTRY}
 sha256sum {names}
 """
     raw = cycle._read_bytes(cycle.VM36 + " --stdin", payload=payload.encode("ascii"))
-    return verify(sha, raw)
+    return dict(verify(sha, raw), permissions_checked=True)

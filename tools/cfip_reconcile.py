@@ -108,7 +108,11 @@ def compare(entry: dict, receipts: dict, amendment: dict | None = None) -> dict:
             expected = entry["record"]["artifacts"][name]
             if amendment and name == amendment["target"]:
                 expected = amendment["corrected"]
-                if item.get("correction_sha") != amendment["by"]:
+                _, components = probe.package(entry["sha"])
+                if (item.get("correction_sha") != amendment["by"]
+                        or item.get("components") != components or item.get("state") != "MATCH"
+                        or item.get("mismatches") != [] or item.get("checked") != len(components)+1
+                        or item.get("permissions_checked") is not True):
                     states[name] = "DRIFT"
                     continue
             if not re.fullmatch("[a-f0-9]{64}", expected) or item.get("installed") != expected:

@@ -121,7 +121,14 @@ class V3(unittest.TestCase):
                     installed=fields["corrected"], verified=True)
         self.assertEqual(audit.compare(source, {"vm36": item}, correction)["states"]["vm36"], "DRIFT")
         item["correction_sha"] = update["sha"]
+        self.assertEqual(audit.compare(source, {"vm36": item}, correction)["states"]["vm36"], "DRIFT")
+        _, components = audit.probe.package(sha)
+        item.update(components=components, checked=5, mismatches=[], state="MATCH", permissions_checked=True)
         self.assertEqual(audit.compare(source, {"vm36": item}, correction)["states"]["vm36"], "MATCH")
+        for bad in (dict(components={**components, audit.probe.ENTRY: "0"*64}), dict(state="DRIFT"),
+                    dict(mismatches=[audit.probe.ENTRY]), dict(checked=4), dict(permissions_checked=False)):
+            receipt = {"vm36": dict(item, **bad)}
+            self.assertEqual(audit.compare(source, receipt, correction)["states"]["vm36"], "DRIFT")
         self.assertEqual(audit.compare(source, {"vm36": item})["states"]["vm36"], "DRIFT")
         with patch.object(audit.probe, "package", return_value=(fields["corrected"], {})):
             for key in fields:

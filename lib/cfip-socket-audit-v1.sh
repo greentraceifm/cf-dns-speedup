@@ -283,6 +283,8 @@ check_edge_tuple() (
     first=$(sample_socket) || return 1
     if [[ ${2:-} == early ]]; then
         compare_samples "$inode" "$first" "$first" || return 1
+        read -r _ _ sent received <<<"$first"
+        (( sent > 1 && received > 0 )) || return 1
         printf '%s\n' "$first"
         return
     fi
