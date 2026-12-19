@@ -79,6 +79,24 @@ def coverage(row: dict, tick: int, now: int, windows: list[tuple[float, float]])
     return row["status"]
 
 
+def timing(row: dict) -> str:
+    """Describe local timestamps only. Never attribute an unlinked receipt to a call."""
+    delay = row.get("intent_delay_s")
+    if delay is not None and not 0 <= delay < 300:
+        return "outside_call_window"
+    if "call_delay_s" not in row:
+        return "orphan_intent" if delay is not None else "no_start"
+    if delay is None:
+        return "start_only" if row["status"] == "no_terminal_record" else "no_intent"
+    if not row.get("intent_present") or row["requires_review"] or row["status"] != row["receipt_status"]:
+        return "unverified_timing"
+    if delay < row["call_delay_s"]:
+        raise ValueError("intent predates invocation")
+    if row["call_delay_s"] >= 60:
+        return "late_start"
+    return "late_intent" if delay >= 60 else "first_minute"
+
+
 def joint_choice(old: dict | None, strict: dict | None, pin: str) -> str:
     """Compare validated forecasts only against their own planner version."""
     code = Path(audit.schedule.__file__).read_bytes()
@@ -166,7 +184,10 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
                     or (observed is not None and (type(observed) is not int or reserved is None
                                                   or not 0 <= observed <= reserved))):
                 raise ValueError("invalid byte accounting")
-            row.update(intent_delay_s=receipt["start"] - tick,
+            status = receipt["status"]
+            if status not in watch.NORMAL | watch.FAILED:
+                raise ValueError("unknown receipt status")
+            row.update(intent_delay_s=receipt["start"] - tick, receipt_status=status,
                        reserved_bytes=reserved, observed_bytes=observed)
         if call["status"] != "no_invocation_record":
             start = watch.load(journal / f"start-{tick}.json")
@@ -175,10 +196,12 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
                 row["comparison"] = "version_drift"
             elif joint_pin is None and forecast and start["environment_sha256"] != forecast["environment"]:
                 raise ValueError("invocation environment changed")
+        row["timing"] = timing(row)
+        if row["timing"] in {"first_minute", "late_start", "late_intent"}:
+            row["start_to_intent_s"] = row["intent_delay_s"] - row["call_delay_s"]
         # A receipt without a terminal can be historical or interrupted.
         if row["comparison"] in ("matched_execution", "matched_calibration"):
-            if (not call.get("intent_present") or call.get("requires_review", True)
-                    or call["status"] != receipt["status"]):
+            if row["timing"] != "first_minute":
                 row["comparison"] = "unconfirmed_invocation"
         row["coverage"] = coverage(row, tick, now, windows)
         counts[row["comparison"]] += 1
@@ -187,6 +210,7 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
                 policy="joint" if joint_pin is not None else "strict_shared" if strict_shared else "sidecar",
                 rows=rows, counts=dict(counts), apply=False, migration_authorized=False,
                 days=days, since=since, power_checked=power, coverage=dict(Counter(r["coverage"] for r in rows)),
+                timing=dict(Counter(r["timing"] for r in rows)),
                 scheduler_wake_verified=False, production_samples=0)
 
 

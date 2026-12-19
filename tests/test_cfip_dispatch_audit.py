@@ -133,8 +133,15 @@ class DispatchAudit(unittest.TestCase):
                                  ("matched_execution", 2, 10))
                 self.assertEqual(row["reserved_bytes"], row["observed_bytes"])
                 self.assertNotIn("104.17.", json.dumps(row))
-                history.return_value = [dict(self.item, start=self.tick+61)]
-                self.assertEqual(evidence.report(home, now)["rows"][-1]["comparison"], "off_tick")
+                self.assertEqual((row["timing"], row["start_to_intent_s"]), ("first_minute", 8))
+                for delay in (60, 61, 299):
+                    history.return_value = [dict(self.item, start=self.tick+delay, end=self.tick+delay+90)]
+                    row = evidence.report(home, now)["rows"][-1]
+                    self.assertEqual((row["comparison"], row["timing"], row["start_to_intent_s"]),
+                                     ("off_tick", "late_intent", delay-2))
+                history.return_value = [dict(self.item, status="private")]
+                with self.assertRaisesRegex(ValueError, "unknown receipt status"):
+                    evidence.report(home, now)
                 history.return_value = [self.item]*2
                 with self.assertRaises(ValueError):
                     evidence.report(home, now)
@@ -142,6 +149,27 @@ class DispatchAudit(unittest.TestCase):
                     history.return_value = [dict(self.item, status="rejected", observed=value)]
                     with self.assertRaises(ValueError):
                         evidence.report(home, now)
+
+    def test_timing_distinguishes_start_latency_without_crediting_unlinked_intents(self):
+        linked = dict(status="rejected", receipt_status="rejected", intent_present=True,
+                      requires_review=False, call_delay_s=59, intent_delay_s=59)
+        self.assertEqual(evidence.timing(linked), "first_minute")
+        for change, expected in (
+                (dict(call_delay_s=60, intent_delay_s=299), "late_start"),
+                (dict(intent_delay_s=60), "late_intent"),
+                (dict(intent_delay_s=300), "outside_call_window"),
+                (dict(intent_delay_s=-1), "outside_call_window"),
+                (dict(requires_review=True), "unverified_timing"),
+                (dict(receipt_status="busy"), "unverified_timing")):
+            self.assertEqual(evidence.timing(dict(linked, **change)), expected)
+        for row, expected in (({}, "no_start"), (dict(intent_delay_s=10), "orphan_intent"),
+                              (dict(status="skip", call_delay_s=9), "no_intent"),
+                              (dict(status="no_terminal_record", call_delay_s=5), "start_only"),
+                              (dict(status="no_terminal_record", call_delay_s=5, intent_delay_s=7),
+                               "unverified_timing")):
+            self.assertEqual(evidence.timing(row), expected)
+        with self.assertRaisesRegex(ValueError, "predates"):
+            evidence.timing(dict(linked, intent_delay_s=58))
 
     def test_joint_policy_requires_identical_inputs_and_own_version(self):
         code = Path(schedule.__file__).read_bytes()

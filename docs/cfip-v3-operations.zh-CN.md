@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261219-039：`cfip_dispatch_evidence.py` 的 `timing` 独立于执行结果。调用与回执核对后，意图在第 0 至 59 秒为 `first_minute`；调用已到第 60 至 299 秒为 `late_start`；调用准点但意图跨过首分钟为 `late_intent`。仅这三类显示 `start_to_intent_s`，不能据此把耗时归给某次网络操作。后两类仍不算准点匹配。`no_start` 无调用也无回执，`start_only` 仅有启动，`no_intent` 有终态而无可核对意图，`orphan_intent` 仅有回执，`outside_call_window` 意图越窗，`unverified_timing` 缺少对应终态或需要复核。缺启动不等于调度器未触发。只读对账，无自动补跑。
+
 CFIP-20261219-037：`python -B tools/cfip_dispatch_evidence.py --joint-pin ENV_SHA256 --since FIRST_TICK --windows-power` 仅在本地按 Windows 实际计划时点读取两套预测。两份分别核对旧调度模块和严格组合模块摘要、执行器、环境、输入和预算。同输入却出现不同 Windows 选择时拒绝。区别 `version_drift`、`missing_projection`、`different_inputs` 和 `no_common_task`，保留各自未选原因。只有两套都选同一任务，才核对同一份调用、意图、终态及回执。时点和字节仅统计一次，分开报告候选与校准。没有预测不等于没有执行，没有调用不等于测速失败。不替换现有任务。
 
 CFIP-20261219-033：`strict_shared` 仅用于独立对账。用 `python -B tools/cfip_dispatch_audit.py --strict-shared --record --environment-pin ENV_SHA256` 在当前批准环境中核对下一半小时预测，不自动采信指纹。只在 Windows 共同窗口选任务，校准窗只取单对校准，候选窗按续测、初测排序。独立保留侧车预算、保护时段、冷却和忙时限制，不复制 Windows 选择。旧 `shared_only` 保持续测优先供比较。合成连续续测压力下，旧策略校准 0 次，新策略 7 次、续测 6 次，共 520 MiB；未选的紧急任务不能假定已续期。不可据此迁移。
