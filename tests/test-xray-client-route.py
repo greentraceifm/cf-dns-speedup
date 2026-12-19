@@ -82,6 +82,7 @@ class LabOrigin(http.server.ThreadingHTTPServer):
         self.tls_context = None
         self.tls_outcomes = []
         self.allow_pair_head = False
+        self.pair_checkpoint = None
         self.curl_expected = False
         self.handler_failed = threading.Event()
 
@@ -123,6 +124,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return
         super().handle()
 
+    def checkpoint(self, stage):
+        if self.server.pair_checkpoint:
+            self.server.pair_checkpoint(self.pair_id, self.upstream_source, self.client_address, stage)
+
     def do_HEAD(self):
         if self.path == "/finish" and getattr(self, "body_sent", False):
             if (self.headers.get_all("Host") != [FIXED_HOST] or self.request_version != "HTTP/1.1"
@@ -130,6 +135,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
                     or self.headers.get_all("X-Lab-Request") != [self.pair_id]):
                 self.send_error(400)
                 return
+            self.checkpoint("finish")
             self.close_connection = True
             self.send_response(200)
             self.send_header("Connection", "close")
@@ -144,6 +150,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.pair_id = uuid.uuid4().hex
+        self.checkpoint("head")
         self.close_connection = False
         self.send_response(200)
         self.send_header("Connection", "keep-alive")
@@ -189,6 +196,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
             # The client starts its pipelined HEAD only after both first-block
             # snapshots. Leave the line buffered for the normal HTTP parser.
             raise EvidenceError("missing held first-block release")
+        if held:
+            self.checkpoint("block")
         gate = self.server.fixed_gate if fixed else self.server.body_gates.get(request)
         if gate is not None and not gate.wait(timeout=30):
             return

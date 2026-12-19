@@ -348,6 +348,44 @@ def verify_local_open(bound: Frame, before: Ambient, after: Ambient, endpoints: 
             raise ValueError("proxy_changed")
 
 
+def verify_peer_pair(streams: dict[str, list[Frame]], source: str, edge: Endpoint, origin: Endpoint) -> None:
+    """Lab peer only: verify both sides of the address-preserving forwarder, not a tunnel."""
+    if len(streams) != 2 or origin[0] != "127.0.0.1":
+        raise ValueError("peer_scope")
+    generations, cookies, inodes, connections = set(), set(), set(), set()
+    for session, frames in streams.items():
+        if len(frames) != 3 or not re.fullmatch("[0-9a-f]{32}", session):
+            raise ValueError("peer_checkpoints")
+        first, block, end = frames
+        binding = first.binding
+        if (session != binding.session or binding.ingress[0][0] != source or binding.ingress[1] != edge
+                or binding.dial[0][0] != origin[0] or binding.dial[1] != origin):
+            raise ValueError("peer_path")
+        generations.add(binding.generation)
+        connections.update((binding.ingress, binding.dial))
+        for frame in frames:
+            if frame.binding != binding or frame.generation != binding.generation:
+                raise ValueError("peer_identity")
+            for sock in (frame.ingress, frame.dial):
+                if (any(type(n) is not int or not 0 <= n < 2**64 for n in vars(sock).values())
+                        or not 0 < sock.cookie < 2**64-1 or not sock.inode):
+                    raise ValueError("peer_socket")
+                cookies.add(sock.cookie)
+                inodes.add(sock.inode)
+        for a, b in ((first, block), (block, end)):
+            if (not a.stamp < b.stamp or a.opens > b.opens
+                    or a.ingress.received >= b.ingress.received or a.dial.received >= b.dial.received
+                    or a.ingress.acked > b.ingress.acked or a.dial.acked > b.dial.acked):
+                raise ValueError("peer_progress")
+            for left, right in ((a.ingress, b.ingress), (a.dial, b.dial)):
+                if (left.inode, left.cookie) != (right.inode, right.cookie):
+                    raise ValueError("peer_reuse")
+        if end.dial.received-first.dial.received < BODY or end.ingress.acked <= first.ingress.acked:
+            raise ValueError("peer_body")
+    if len(generations) != 1 or any(len(values) != 4 for values in (cookies, inodes, connections)):
+        raise ValueError("peer_shared_or_restarted")
+
+
 def peer_bindings(replies: list[tuple[Connection, list[str], list[str]]],
                   tasks: dict[Connection, str], environment: str, generation: tuple[int, int],
                   source: str, peer: Endpoint, owned: set[Connection]) -> dict[Connection, Binding]:

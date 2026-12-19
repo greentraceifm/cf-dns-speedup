@@ -172,8 +172,22 @@ def peer(stack) -> None:
                     dict(action="block")]))
     route = dict(type="field", network="tcp", port=PORT, domain=[f"full:{lab.FIXED_HOST}"],
                  outboundTag="origin")
-    start(stack, dict(inbounds=[inbound], outbounds=[dict(protocol="blackhole", tag="deny"), outbound],
-                      routing=dict(rules=[route])), EDGE)
+    pid = start(stack, dict(inbounds=[inbound], outbounds=[dict(protocol="blackhole", tag="deny"), outbound],
+                            routing=dict(rules=[route])), EDGE)
+    generation = lab.tcp_stamp(pid).generation
+    streams = {}
+    target = (lab.LOOPBACK, PORT)
+
+    def checkpoint(session, upstream, local, stage):
+        binding = flow.Binding(session, "lab-peer", session, generation, (upstream, EDGE), (local, target))
+        frame = flow.observe(binding, lab.tcp_stamp)
+        with origin.arrival_lock:
+            frames = streams.setdefault(session, [])
+            if len(frames) >= 3 or stage != ("head", "block", "finish")[len(frames)]:
+                raise lab.EvidenceError("invalid peer observation order")
+            frames.append(frame)
+
+    origin.pair_checkpoint = checkpoint
     print("READY", flush=True)
     # A completed origin write can still be buffered in either proxy. The
     # controller signals only after the client verified every body and EOF.
@@ -192,6 +206,12 @@ def peer(stack) -> None:
                 != {a.upstream_source for _, a in origin.arrivals}
                 or sum(n == 0 for _, n in origin.tls_outcomes) != 3):
             raise lab.EvidenceError("missing independent peer receipts")
+        flow.verify_peer_pair(streams, CLIENT, EDGE, target)
+        for request, frames in streams.items():
+            arrival, = [a for key, a in origin.arrivals if key == request]
+            if (arrival.upstream_source, arrival.origin_source) != (
+                    frames[0].binding.ingress[0], frames[0].binding.dial[0]):
+                raise lab.EvidenceError("different accepted stream")
         for request, arrival in origin.arrivals:
             print(receipt(request, (arrival.upstream_source, EDGE)))
 

@@ -99,6 +99,37 @@ class Flow(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "held_capture_timeout"):
                 check(Mock(return_value=final))
 
+    def test_receiver_tracks_two_distinct_live_streams_through_finish(self):
+        target = ("127.0.0.1", 24444)
+        source = "192.0.2.1"
+        streams = {}
+        for i in (1, 2):
+            key = str(i)*32
+            binding = replace(self.binding, session=key, ingress=((source, 4000+i), self.edge),
+                              dial=(("127.0.0.1", 5000+i), target))
+            streams[key] = [flow.Frame(n, binding.generation, flow.Socket(i, i+10, n, n),
+                                       flow.Socket(i+2, i+20, n, n), 4, binding)
+                            for n in (1, 65536, flow.BODY+1)]
+
+        def check(rows):
+            flow.verify_peer_pair(rows, source, self.edge, target)
+
+        check(streams)
+        (a, first), (b, second) = streams.items()
+        end = second[-1]
+        for bad in (first, second[:2], second[::-1],
+                    [replace(f, binding=replace(f.binding, ingress=first[0].binding.ingress)) for f in second],
+                    [replace(f, binding=replace(f.binding, dial=(f.binding.dial[0], self.edge))) for f in second],
+                    [replace(f, dial=replace(f.dial, cookie=first[0].dial.cookie)) for f in second],
+                    [*second[:2], replace(end, ingress=replace(end.ingress, received=65536))],
+                    [*second[:2], replace(end, dial=replace(end.dial, received=flow.BODY))],
+                    [*second[:2], replace(end, dial=replace(end.dial, inode=888))],
+                    [*second[:2], replace(end, generation=(501, 1001))]):
+            with self.assertRaises(ValueError):
+                check({a: first, b: bad})
+        with self.assertRaises(ValueError):
+            check({a: first})
+
     def test_peer_order_and_rejection(self):
         first = self.binding.ingress
         second = (("127.0.0.1", 4001), first[1])
