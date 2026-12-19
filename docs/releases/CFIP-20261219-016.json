@@ -1,0 +1,13 @@
+{
+  "id": "CFIP-20261219-016",
+  "reason": "Add a fixed VM36 entry that binds the independent paired probe to the currently loaded Xray and runtime without modifying PassWall.",
+  "scope": ["vm36", "shadow probe", "operations", "documentation"],
+  "risk": "medium",
+  "tests": ["bash -n tools/vm36-paired-probe-entry.sh", "tests/test-vm36-paired-probe.sh", "Linux strict CI"],
+  "deploy": ["vm36"],
+  "artifacts": {
+    "vm36": "6587b37ba5f69f9295d7a97fe9e1308a7aae60becbdd1e136b59c1b67ed343f4"
+  },
+  "rollback": "Remove or restore only /opt/cfip-vm36-probe-v1 and /usr/local/sbin/cfip-vm36-paired-probe-v1 from the deployment backup. Do not alter PassWall, Xray, DNS or qualification data.",
+  "pending": "Deployment receipt, post-deploy readback, isolation rehearsal and the first complete real pairing remain pending."
+}

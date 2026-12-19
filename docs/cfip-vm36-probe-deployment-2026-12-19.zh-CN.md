@@ -1,0 +1,38 @@
+# VM36 独立配对探测器部署记录
+
+变更编号：`CFIP-20261219-016`
+
+## 目的
+
+为 VM36 提供按需运行的独立候选探测入口。入口只启动临时隔离 Xray 和临时 SOCKS 端口，结束后清理，不修改 PassWall 源代码、启动脚本、临时 runtime JSON、DNS 或资格账本。
+
+## 运行绑定
+
+- 生产 Xray：沿用当前 `/tmp/etc/passwall/bin/xray`。
+- 生产 runtime：沿用当前 `/tmp/etc/passwall/acl/default/global.json`。
+- 临时探测端口：`127.0.0.1:19080`。
+- 固定执行目录：`/opt/cfip-vm36-probe-v1`。
+- 固定入口：`/usr/local/sbin/cfip-vm36-paired-probe-v1`。
+- 运行模式：按需执行，不安装 systemd 或 init 服务，不加入定时任务。
+
+## 保护条件
+
+- 既有项目锁和 sidecar 互斥锁必须可取得。
+- 候选必须仍为空闲 Cloudflare IPv4，且不在五个现役槽位。
+- 生产 socket 表、Xray PID、监听、runtime 摘要和五槽占用变化时拒绝发布有效结果。
+- 生产路径无法逐流归属时停止下载或把该段标记为拒绝。
+- 隔离成绩不会直接进入真实热备资格。
+- DNS 自动接管保持关闭。
+
+## 部署与回滚
+
+部署使用 `.140 -> VM36` 固定 root 维护入口。文件逐个校验 SHA256，旧目录存在时先归档到 `/var/backups/cfip-vm36-probe/`。回滚只恢复本次入口和目录，不触碰 PassWall、Xray 服务或 DNS。
+
+## 验收顺序
+
+1. 本地 Bash 语法、配对探测器离线测试和 Linux 严格 CI。
+2. VM36 目录、入口、权限、摘要和运行绑定只读复核。
+3. 隔离恢复演练通过后，才执行一组真实配对。
+4. 首次真实结果必须同时具备唯一实际对端、HTTP 200、完整 20 MiB、正文摘要和六小时有效期。
+
+本次部署本身不授予 L3 资格，也不宣称已取得稳定热备。
