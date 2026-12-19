@@ -80,13 +80,13 @@ def coverage(row: dict, tick: int, now: int, windows: list[tuple[float, float]])
 
 
 def report(home: Path, now: int, *, days: int = 1, power: bool = False,
-           since: int | None = None) -> dict:
+           since: int | None = None, strict_shared: bool = False) -> dict:
     if type(days) is not int or not 1 <= days <= 7 or (
             since is not None and (type(since) is not int or not 0 < since <= now)):
         raise ValueError("invalid audit range")
     windows = windows_power(now) if power else []
     journal, state = watch.directories(home)
-    directory = home / "dispatch-audit"
+    directory = home / ("dispatch-strict-shared" if strict_shared else "dispatch-audit")
     if not state.is_dir() or not directory.is_dir() or watch.redirected(directory):
         raise ValueError("missing local evidence")
     watch.check_record_paths(state)
@@ -112,6 +112,8 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
         row = dict(call, comparison="no_projection", receipt_present=receipt is not None,
                    date=datetime.fromtimestamp(tick, watch.BEIJING).date().isoformat())
         if forecast:
+            if strict_shared != (forecast.get("policy") == "strict_shared"):
+                raise ValueError("mixed dispatch policies")
             row["comparison"] = audit.outcome(forecast, records, now)
             if forecast["selection"] != "same_task":
                 reason, win_job, sidecar = audit.selection_gap(forecast)
@@ -138,6 +140,7 @@ def report(home: Path, now: int, *, days: int = 1, power: bool = False,
         counts[row["comparison"]] += 1
         rows.append(row)
     return dict(schema="cfip.dispatch.evidence.v1", day=datetime.fromtimestamp(now, watch.BEIJING).date().isoformat(),
+                policy="strict_shared" if strict_shared else "sidecar",
                 rows=rows, counts=dict(counts), apply=False, migration_authorized=False,
                 days=days, since=since, power_checked=power, coverage=dict(Counter(r["coverage"] for r in rows)),
                 scheduler_wake_verified=False, production_samples=0)
@@ -148,10 +151,12 @@ if __name__ == "__main__":
     parser.add_argument("--days", type=int, default=1)
     parser.add_argument("--since", type=int, help="First eligible schedule tick, Unix seconds")
     parser.add_argument("--windows-power", action="store_true")
+    parser.add_argument("--strict-shared", action="store_true", help="compare only strict shared projections")
     args = parser.parse_args()
     try:
         print(json.dumps(report(watch.rotation.HOME, int(time.time()), days=args.days,
-                                power=args.windows_power, since=args.since), sort_keys=True))
+                                power=args.windows_power, since=args.since, strict_shared=args.strict_shared),
+                         sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, IndexError,
             ElementTree.ParseError, subprocess.SubprocessError):
         raise SystemExit("CFIP_DISPATCH_EVIDENCE=BLOCKED missing or conflicting evidence") from None

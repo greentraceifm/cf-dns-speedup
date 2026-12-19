@@ -8,6 +8,7 @@ import time
 from typing import Iterator
 
 import cfip_rotation as rotation
+import cfip_dispatch_replay as replay
 import cfip_schedule
 import cfip_qualification
 from cfip_health import validated_slots
@@ -82,48 +83,69 @@ def common_tick(manifests: list, slots: dict, attempts: list, now: int, reserved
                 last_start=max((a["start"] for a in attempts), default=0))
 
 
-def compare_sidecar(inputs: dict, local: dict, *, sampled_at: int | None = None) -> dict:
+def compare_sidecar(inputs: dict, local: dict, *, sampled_at: int | None = None,
+                    strict_shared: bool = False) -> dict:
     """Ask .110 to evaluate the same frozen input in memory, without installing a scheduler."""
     code = Path(cfip_schedule.__file__).read_bytes()
     encoded = json.dumps(inputs, allow_nan=False, sort_keys=True).encode("ascii")
-    if len(encoded) > 16384 or len(code) > 32768:
+    policy = Path(replay.__file__).read_bytes() if strict_shared else b""
+    if len(encoded) > 16384 or len(code)+len(policy) > 32768:
         raise ValueError("oversized dispatch")
-    digest = hashlib.sha256(code).hexdigest()
+    digest = hashlib.sha256(code + (b"\0"+policy if strict_shared else b"")).hexdigest()
     comparison = cfip_schedule.dispatch_replay(inputs)
     selected = inputs.get("calibration_layout", cfip_schedule.ABBA)
+    if comparison[selected]["dispatch"] != local or local["apply"] is not False:
+        raise ValueError("local dispatch drift")
+    if strict_shared:
+        if selected != cfip_schedule.PAIR or not policy:
+            raise ValueError("invalid shared layout")
+        comparison[selected]["dispatch"]["choices"]["sidecar"] = replay.strict_choice(
+            inputs["now"], local, inputs["reserved"])
     # Keep data separate from executable bytes, including when a candidate has unusual fields.
-    payload = (b"import hashlib,json,time\nmodule=" + repr(code).encode("ascii")
+    payload = (b"import hashlib,json,time,sys,types\nmodule=" + repr(code).encode("ascii")
+               + b"\npolicy=" + repr(policy).encode("ascii")
                + b"\ndata=" + repr(encoded).encode("ascii") + b"""
-scope = {"__name__": "cfip_schedule"}
-exec(compile(module, "cfip_schedule.py", "exec"), scope)
+planner = sys.modules["cfip_schedule"] = types.ModuleType("cfip_schedule")
+exec(compile(module, "cfip_schedule.py", "exec"), vars(planner))
 inputs = json.loads(data)
+layouts = planner.dispatch_replay(inputs)
+if policy:
+    scope = {"__name__": "cfip_dispatch_replay"}
+    exec(compile(policy, "cfip_dispatch_replay.py", "exec"), scope)
+    dispatch = layouts[planner.PAIR]["dispatch"]
+    dispatch["choices"]["sidecar"] = scope["strict_choice"](inputs["now"], dispatch, inputs["reserved"])
+    module += b"\\0" + policy
 print(json.dumps(dict(epoch=int(time.time()), sha256=hashlib.sha256(module).hexdigest(),
-                      layouts=scope["dispatch_replay"](inputs))))
+                      layouts=layouts)))
 """)
     remote = json.loads(rotation.source._read_bytes(
         rotation.source.SIDECAR+"python3 -I -B -", payload=payload, timeout=30))
     clock = inputs["now"] if sampled_at is None else sampled_at
-    if (remote["sha256"] != digest or remote["layouts"] != comparison
-            or comparison[selected]["dispatch"] != local
-            or local["apply"] is not False
+    if (remote["sha256"] != digest or rotation.inv.encode(remote["layouts"]) != rotation.inv.encode(comparison)
             or type(remote["epoch"]) is not int or abs(remote["epoch"]-clock) > 90):
         raise ValueError("sidecar dispatch drift")
-    proposals = local["choices"]
+    proposals = comparison[selected]["dispatch"]["choices"]
     old = proposals["windows"]["proposed"]
     new = proposals["sidecar"]["proposed"]
+    selection = "both_idle" if old is None and new is None else "same_task" if old == new else "different"
+    if strict_shared:
+        return dict(schema="cfip.dispatch.strict.v1", runtime="MATCH", sha256=digest, epoch=remote["epoch"],
+                    policy="strict_shared", choices=proposals, projected=sampled_at is not None,
+                    tick=inputs["now"], apply=False, selection=selection)
     return dict(schema="cfip.dispatch.audit.v1", runtime="MATCH", sha256=digest, epoch=remote["epoch"],
                 coverage_replay=comparison[selected]["coverage"],
                 layouts={key: dict(coverage=row["coverage"],
                                    choice=row["dispatch"]["choices"]["sidecar"])
                          for key, row in comparison.items()},
                 projected=sampled_at is not None, tick=inputs["now"],
-                selection=("both_idle" if old is None and new is None else
-                           "same_task" if old == new else "different"), apply=False)
+                selection=selection, apply=False)
 
 
 def audit(*, sidecar: bool = False, check_environment: bool = False,
           review: Path | None = None, review_pin: str | None = None,
-          half_hour: bool = False) -> dict:
+          half_hour: bool = False, strict_shared: bool = False) -> dict:
+    if strict_shared and not (half_hour and sidecar and check_environment):
+        raise ValueError("shared projection requires checked half-hour audit")
     if (review is None) != (review_pin is None):
         raise ValueError("incomplete review")
     reviewed = None
@@ -149,6 +171,9 @@ def audit(*, sidecar: bool = False, check_environment: bool = False,
         manifests = [p["inventory"] for _, p in history]
     with audit_stage("rotation"):
         attempts = rotation.previous_runs(rotation.HOME / "rotation", now)
+        if strict_shared and (cfip_schedule.protected_time(now)
+                              or any(a["status"] == "unconfirmed" for a in attempts)):
+            raise ValueError("projection unavailable")
         data = snapshot(manifests, slots, now, attempts)
     expiry = {r["ip"]: r["expires"] for r in data["retained"]}
     latest = rotation.latest_attempts(attempts, now)
@@ -159,14 +184,14 @@ def audit(*, sidecar: bool = False, check_environment: bool = False,
     data["dispatch"] = cfip_schedule.queues(**inputs)
     if sidecar:
         with audit_stage("sidecar"):
-            data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"])
+            data["sidecar_audit"] = compare_sidecar(inputs, data["dispatch"], strict_shared=strict_shared)
         forecast = common_tick(manifests, slots, attempts, now, reserved, half_hour=half_hour)
         data["common_tick_projection"] = None
         if forecast is not None:
             planned = cfip_schedule.queues(**forecast)
             with audit_stage("sidecar_projection"):
-                comparison = compare_sidecar(forecast, planned, sampled_at=now)
-            data["common_tick_projection"] = dict(comparison, choices=planned["choices"],
+                comparison = compare_sidecar(forecast, planned, sampled_at=now, strict_shared=strict_shared)
+            data["common_tick_projection"] = dict(comparison, choices=comparison.get("choices", planned["choices"]),
                                                   sampled_at=now, reserved_bytes=reserved,
                                                   input_sha256=rotation.inv.digest(rotation.inv.encode(forecast)))
         if half_hour:
@@ -183,7 +208,16 @@ def audit(*, sidecar: bool = False, check_environment: bool = False,
         if occupied != after or not stamp <= end <= stamp+180 or abs(end-time.time()) > 90:
             raise AuditError("slots_changed_or_stale")
         # Expire observations at readback, even when the review spans a TTL boundary.
+        sampled = now
         now = max(now, end, int(time.time()))
+        if strict_shared:
+            with audit_stage("projection_readback"):
+                if (live["final"] >= 3 or cfip_schedule.protected_time(now)
+                        or (now+28800)//cfip_schedule.DAY != (sampled+28800)//cfip_schedule.DAY
+                        or raw != rotation.read_budget()
+                        or attempts != rotation.previous_runs(rotation.HOME / "rotation", now)
+                        or history != rotation.collector.verified_history(rotation.HOME / "inventory", now)):
+                    raise ValueError("projection drift")
     with audit_stage("qualification"):
         data["qualification"] = cfip_qualification.compare(
             cfip_qualification.history(rotation.HOME / "rotation", now), data["retained"], slots, now, live["final"],

@@ -167,6 +167,9 @@ class DispatchAudit(unittest.TestCase):
         self.assertEqual(result["scenarios"]["empty"]["reserved_slots"]["planned_bytes"], 7*schedule.GROUP)
         renewal = result["scenarios"]["renew"]
         self.assertEqual(renewal["shared_only"]["calibrate"], [])
+        self.assertEqual(renewal["strict_shared"]["shared_calibrations"], 7)
+        self.assertEqual(renewal["strict_shared"]["shared_candidates"], 6)
+        self.assertEqual(renewal["strict_shared"]["planned_bytes"], 13*schedule.GROUP)
         self.assertEqual(renewal["reserved_slots"]["renew"], 12)
         self.assertEqual(renewal["reserved_slots"]["missed_urgent"]-renewal["sidecar"]["missed_urgent"], 7)
         with self.assertRaises(ValueError):
@@ -188,6 +191,62 @@ class DispatchAudit(unittest.TestCase):
             self.assertEqual(choices["sidecar"]["proposed"]["reason"], "test")
             self.assertEqual(choices["reserved_slots"], choices["windows"])
         self.assertNotIn("cost", due[0])
+
+    def test_strict_shared_independent_selection_and_budget(self):
+        for hour in schedule.CALIBRATION_HOURS + schedule.CANDIDATE_HOURS:
+            tick = self.day+hour*3600+2400
+            due = [dict(ip="192.0.2.2", task_id=f"l2:{tick//1800}:192.0.2.2",
+                        reason="renew", expires=tick+601)]
+            plan = schedule.queues(tick, "192.0.2.1", due, 0, 0, calibration_layout=schedule.PAIR)
+            reference = plan["choices"].pop("windows")
+            self.assertEqual(replay.strict_choice(tick, plan, 0), reference)
+            if hour in schedule.CALIBRATION_HOURS:
+                self.assertIn("calibration_layout", reference["proposed"])
+            else:
+                self.assertEqual(reference["proposed"]["reason"], "renew")
+        early = self.day+2400
+        result = replay.compare_tick(early, [], schedule.planning_limit(early, "sidecar"), 0)
+        self.assertEqual(result["strict_shared"]["skip"], "budget")
+        self.assertIsNotNone(result["windows"]["proposed"])
+        self.assertEqual(replay.compare_tick(early+1800, [], 0, 0)["strict_shared"]["skip"], "off_tick")
+
+    def test_strict_cross_host_projection_is_separate_and_pinned(self):
+        tick = self.day+7*3600+2400
+        sampled = tick-120
+        due = [dict(ip="192.0.2.2", task_id=f"l2:{tick//1800}:192.0.2.2", reason="renew", expires=tick+600)]
+        inputs = dict(now=tick, active="192.0.2.1", due=due, reserved=0, last_start=0,
+                      calibration_layout=schedule.PAIR)
+        plan = schedule.queues(**inputs)
+        def simulate(command, *, timeout, payload):
+            self.assertEqual(command, trial.source.SIDECAR+"python3 -I -B -")
+            raw = subprocess.check_output([sys.executable, "-I", "-B", "-"], input=payload, timeout=timeout)
+            return inv.encode(dict(json.loads(raw), epoch=sampled))
+        with patch.object(trial.source, "_read_bytes", side_effect=simulate):
+            current = dict(inputs, now=sampled, due=[])
+            base = audit.dynamic.compare_sidecar(current, schedule.queues(**current), strict_shared=True)
+            shared = audit.dynamic.compare_sidecar(inputs, plan, sampled_at=sampled, strict_shared=True)
+            old = audit.dynamic.compare_sidecar(inputs, plan, sampled_at=sampled)
+        self.assertEqual((shared["selection"], old["selection"]), ("same_task", "different"))
+        self.assertNotEqual(shared["sha256"], old["sha256"])
+        self.assertEqual(plan["choices"]["sidecar"]["proposed"]["reason"], "renew")
+        projection = dict(shared, sampled_at=sampled, reserved_bytes=0, input_sha256=inv.digest(inv.encode(inputs)))
+        pin = inv.digest(inv.encode(self.env))
+        data = dict(apply=False, half_hour_projection=projection, sidecar_audit=base, reserved_bytes=0,
+                    qualification=dict(legacy=0, current_calibration=dict(environment=pin)))
+        for invalid in (None, "a"*64):
+            with self.assertRaises(ValueError):
+                audit.capture(data, sampled, self.root, environment_pin=invalid)
+        self.assertEqual(list(self.root.iterdir()), [])
+        report = audit.capture(data, sampled, self.root, environment_pin=pin)
+        self.assertEqual(report["sidecar"]["layout"], schedule.PAIR)
+        self.assertNotIn("192.0.2.", json.dumps(report))
+        with patch.object(audit.rotation.qualification, "history", return_value=[]):
+            with self.assertRaises(ValueError):
+                audit.summary(self.root, sampled)
+            self.assertEqual(audit.summary(self.root, sampled, strict_shared=True)["counts"], {"pending": 1})
+        with self.assertRaises(ValueError):
+            audit.validate(dict(report, tick=trial.LAST_TICK+1800, sampled=trial.LAST_TICK+1),
+                           trial.LAST_TICK+2)
 
     def test_frozen_day_keeps_one_attempt_per_candidate_and_debits(self):
         frames = [[self.tick+i*1800, [[2, 0], [3, 0]]] for i in range(7)]

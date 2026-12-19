@@ -1,5 +1,9 @@
 # V3 运行及对账
 
+CFIP-20261219-033：`strict_shared` 仅用于独立对账。用 `python -B tools/cfip_dispatch_audit.py --strict-shared --record --environment-pin ENV_SHA256` 在当前批准环境中核对下一半小时预测，不自动采信指纹。只在 Windows 共同窗口选任务，校准窗只取单对校准，候选窗按续测、初测排序。独立保留侧车预算、保护时段、冷却和忙时限制，不复制 Windows 选择。旧 `shared_only` 保持续测优先供比较。合成连续续测压力下，旧策略校准 0 次，新策略 7 次、续测 6 次，共 520 MiB；未选的紧急任务不能假定已续期。不可据此迁移。
+
+两端运行相同计划模块，只在本机私有 `dispatch-strict-shared` 留存不可覆盖的预测，不写入旧目录。复核五槽、环境、预算、库存、执行历史和截止时点；不授予下载或写入权限。`python -B tools/cfip_dispatch_audit.py --strict-shared` 仅看本地预测及回执，`receipt_only` 不代表已确认执行。用 `python -B tools/cfip_dispatch_evidence.py --strict-shared` 关联窗口调用、终态及回执；缺少调用记录不得计入。`both_idle` 不计共同执行。截止时间沿用 Windows 原计划，之后只查历史。回退停用新参数，保留原始私有预测和现有任务。
+
 CFIP-20261219-031：`python -B tools/cfip_dispatch_evidence.py --days 2 --windows-power` 只读回看最多七个北京自然日。可加 `--since` 指定已知调度版本生效的 Unix 秒，不指定时只按当前时刻表回放，不能据此计算旧版本漏跑率。`coverage` 和预测比较分别统计。仅当系统唤醒事件覆盖整个 `[40:00,45:00)` 且没有调用或回执时标记 `sleep_covered`。`unknown_gap` 不能断言未唤醒；`unlinked_receipt` 不归给当前计划。窗口内无记录先记 `window_open`，缺终态须核查。无任务身份的桌面事件不参与归因。不可补跑、退款、授权迁移或晋级。回退只恢复审计工具及测试。
 
 CFIP-20261219-025：四段隔离初测出现 `calibration_byte_attribution/counter_read`，表示连接字节计数不可核实，不表示生产同址校准。只有 v1 回执一致、退出码 1、完整预扣、至少两帧、每段私有观察及完整传输顺序和字节一致、最后一段未获归属时，检查器才将其视作已结束的失败。仍为 `rejected/NONE`，不退额度、不补跑、不晋级。退出码 90、清理异常、缺少回执或其他无法解释的拒绝仍须复核。下一自然时点须另核验清理与环境，回退时恢复旧检查器并暂停，不改写原始历史。

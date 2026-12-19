@@ -15,6 +15,18 @@ def _select(result: dict, order: tuple[str, ...], remaining: int) -> dict:
     return dict(skip=None, proposed=job)
 
 
+def strict_choice(now: int, result: dict, reserved: int) -> dict:
+    """Use the sidecar's own guards and queues. Never copy the Windows proposal."""
+    baseline = result["choices"]["sidecar"]
+    window = schedule.windows_task(now)
+    if baseline["skip"] not in (None, "budget"):
+        return baseline
+    if not window:
+        return dict(skip="off_tick", proposed=None)
+    order = ("calibrate",) if window == "calibrate" else ("renew", "test")
+    return _select(result, order, schedule.planning_limit(now, "sidecar")-reserved)
+
+
 def compare_tick(now: int, due: list[dict], reserved: int, last_start: int, *,
                  busy: bool = False) -> dict:
     """Use the same inputs and sidecar budget for every alternative at this tick."""
@@ -38,7 +50,8 @@ def compare_tick(now: int, due: list[dict], reserved: int, last_start: int, *,
         spare = schedule.SHADOW_LIMIT-reserved-later*schedule.GROUP
         order = ("calibrate",) if window == "calibrate" else ("renew", "test")
         protected = _select(result, order, min(remaining, spare))
-    return dict(**choices, aligned=aligned, shared_only=shared, reserved_slots=protected)
+    return dict(**choices, aligned=aligned, shared_only=shared, reserved_slots=protected,
+                strict_shared=strict_choice(now, result, reserved))
 
 
 def replay(now: int, demand: str) -> dict:
@@ -60,7 +73,7 @@ def simulate(frames: list, reserved: int, last_start: int) -> dict:
             or type(last_start) is not int or not 0 <= last_start <= frames[0][0]):
         raise ValueError("invalid horizon")
     day = (frames[0][0]+28800)//schedule.DAY*schedule.DAY-28800
-    policies = ("windows", "sidecar", "aligned", "shared_only", "reserved_slots")
+    policies = ("windows", "sidecar", "aligned", "shared_only", "reserved_slots", "strict_shared")
     used = dict.fromkeys(policies, reserved)
     last = dict.fromkeys(policies, last_start)
     assigned = {name: set() for name in policies}

@@ -8,11 +8,13 @@ import time
 
 import cfip_dynamic as dynamic
 import cfip_rotation as rotation
+from cfip_rotation_watch import LAST_TICK, redirected
 import cfip_schedule as schedule
 from collect_cfip_inventory import inv
 
 SCHEMA = "cfip.dispatch.projection.v1"
 ROOT = rotation.HOME / "dispatch-audit"
+STRICT_ROOT = rotation.HOME / "dispatch-strict-shared"
 HASH = re.compile("[0-9a-f]{64}")
 
 
@@ -25,7 +27,9 @@ def choice(job: dict | None) -> dict | None:
 
 def validate(report: dict, now: int) -> None:
     tick, sampled, reserved = (report[k] for k in ("tick", "sampled", "reserved"))
+    strict = report.get("policy") == "strict_shared"
     if (report["schema"] != SCHEMA or report["apply"] is not False
+            or ("policy" in report and not strict) or (strict and tick > LAST_TICK)
             or any(type(v) is not int for v in (tick, sampled, reserved, now))
             or not 0 < sampled <= now or not sampled < tick <= sampled+1800 or tick % 1800 != 600
             or (tick+28800)//schedule.DAY != (sampled+28800)//schedule.DAY
@@ -40,10 +44,10 @@ def validate(report: dict, now: int) -> None:
                 raise ValueError("missing skip")
         elif (skip is not None or not HASH.fullmatch(job["task"]) or job["layout"] not in costs
               or type(job["cost"]) is not int or job["cost"] != costs[job["layout"]]
-              or reserved+job["cost"] > (schedule.LIMIT if name == "windows" and job["layout"] != schedule.PAIR
+              or reserved+job["cost"] > (schedule.LIMIT if not strict and name == "windows" and job["layout"] != schedule.PAIR
                                           else schedule.planning_limit(tick, name))
               or schedule.protected_time(tick)
-              or name == "windows" and schedule.windows_task(tick) != (
+              or (strict or name == "windows") and schedule.windows_task(tick) != (
                   "calibrate" if job["layout"] == schedule.PAIR else "candidate")):
             raise ValueError("invalid proposal")
     old, new = report["windows"], report["sidecar"]
@@ -53,6 +57,8 @@ def validate(report: dict, now: int) -> None:
 
 
 def read_projection(path: Path, now: int) -> dict:
+    if redirected(path):
+        raise ValueError("redirected projection")
     raw = inv.bounded(path)
     saved = json.loads(raw)
     report = saved["projection"]
@@ -63,13 +69,15 @@ def read_projection(path: Path, now: int) -> dict:
     return report
 
 
-def capture(data: dict, now: int, directory: Path) -> dict:
+def capture(data: dict, now: int, directory: Path, *, environment_pin: str | None = None) -> dict:
     projection = data["half_hour_projection"]
     if projection is None:
         return dict(status="next_day", apply=False)
     tick = projection["tick"]
     audit = data["sidecar_audit"]
+    policy = "strict_shared" if environment_pin is not None else "sidecar"
     if (data["apply"] is not False or projection["apply"] is not False or audit["apply"] is not False
+            or any(row.get("policy", "sidecar") != policy for row in (audit, projection))
             or projection["projected"] is not True or projection["runtime"] != "MATCH"
             or audit["runtime"] != "MATCH" or audit["projected"] is not False
             or audit["tick"] != projection["sampled_at"] or now >= tick
@@ -81,12 +89,17 @@ def capture(data: dict, now: int, directory: Path) -> dict:
                   executor=rotation.executor_digest(), reserved=projection["reserved_bytes"],
                   environment=data["qualification"]["current_calibration"]["environment"],
                   apply=False, selection=projection["selection"])
+    if environment_pin is not None:
+        if (report["environment"] != environment_pin or data["qualification"]["legacy"] >= 3
+                or directory == ROOT or tick > LAST_TICK):
+            raise ValueError("strict projection unavailable")
+        report["policy"] = policy
     for name in ("windows", "sidecar"):
         proposal = projection["choices"][name]
         report[name] = choice(proposal["proposed"])
         report[name+"_skip"] = proposal["skip"]
     validate(report, now)
-    if directory.is_symlink() or directory.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+    if redirected(directory) or directory.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError("private directory required")
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / f"projection-{tick}.json"
@@ -162,17 +175,21 @@ def selection_gap(report: dict) -> tuple[str, str, str]:
     return reason, windows, sidecar
 
 
-def summary(directory: Path, now: int) -> dict:
-    if directory.is_symlink():
+def summary(directory: Path, now: int, *, strict_shared: bool = False) -> dict:
+    if redirected(directory):
         raise ValueError("invalid directory")
     records = rotation.qualification.history(rotation.HOME / "rotation", now)
     counts = {}
     gaps: Counter[tuple[str, str, str]] = Counter()
     for path in directory.glob("projection-*.json"):
         report = read_projection(path, now)
+        if strict_shared != (report.get("policy") == "strict_shared"):
+            raise ValueError("mixed dispatch policies")
         if report["tick"] <= now-7*schedule.DAY:
             continue
         status = outcome(report, records, now)
+        if strict_shared and status in ("matched_execution", "matched_calibration"):
+            status = "receipt_only"
         counts[status] = counts.get(status, 0)+1
         if status == "no_common_task":
             gaps[selection_gap(report)] += 1
@@ -184,13 +201,24 @@ def summary(directory: Path, now: int) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", action="store_true", help="write one local forecast only")
+    parser.add_argument("--strict-shared", action="store_true", help="separate common-window shadow audit")
+    parser.add_argument("--environment-pin", help="required for strict shared recording")
     args = parser.parse_args()
     try:
         result = {}
+        directory = STRICT_ROOT if args.strict_shared else ROOT
+        if (args.environment_pin is not None) != (args.record and args.strict_shared):
+            raise ValueError("unexpected or missing environment pin")
+        if args.strict_shared:
+            result.update(policy="strict_shared", apply=False, production_samples=0, migration_authorized=False)
         if args.record:
-            snapshot = dynamic.audit(sidecar=True, check_environment=True, half_hour=True)
-            result["projection"] = capture(snapshot, int(time.time()), ROOT)
-        result["history"] = summary(ROOT, int(time.time()))
+            if args.strict_shared and (not HASH.fullmatch(args.environment_pin) or int(time.time()) >= LAST_TICK):
+                raise ValueError("invalid pin or expired schedule")
+            snapshot = dynamic.audit(sidecar=True, check_environment=True, half_hour=True,
+                                     strict_shared=args.strict_shared)
+            result["projection"] = capture(snapshot, int(time.time()), directory,
+                                           environment_pin=args.environment_pin)
+        result["history"] = summary(directory, int(time.time()), strict_shared=args.strict_shared)
         print(json.dumps(result, sort_keys=True))
     except dynamic.INPUT_ERRORS:
         raise SystemExit("CFIP_DISPATCH_AUDIT=BLOCKED projection or receipt unavailable") from None
