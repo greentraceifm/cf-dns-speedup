@@ -99,6 +99,18 @@ def verify_device(first: Frame, last: Frame, samples: list[DeviceSample], ifinde
         raise ValueError("device_progress")
 
 
+def verify_live_body(before: Frame, block: Frame, held: Frame, peer: Endpoint, *,
+                     http: int, received: int, digest: str, expected: str) -> dict:
+    """Lab-only pre-close checkpoint. The caller still owes EOF and the independent receipt."""
+    proof = verify(before.binding, held.binding, [before, block, held], peer,
+                   http=http, received=received, digest=digest, expected=expected)
+    if (not before.dial.received < block.dial.received < held.dial.received
+            or not before.ingress.acked < block.ingress.acked < held.ingress.acked
+            or min(proof["ingress_progress"], proof["dial_progress"]) < BODY):
+        raise ValueError("insufficient_live_progress")
+    return proof
+
+
 def shared_checkpoint(frame: Frame, initial: tuple[int, int], current: tuple[int, int],
                       flows: frozenset[tuple[str, Endpoint, Endpoint]],
                       witnessed: tuple[Connection, Socket] | None = None) -> None:

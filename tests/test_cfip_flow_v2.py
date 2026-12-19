@@ -33,6 +33,22 @@ class Flow(unittest.TestCase):
         self.assertEqual(proof["production_samples"], 0)
         self.assertNotIn("127.", str(proof))
 
+    def test_held_body_requires_complete_progress_before_close(self):
+        before = replace(self.first, stamp=1, ingress=replace(self.first.ingress, acked=100),
+                         dial=replace(self.first.dial, received=200))
+        data = dict(before=before, block=self.first, held=self.last, peer=self.edge,
+                    http=200, received=flow.BODY, digest="b"*64, expected="b"*64)
+        proof = flow.verify_live_body(**data)
+        self.assertEqual((proof["status"], proof["frames"], proof["production_samples"]), ("LAB_ONLY", 3, 0))
+        for bad in (dict(received=flow.BODY-1), dict(http=204), dict(digest="c"*64),
+                    dict(block=replace(self.first, dial=self.last.dial)),
+                    dict(held=replace(self.last, ingress=replace(self.last.ingress, acked=flow.BODY+99))),
+                    dict(held=replace(self.last, dial=replace(self.last.dial, received=flow.BODY+199))),
+                    dict(held=replace(self.last, dial=replace(self.last.dial, cookie=99))),
+                    dict(held=replace(self.last, generation=(501, 1001)))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                flow.verify_live_body(**dict(data, **bad))
+
     def test_peer_order_and_rejection(self):
         first = self.binding.ingress
         second = (("127.0.0.1", 4001), first[1])

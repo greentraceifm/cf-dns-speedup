@@ -124,6 +124,18 @@ class Origin(http.server.BaseHTTPRequestHandler):
         super().handle()
 
     def do_HEAD(self):
+        if self.path == "/finish" and getattr(self, "body_sent", False):
+            if (self.headers.get_all("Host") != [FIXED_HOST] or self.request_version != "HTTP/1.1"
+                    or self.headers.get_all("Connection") != ["close"]
+                    or self.headers.get_all("X-Lab-Request") != [self.pair_id]):
+                self.send_error(400)
+                return
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.send_header("X-Lab-Request", self.pair_id)
+            self.end_headers()
+            return
         # Only the disconnected, address-preserving peer is allowed to issue
         # a pre-body receipt. A second HEAD must not reuse this connection.
         if (not self.server.allow_pair_head or not isinstance(self.connection, ssl.SSLSocket)
@@ -141,6 +153,14 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        held = hasattr(self, "pair_id") and self.request_version == "HTTP/1.1"
+        if held:
+            if (hasattr(self, "body_sent") or self.headers.get_all("Host") != [FIXED_HOST]
+                    or self.headers.get_all("X-Lab-Request") or self.headers.get_all("Connection") != ["keep-alive"]):
+                self.send_error(400)
+                return
+            self.close_connection = False
+            self.connection.settimeout(12)
         if self.server.curl_expected and (self.request_version != "HTTP/1.1" or
                                           self.headers.get_all("Accept-Encoding") != ["identity"]):
             self.send_error(400)
@@ -160,6 +180,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(OBJECT)))
         self.send_header("X-Lab-Origin-Peer", self.client_address[0])
+        if held:
+            self.send_header("Connection", "keep-alive")
         self.send_header("X-Lab-Request", request)
         self.end_headers()
         self.wfile.write(CHUNK)
@@ -175,6 +197,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
                 return
             offset = len(OBJECT)//2
         self.wfile.write(memoryview(OBJECT)[offset:])
+        if held:
+            self.body_sent = True
 
     def log_message(self, *_):
         pass
@@ -478,7 +502,9 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
              tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None,
-             redirected=False, time_left=None, pair_head=None):
+             redirected=False, time_left=None, pair_head=None, before_close=None):
+    if before_close and (not pair_head or not first_block):
+        raise EvidenceError("live completion requires a witnessed lab pair")
     if pair_head and (not tls_context or not before_get or request is not None or curl_cert or redirected):
         raise EvidenceError("missing fixed TLS preflight")
     if redirected and (port != origin_port or expected_peer != LOOPBACK or request is not None
@@ -534,7 +560,10 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
         if time_left:
             sock.settimeout(time_left())
         fields = f"Host: {FIXED_HOST}" if request is None else f"Host: localhost\r\nX-Lab-Request: {request}"
-        sock.sendall(f"GET /20MiB HTTP/1.0\r\n{fields}\r\n\r\n".encode("ascii"))
+        version = "1.1" if before_close else "1.0"
+        if before_close:
+            fields += "\r\nConnection: keep-alive"
+        sock.sendall(f"GET /20MiB HTTP/{version}\r\n{fields}\r\n\r\n".encode("ascii"))
         status = stream.readline()
         if not status:
             raise ConnectionError("upstream closed")
@@ -545,7 +574,7 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             raise EvidenceError("preflight did not survive GET")
         if ((request is not None and (headers["X-Lab-Origin-Peer"] != expected_peer
                                       or headers["X-Lab-Request"] != request))
-                or headers["Content-Length"] != str(len(OBJECT))):
+                or headers.get_all("Content-Length") != [str(len(OBJECT))] or "Transfer-Encoding" in headers):
             raise AssertionError("wrong upstream, request or declared length")
         digest = hashlib.sha256(read_exact(stream, len(CHUNK)))
         if first_block:
@@ -562,6 +591,22 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
                 mid_body()
         if time_left:
             sock.settimeout(time_left())
+        if before_close:
+            # Only this controlled fixture holds the same TLS stream until the
+            # observer has read the complete body's counters. No timed sleep.
+            if (headers.get_all("Connection") != ["keep-alive"] or received != len(OBJECT)
+                    or digest.hexdigest() != OBJECT_SHA):
+                raise EvidenceError("invalid held body")
+            before_close((sock.getsockname(), sock.getpeername()), int(status.split()[1]),
+                         received, digest.hexdigest())
+            rid = headers["X-Lab-Request"]
+            sock.sendall((f"HEAD /finish HTTP/1.1\r\nHost: {FIXED_HOST}\r\n"
+                          f"X-Lab-Request: {rid}\r\nConnection: close\r\n\r\n").encode("ascii"))
+            if stream.readline(256) != b"HTTP/1.0 200 OK\r\n":
+                raise EvidenceError("unexpected trailing data or missing finish")
+            final = http.client.parse_headers(stream)
+            if final.get_all("Connection") != ["close"] or final.get_all("X-Lab-Request") != [rid]:
+                raise EvidenceError("unconfirmed finish")
         if stream.read(1) or digest.hexdigest() != OBJECT_SHA:
             raise AssertionError("wrong body length or digest")
         return headers["X-Lab-Request"]

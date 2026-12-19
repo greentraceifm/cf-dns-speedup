@@ -119,6 +119,7 @@ cleanup
 trap - EXIT
 echo "LAB_OK topology=$topology peer_matches=9 port_flows=4 production_pairs=0 cleanup=ok"
 echo "LAB_OK simultaneous layout=$layout topology=$topology pre_get=2 peer_matches=2 swapped_rejected=1 target_egress=1 production_pairs=0 cleanup=ok"
+echo "LAB_OK held_body layout=$layout topology=$topology live_full_body=2 live_device=1 eof=2 production_pairs=0 cleanup=ok"
 echo "LAB_OK witnessed_close layout=$layout topology=$topology peer_matches=2 surviving_pre_get=1 surviving_first_block=1 production_pairs=0 cleanup=ok"
 echo "LAB_OK ambient_layout=$layout topology=$topology background_verified=2 target_peer_matches=1 production_pairs=0 cleanup=ok"
 if [[ $layout == mixed ]]; then

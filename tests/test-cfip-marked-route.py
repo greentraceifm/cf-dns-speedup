@@ -118,8 +118,22 @@ add rule netdev cfip_lab tx_out {outgoing} {target+1} counter name "cf_other"
 
     def finish(self, before: flow.Frame, first_block: flow.Frame) -> None:
         self.sample(first_block, closed=True)
+        if len(self.samples) not in (3, 4) or len(self.counts) != len(self.samples):
+            raise lab.EvidenceError("unexpected device sample count")
+        if len(self.samples) == 4:
+            held, final = self.samples[2:]
+            if (held.stamp >= final.stamp or final.received < held.received or final.sent < held.sent
+                    or any(a > b for a, b in zip(*self.counts[2:], strict=True))):
+                raise lab.EvidenceError("device regression after close")
+        flow.verify_device(before, first_block, [*self.samples[:2], self.samples[-1]], self.index)
+        flow.verify_link_counts([*self.counts[:2], self.counts[-1]])
+
+    def held_body(self, before: flow.Frame, first_block: flow.Frame, held: flow.Frame) -> None:
+        self.sample(held)
         flow.verify_device(before, first_block, self.samples, self.index)
         flow.verify_link_counts(self.counts)
+        if self.samples[-1].stamp <= held.stamp:
+            raise lab.EvidenceError("invalid live device checkpoint")
 
 
 def receipt(request: str, dial: flow.Connection | None) -> str:
@@ -493,6 +507,7 @@ def simultaneous(stack, config: dict, topology: str) -> None:
     device = DeviceWitness(stack, topology)
     gate = threading.Barrier(3, timeout=8)
     replies = {}
+    bodies = {}
     tasks = [uuid.uuid4().hex for _ in range(2)]
 
     def fetch(index):
@@ -507,9 +522,14 @@ def simultaneous(stack, config: dict, topology: str) -> None:
             gate.wait()
             return True
 
+        def complete(ingress, http, received, digest):
+            bodies[index] = dict(http=http, received=received, digest=digest)
+            pause(ingress)
+
         try:
             return lab.download(port, PORT, lab.LOOPBACK, None, pair_head=reply, before_get=pause,
-                                first_block=pause, tls_context=ssl.create_default_context(cafile=CERT))
+                                first_block=pause, before_close=complete,
+                                tls_context=ssl.create_default_context(cafile=CERT))
         except Exception:
             gate.abort()
             raise
@@ -545,14 +565,18 @@ def simultaneous(stack, config: dict, topology: str) -> None:
             block = capture()
             device.sample(block[0])
             gate.wait()
+            gate.wait()
+            held = capture()
+            device.held_body(before[0], block[0], held[0])
+            proofs = [flow.verify_live_body(a, b, c, EDGE, expected=lab.OBJECT_SHA, **bodies[i])
+                      for i, (a, b, c) in enumerate(zip(before, block, held, strict=True))]
+            gate.wait()
             requests = [job.result(timeout=12) for job in jobs]
         except Exception:
             gate.abort()
             raise
     device.finish(before[0], block[0])
-    for start_frame, end_frame, request in zip(before, block, requests):
-        proof = flow.verify(start_frame.binding, end_frame.binding, [start_frame, end_frame], EDGE,
-                            http=200, received=len(lab.OBJECT), digest=lab.OBJECT_SHA, expected=lab.OBJECT_SHA)
+    for start_frame, proof, request in zip(before, proofs, requests, strict=True):
         if (request != start_frame.binding.session or proof["status"] != "LAB_ONLY"
                 or proof["production_samples"] or proof["apply"]):
             raise lab.EvidenceError("invalid concurrent receipt")
