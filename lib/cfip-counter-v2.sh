@@ -17,6 +17,8 @@ cfip_counter_rows() {
       return 1
     }
     BEGIN {
+      # The only non-HTTPS case is the local, greeting-only diagnostic.
+      service=(host=="127.0.0.1" && edge=="127.0.0.1" ? 1070 : 443)
       if(!address(host) || !address(edge) || port!~/^[1-9][0-9]*$/ || port+0>65535 ||
          floor!~/^(0|[1-9][0-9]*)$/ || floor+0>26214400 ||
          (phase!="live" && phase!="final"))bad=1
@@ -26,13 +28,13 @@ cfip_counter_rows() {
     $0=="CFIP_END" {if(pass!=2)bad=1; pass=3; next}
     pass>2 {bad=1; next}
     $1=="ipv4" && $3=="tcp" && $7=="src=" host && $8=="dst=" edge &&
-    $9=="sport=" port && $10=="dport=443" {
+    $9=="sport=" port && $10=="dport=" service {
       if(++hits[pass]>1){issue[pass]="duplicate"; next}
       if($6=="ESTABLISHED")state[pass]="established"
       else if($6~/^(FIN_WAIT|CLOSE_WAIT|LAST_ACK|TIME_WAIT|CLOSE)$/)state[pass]="closing"
       else state[pass]="other"
       if(NF<18)issue[pass]="incomplete"
-      else if($13!="src=" edge || $14!="dst=" host || $15!="sport=443" ||
+      else if($13!="src=" edge || $14!="dst=" host || $15!="sport=" service ||
               $16!="dport=" port)issue[pass]="reverse"
       else if($11!~/^packets=[0-9]+$/ || $12!~/^bytes=[0-9]+$/ ||
               $17!~/^packets=[0-9]+$/ || $18!~/^bytes=[1-9][0-9]*$/)issue[pass]="format"

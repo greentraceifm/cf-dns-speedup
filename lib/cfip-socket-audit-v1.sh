@@ -401,6 +401,24 @@ check_connect() {
     [[ $finish == "$((a+1)) $p" ]] || return 14
 }
 
+counter_greeting() {
+    local result rc=0
+    result=$(cfip_counter_diagnose live 127.0.0.1 "$sport" 127.0.0.1 1) || rc=$?
+    # Keep the same caller and accepted socket alive across both table reads.
+    ingress_frame || return 1
+    if (( rc == 0 )); then
+        [[ $result =~ ^counter_v2\ live\ observed\ ok\ established\ ok\ established\ [1-9][0-9]*$ ]] || return 1
+        return 0
+    fi
+    case $result in
+        'counter_v2 live rejected timeout') return 40 ;;
+        'counter_v2 live rejected read_failed') return 41 ;;
+        'counter_v2 live rejected missing unknown missing unknown -') return 42 ;;
+        'counter_v2 live rejected '*) return 43 ;;
+        *) return 1 ;;
+    esac
+}
+
 # This subshell owns the caller and closes it on every exit.
 check_ingress() (
     local client_pid=$BASHPID client caller row hex sport inode fd reply initial_local='' initial_server='' local_acks server_acks
@@ -432,7 +450,9 @@ AWK
     IFS= read -r -t 2 -n 2 -d '' reply <&"$client" || return 1
     [[ $reply == $'\x05' ]] || return 1
     ingress_frame || return 1
-    if [[ ${mode:-ingress} == connect || ${mode:-ingress} == tls ]]; then
+    if [[ ${mode:-ingress} == counter ]]; then
+        counter_greeting
+    elif [[ ${mode:-ingress} == connect || ${mode:-ingress} == tls ]]; then
         check_connect
     fi
 )
@@ -449,7 +469,7 @@ audit_socket() {
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     generation=$(identity) || return 1
     check_file "/proc/$pid/exe" "$binary" || return 1
-    if [[ $mode == ingress || $mode == connect || $mode == tls ]]; then
+    if [[ $mode == ingress || $mode == connect || $mode == tls || $mode == counter ]]; then
         local outcome=0
         check_ingress || outcome=$?
         check_file "$config" "$profile" && check_file "/proc/$pid/exe" "$binary" &&
@@ -484,7 +504,7 @@ cleanup_socket_audit() {
 
 run_socket_audit() {
     local rc=0 mode=${6:-socket}
-    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && $mode =~ ^(local_tuple|ingress|connect|tls)$ ) ]]
+    [[ ( $# == 5 && $mode == socket ) || ( $# == 6 && $mode =~ ^(local_tuple|ingress|connect|tls|counter)$ ) ]]
     [[ $(uname -m) == x86_64 && $(uname -r) == 6.12.94 ]]
     local artifact=aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3
     [[ $1 == "$artifact" ]]
@@ -493,11 +513,11 @@ run_socket_audit() {
         echo TLS_CODEC_UNAVAILABLE
         return
     fi
-    if [[ $mode == ingress || $mode == connect || $mode == tls ]] && ! lock_ingress; then
+    if [[ $mode == ingress || $mode == connect || $mode == tls || $mode == counter ]] && ! lock_ingress; then
         echo INGRESS_LOCK_UNAVAILABLE
         return
     fi
-    if [[ $mode == tls ]] && ! health_window; then
+    if [[ $mode == tls || $mode == counter ]] && ! health_window; then
         echo HEALTH_WINDOW_UNAVAILABLE
         return
     fi
@@ -519,6 +539,7 @@ socket_receipt() {
     case $2 in
         0) case $1 in
                ingress) echo LOCAL_GREETING_OBSERVED ;;
+               counter) echo LOCAL_COUNTER_OBSERVED ;;
                connect) echo LOCAL_CONNECT_DELTA_OBSERVED ;;
                tls) echo LOCAL_TLS_DELTA_OBSERVED ;;
                local_tuple) echo LOCAL_TUPLE_OBSERVED ;;
@@ -551,6 +572,10 @@ socket_receipt() {
         36) echo OUTBOUND_EARLY_NO_NEW_EDGE ;;
         37) echo OUTBOUND_EARLY_UNREADABLE ;;
         38) echo OUTBOUND_EARLY_SOCKET_UNCONFIRMED ;;
+        40) echo LOCAL_COUNTER_TIMEOUT ;;
+        41) echo LOCAL_COUNTER_READ_FAILED ;;
+        42) echo LOCAL_COUNTER_MISSING ;;
+        43) echo LOCAL_COUNTER_REJECTED ;;
         *) echo INCONCLUSIVE ;;
     esac
 }

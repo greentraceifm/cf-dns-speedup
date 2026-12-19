@@ -34,4 +34,12 @@ check final "${row/21000000/10000}" "${row/21000000/10000}" "rejected $ok short 
 check final "$row" "$row" 'rejected timeout' 124
 check final "$row" "$row" 'rejected read_failed' 2
 check live "$row" "$row" 'rejected read_failed' 0 truncated
+loop=${row//192.0.2.1/127.0.0.1}
+loop=${loop//192.0.2.2/127.0.0.1}
+first=${loop//port=443/port=1070}
+second=$first reader=0 end=CFIP_END
+[[ $(cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1) == "counter_v2 live observed $ok $ok 21000000" ]]
+first=$loop second=$loop
+if cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1 >/dev/null; then exit 1; fi
+check live "${row//port=443/port=1070}" "" 'rejected missing unknown missing unknown -'
 echo 'CFIP_COUNTER_V2=PASS'

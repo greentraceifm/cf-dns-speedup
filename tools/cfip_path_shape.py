@@ -16,7 +16,9 @@ ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 DIAG = FILTER.with_name("cfip-diag-v2.c")
 SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
-SOCKET_AUDIT_SHA = "0dc2074153ad94faea0f9ff2a4bb8c66df1302a0e4757d98adb7a8f5b66fd9b9"
+SOCKET_AUDIT_SHA = "328cd443d25967ff1395697d9b011c1a19ec9d68baced922c4a11e288bee7bc2"
+COUNTER = FILTER.with_name("cfip-counter-v2.sh")
+COUNTER_SHA = "772a22ff9558e0c81b4c97901cbc218320921224048e56f49b355649eac4721e"
 TLS_CHECK_SHA = "d61bbf8ba0fa712d8cb470394cbab81491e771e7ad03e0ee36081c5dd4c0699b"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
@@ -270,9 +272,10 @@ def checked_program(path: Path, expected: str) -> str:
 
 
 def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: bool = False,
-                      ingress: bool = False, connect: bool = False, tls: bool = False) -> dict:
+                      ingress: bool = False, connect: bool = False, tls: bool = False,
+                      counter: bool = False) -> dict:
     address = rotation.source.project_ip(active)
-    if (sum((local_tuple, ingress, connect, tls)) > 1 or str(address) != active or not review.q.calibration.valid_environment(current)
+    if (sum((local_tuple, ingress, connect, tls, counter)) > 1 or str(address) != active or not review.q.calibration.valid_environment(current)
             or rotation.inv.digest(image) != DIAG_ARTIFACT):
         raise ValueError("socket parameters")
     edge = address.packed[::-1].hex().upper() + ":01BB"
@@ -285,7 +288,11 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
         args += " connect"
     if tls:
         args += " tls"
-    program = checked_program(SOCKET_AUDIT, SOCKET_AUDIT_SHA) + "\nrun_socket_audit " + args
+    program = checked_program(SOCKET_AUDIT, SOCKET_AUDIT_SHA)
+    if counter:
+        program += "\n" + checked_program(COUNTER, COUNTER_SHA)
+        args += " counter"
+    program += "\nrun_socket_audit " + args
     encoded = base64.encodebytes(gzip.compress(image, mtime=0))
     # Replace the input shell before any handshake bytes are exchanged.
     prefix, channel = ("exec ", "3<&0 ") if tls else ("", "")
@@ -323,6 +330,17 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
                     http_scope="inner_target", http_requested=False, request_binding_verified=False,
                     egress_verified=False, production_samples=0)
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin", payload=payload, timeout=35)
+    if counter:
+        skipped = (b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n")
+        if raw not in (*skipped, b"LOCAL_COUNTER_OBSERVED\n", b"LOCAL_COUNTER_TIMEOUT\n",
+                       b"LOCAL_COUNTER_READ_FAILED\n", b"LOCAL_COUNTER_MISSING\n",
+                       b"LOCAL_COUNTER_REJECTED\n", b"INCONCLUSIVE\n"):
+            raise ValueError("counter receipt")
+        return dict(status=raw.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,
+                    counter_sha256=COUNTER_SHA, cleanup_verified=raw not in skipped,
+                    loopback_live_verified=raw == b"LOCAL_COUNTER_OBSERVED\n",
+                    final_verified=False, connect_requested=False, request_binding_verified=False,
+                    egress_verified=False, production_samples=0)
     if connect:
         if raw not in (b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"INGRESS_LOCK_UNAVAILABLE\n", b"INCONCLUSIVE\n",
                        b"PRECONNECT_UNSTABLE\n", b"CONNECT_UNCONFIRMED\n", b"OUTBOUND_DELTA_AMBIGUOUS\n",
@@ -372,6 +390,7 @@ def blocked_reason(error: Exception) -> str:
         "unreviewed diagnostic program": "diagnostic_program_mismatch",
         "health phase receipt": "invalid_health_receipt",
         "TLS receipt": "invalid_tls_receipt",
+        "counter receipt": "invalid_counter_receipt",
     }
     if type(error) is ValueError and len(error.args) == 1 and isinstance(error.args[0], str):
         return codes.get(error.args[0], "unconfirmed")
@@ -392,10 +411,10 @@ def align_health_frame() -> bool:
 def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
           observe_socket: bool = False, observe_local_tuple: bool = False, receiver: bool = False,
           observe_ingress: bool = False, observe_connect: bool = False, observe_tls: bool = False,
-          align_health: bool = False) -> dict:
-    if align_health and not observe_tls:
-        raise ValueError("health alignment requires TLS observation")
-    if sum((observe_socket, observe_local_tuple, observe_ingress, observe_connect, observe_tls)) > 1:
+          align_health: bool = False, observe_counter: bool = False) -> dict:
+    if align_health and not (observe_tls or observe_counter):
+        raise ValueError("health alignment requires TLS observation or counter check")
+    if sum((observe_socket, observe_local_tuple, observe_ingress, observe_connect, observe_tls, observe_counter)) > 1:
         raise ValueError("separate socket observation required")
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
@@ -408,7 +427,7 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
     comparison = inspect_profile(source, current["profile"], slots["auto"], receiver=receiver)
     if observe_shared or observe_accounting:
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
-    if observe_socket or observe_local_tuple or observe_ingress or observe_connect or observe_tls:
+    if observe_socket or observe_local_tuple or observe_ingress or observe_connect or observe_tls or observe_counter:
         image = diag_artifact()
         check_window(stamp)
         ready = not align_health or align_health_frame()
@@ -419,7 +438,7 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
             comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
                                                                  local_tuple=observe_local_tuple,
                                                                  ingress=observe_ingress, connect=observe_connect,
-                                                                 tls=observe_tls)
+                                                                 tls=observe_tls, counter=observe_counter)
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}
@@ -428,7 +447,7 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
         raise ValueError("unstable snapshot")
     return dict(schema="cfip.path.shape.v1", epoch=end, environment_sha256=pin,
                 projection_sha256=rotation.inv.digest(source.encode("ascii")),
-                status="DIAGNOSTIC_ONLY" if observe_connect or observe_tls else "STATIC_ONLY",
+                status="DIAGNOSTIC_ONLY" if observe_connect or observe_tls or observe_counter else "STATIC_ONLY",
                 reviewed_executor_gaps=LEGACY_GAPS, **comparison,
                 remaining=["address_selection", "marked_egress", "production_request_binding",
                            "same_address_calibration", "independent_review"],
@@ -450,21 +469,24 @@ if __name__ == "__main__":
                         help="Bracket two VM36 reverse-tuple checks with the same pinned socket observation")
     parser.add_argument("--observe-ingress", action="store_true",
                         help="Exchange a loopback SOCKS greeting only, without a destination or CONNECT")
+    parser.add_argument("--observe-counter", action="store_true",
+                        help="Double-read counters for the same owned loopback greeting, without CONNECT")
     parser.add_argument("--observe-connect", action="store_true",
                         help="Request a single SOCKS connection without sending HTTP to the inner target")
     parser.add_argument("--observe-tls", action="store_true",
                         help="Verify one TLS handshake without sending HTTP to the inner target")
     parser.add_argument("--align-health", action="store_true",
-                        help="Wait for at most one healthy frame before a single TLS lock attempt")
+                        help="Wait for at most one healthy frame before a single TLS or counter lock attempt")
     args = parser.parse_args()
     try:
         if any((args.observe_socket, args.observe_local_tuple, args.observe_ingress,
-                args.observe_connect, args.observe_tls)):
+                args.observe_connect, args.observe_tls, args.observe_counter)):
             check_window()
         result = audit(args.environment_pin, receiver=args.receiver, observe_shared=args.observe_shared,
                        observe_accounting=args.observe_accounting, observe_socket=args.observe_socket,
                        observe_local_tuple=args.observe_local_tuple, observe_ingress=args.observe_ingress,
-                       observe_connect=args.observe_connect, observe_tls=args.observe_tls, align_health=args.align_health)
+                       observe_connect=args.observe_connect, observe_tls=args.observe_tls, align_health=args.align_health,
+                       observe_counter=args.observe_counter)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
         raise SystemExit(f"CFIP_PATH_SHAPE=BLOCKED reason={blocked_reason(exc)}") from None
     print(json.dumps(result, sort_keys=True))

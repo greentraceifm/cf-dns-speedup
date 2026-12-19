@@ -116,6 +116,7 @@ class PathShape(unittest.TestCase):
         self.assertEqual(spec["source_sha256"], shape.DIAG_SOURCE)
         self.assertEqual(spec["artifact_sha256"], shape.DIAG_ARTIFACT)
         self.assertEqual(spec["shell_sha256"], shape.SOCKET_AUDIT_SHA)
+        self.assertEqual(spec["counter_sha256"], shape.COUNTER_SHA)
         self.assertEqual(spec["tls_client_sha256"], shape.TLS_CHECK_SHA)
         self.assertIn(shape.DIAG_ARTIFACT, shape.SOCKET_AUDIT.read_text("ascii"))
         image = b"fixture"
@@ -197,6 +198,30 @@ class PathShape(unittest.TestCase):
             with patch.object(shape.rotation.schedule, "protected_time", return_value=True), \
                     self.assertRaisesRegex(ValueError, "protected window"):
                 shape.audit(PIN, observe_ingress=True)
+
+    def test_counter_mode_is_pinned_exclusive_and_loopback_only(self):
+        image = b"test"
+        reader = self.mocks["_read_bytes"]
+        with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
+            for raw in (b"LOCAL_COUNTER_OBSERVED\n", b"LOCAL_COUNTER_MISSING\n", b"INCONCLUSIVE\n",
+                        b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n",
+                        b"LOCAL_COUNTER_TIMEOUT\n", b"LOCAL_COUNTER_REJECTED\n", b"LOCAL_COUNTER_READ_FAILED\n"):
+                reader.side_effect = [b"SAME\n"+reply(FLAGS), image, b"READY\n", raw]
+                report = shape.audit(PIN, observe_counter=True, align_health=True)
+                check = report["socket_capability"]
+                self.assertIn(b"cfip_counter_rows()", reader.call_args.kwargs["payload"])
+                self.assertEqual(check["loopback_live_verified"], raw == b"LOCAL_COUNTER_OBSERVED\n")
+                self.assertEqual(check["cleanup_verified"], b"UNAVAILABLE" not in raw)
+                self.assertFalse(check["final_verified"] or check["request_binding_verified"] or
+                                 check["egress_verified"] or check["connect_requested"] or report["production_samples"])
+            for raw in (b"LOCAL_GREETING_OBSERVED\n", b"LOCAL_COUNTER_OBSERVED\nextra\n"):
+                reader.side_effect = [raw]
+                with self.assertRaises(ValueError):
+                    shape.socket_capability(SLOTS["auto"], CURRENT, image, counter=True)
+            with patch.object(shape, "COUNTER_SHA", "0"*64), self.assertRaisesRegex(ValueError, "unreviewed"):
+                shape.socket_capability(SLOTS["auto"], CURRENT, image, counter=True)
+            with self.assertRaises(ValueError):
+                shape.audit(PIN, observe_counter=True, observe_tls=True)
 
     def test_connect_delta_is_opt_in_and_never_promotes(self):
         reader = self.mocks["_read_bytes"]
@@ -562,6 +587,34 @@ socket_receipt "$mode" "$rc"
                                "socket-test", shape.SOCKET_AUDIT.as_posix()],
                               text=isinstance(data, str), input=data, timeout=10, capture_output=True)
 
+    def test_counter_failure_and_changed_caller_never_leak_or_pass(self):
+        result = self.shell(r"""
+sport=52000
+ingress_frame() { return "$changed"; }
+cfip_counter_diagnose() {
+    [[ $* == 'live 127.0.0.1 52000 127.0.0.1 1' ]] || return 2
+    echo "counter_v2 live $row"
+    return "$code"
+}
+run() {
+    local row=$1 code=$2 changed=$3 rc=0
+    counter_greeting || rc=$?
+    socket_receipt counter "$rc"
+}
+good='observed ok established ok established 190'
+run "$good" 0 0
+run "$good" 0 1
+run "$good extra" 0 0
+run "rejected timeout" 1 0
+run "rejected missing unknown missing unknown -" 1 0
+run "rejected read_failed" 1 0
+run "rejected duplicate unknown ok established -" 1 0
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["LOCAL_COUNTER_OBSERVED", "INCONCLUSIVE", "INCONCLUSIVE",
+                         "LOCAL_COUNTER_TIMEOUT", "LOCAL_COUNTER_MISSING", "LOCAL_COUNTER_READ_FAILED",
+                         "LOCAL_COUNTER_REJECTED"])
+
     def test_codec_self_check_does_not_write_to_open_client(self):
         result = self.shell(r"""
 exec 37>&1
@@ -830,7 +883,7 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                                             ("return 1", data, "INCONCLUSIVE\n"),
                                             ("kill -TERM $$", data, ""),
                                             ("return 0", b"altered", "")):
-                for mode in ("", " local_tuple", " ingress", " connect", " tls"):
+                for mode in ("", " local_tuple", " ingress", " connect", " tls", " counter"):
                     reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TUPLE_OBSERVED") if mode else expected
                     if mode == " ingress":
                         reply = expected.replace("SOCKET_OBSERVED", "LOCAL_GREETING_OBSERVED")
@@ -838,6 +891,8 @@ mktemp() {{ command mktemp -d '{temp}/test.XXXXXXXX'; }}
                         reply = expected.replace("SOCKET_OBSERVED", "LOCAL_CONNECT_DELTA_OBSERVED")
                     if mode == " tls":
                         reply = expected.replace("SOCKET_OBSERVED", "LOCAL_TLS_DELTA_OBSERVED")
+                    if mode == " counter":
+                        reply = expected.replace("SOCKET_OBSERVED", "LOCAL_COUNTER_OBSERVED")
                     command = fixture + "lock_ingress() { return 0; }\nhealth_window() { return 0; }\n" + \
                         f"audit_socket() {{ {action}; }}\nrun_socket_audit {digest} a b c d{mode}"
                     result = subprocess.run(["bash", "-c", command], input=base64.encodebytes(gzip.compress(image)),
