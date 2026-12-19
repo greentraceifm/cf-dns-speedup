@@ -14,6 +14,7 @@
 - 固定执行目录：`/opt/cfip-vm36-probe-v1`。
 - 固定入口：`/usr/local/sbin/cfip-vm36-paired-probe-v1`。
 - 固定入口显式绑定上述版本目录，不根据 `/usr/local/sbin` 的父目录推导代码位置。
+- 会话观察库：`/opt/cfip-vm36-probe-v1/lib/cfip-observer-v1.sh`，只供校准和恢复演练使用。
 - 运行模式：按需执行，不安装 systemd 或 init 服务，不加入定时任务。
 
 ## 保护条件
@@ -22,6 +23,7 @@
 - 候选必须仍为空闲 Cloudflare IPv4，且不在五个现役槽位。
 - 生产 socket 表、Xray PID、监听、runtime 摘要和五槽占用变化时拒绝发布有效结果。
 - 生产路径无法逐流归属时停止下载或把该段标记为拒绝。
+- 观察库无法加载或无法核对连接归属时，演练失败并保持现有生产状态。
 - 隔离成绩不会直接进入真实热备资格。
 - DNS 自动接管保持关闭。
 
