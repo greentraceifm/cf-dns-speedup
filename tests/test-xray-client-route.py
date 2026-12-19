@@ -185,6 +185,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Lab-Request", request)
         self.end_headers()
         self.wfile.write(CHUNK)
+        if held and self.rfile.peek(1)[:1] != b"H":
+            # The client starts its pipelined HEAD only after both first-block
+            # snapshots. Leave the line buffered for the normal HTTP parser.
+            raise EvidenceError("missing held first-block release")
         gate = self.server.fixed_gate if fixed else self.server.body_gates.get(request)
         if gate is not None and not gate.wait(timeout=30):
             return
@@ -580,6 +584,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
         if first_block:
             sock.settimeout(time_left() if time_left else 35)
             first_block((sock.getsockname(), sock.getpeername()))
+        if before_close:
+            sock.sendall(b"HEAD /finish HTTP/1.1\r\n")
         received = len(CHUNK)
         while received < len(OBJECT):
             if time_left:
@@ -600,7 +606,7 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             before_close((sock.getsockname(), sock.getpeername()), int(status.split()[1]),
                          received, digest.hexdigest())
             rid = headers["X-Lab-Request"]
-            sock.sendall((f"HEAD /finish HTTP/1.1\r\nHost: {FIXED_HOST}\r\n"
+            sock.sendall((f"Host: {FIXED_HOST}\r\n"
                           f"X-Lab-Request: {rid}\r\nConnection: close\r\n\r\n").encode("ascii"))
             if stream.readline(256) != b"HTTP/1.0 200 OK\r\n":
                 raise EvidenceError("unexpected trailing data or missing finish")

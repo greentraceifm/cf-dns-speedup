@@ -2,7 +2,7 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cfip_flow_v2 as flow
@@ -48,6 +48,56 @@ class Flow(unittest.TestCase):
                     dict(held=replace(self.last, generation=(501, 1001)))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 flow.verify_live_body(**dict(data, **bad))
+
+    @patch.object(flow.time, "sleep")
+    def test_held_pair_only_waits_for_ack_and_keeps_every_frame(self, sleep):
+        before = replace(self.first, stamp=1, ingress=replace(self.first.ingress, acked=100),
+                         dial=replace(self.first.dial, received=200))
+        slow = replace(self.last, stamp=18, ingress=replace(self.last.ingress, acked=flow.BODY+99))
+        other = replace(self.binding, task="other", session="other",
+                        ingress=(("127.0.0.1", 4001), self.binding.ingress[1]),
+                        dial=(("127.0.0.1", 5001), self.edge))
+
+        def second(frame):
+            return replace(frame, binding=other, ingress=replace(frame.ingress, inode=9, cookie=33),
+                           dial=replace(frame.dial, inode=10, cookie=34))
+
+        def check(read, **changes):
+            receipt = dict(http=200, received=flow.BODY, digest="b"*64)
+            return flow.held_pair([before, second(before)], [self.first, second(self.first)], read,
+                                  self.edge, {0: receipt, 1: dict(receipt, **changes)}, "b"*64)
+
+        first = [slow, second(replace(self.last, stamp=18))]
+        final = [self.last, second(self.last)]
+        read = Mock(side_effect=[first, final])
+        held, proofs = check(read)
+        self.assertEqual(held, final)
+        self.assertEqual([p["frames"] for p in proofs], [4, 4])
+        self.assertEqual(read.call_count, 2)
+        sleep.assert_called_once()
+        for bad in (replace(self.last, ingress=replace(slow.ingress, acked=flow.BODY+98)),
+                    replace(self.last, dial=replace(slow.dial, cookie=55)),
+                    replace(self.last, generation=(501, 1001)), replace(self.last, stamp=18)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(Mock(side_effect=[first, [bad, final[1]]]))
+        for bad, reason in ((second(replace(slow, dial=replace(slow.dial, received=flow.BODY))), "incomplete_live_dial"),
+                            (slow, "attribution_unavailable")):
+            read = Mock(return_value=[slow, bad])
+            with self.assertRaisesRegex(ValueError, reason):
+                check(read)
+            read.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "incomplete_body"):
+            check(Mock(return_value=first), http=204)
+        with self.assertRaisesRegex(ValueError, "socket_unavailable"):
+            check(Mock(side_effect=[first, ValueError("socket_unavailable")]))
+        with patch.object(flow.time, "monotonic", side_effect=[0, .1, 1]):
+            read = Mock(return_value=first)
+            with self.assertRaisesRegex(ValueError, "held_ack_timeout"):
+                check(read)
+            read.assert_called_once()
+        with patch.object(flow.time, "monotonic", side_effect=[0, 1.1]):
+            with self.assertRaisesRegex(ValueError, "held_capture_timeout"):
+                check(Mock(return_value=final))
 
     def test_peer_order_and_rejection(self):
         first = self.binding.ingress

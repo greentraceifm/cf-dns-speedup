@@ -566,10 +566,8 @@ def simultaneous(stack, config: dict, topology: str) -> None:
             device.sample(block[0])
             gate.wait()
             gate.wait()
-            held = capture()
+            held, proofs = flow.held_pair(before, block, capture, EDGE, bodies, lab.OBJECT_SHA)
             device.held_body(before[0], block[0], held[0])
-            proofs = [flow.verify_live_body(a, b, c, EDGE, expected=lab.OBJECT_SHA, **bodies[i])
-                      for i, (a, b, c) in enumerate(zip(before, block, held, strict=True))]
             gate.wait()
             requests = [job.result(timeout=12) for job in jobs]
         except Exception:

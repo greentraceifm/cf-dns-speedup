@@ -1,4 +1,5 @@
 """Session-scoped observation for the disconnected native Xray experiment."""
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -99,16 +100,51 @@ def verify_device(first: Frame, last: Frame, samples: list[DeviceSample], ifinde
         raise ValueError("device_progress")
 
 
+class PendingAck(ValueError):
+    """Only a lagging local TCP acknowledgement is eligible for another observation."""
+
+
 def verify_live_body(before: Frame, block: Frame, held: Frame, peer: Endpoint, *,
-                     http: int, received: int, digest: str, expected: str) -> dict:
+                     http: int, received: int, digest: str, expected: str,
+                     prior: tuple[Frame, ...] = ()) -> dict:
     """Lab-only pre-close checkpoint. The caller still owes EOF and the independent receipt."""
-    proof = verify(before.binding, held.binding, [before, block, held], peer,
+    proof = verify(before.binding, held.binding, [before, block, *prior, held], peer,
                    http=http, received=received, digest=digest, expected=expected)
-    if (not before.dial.received < block.dial.received < held.dial.received
-            or not before.ingress.acked < block.ingress.acked < held.ingress.acked
-            or min(proof["ingress_progress"], proof["dial_progress"]) < BODY):
-        raise ValueError("insufficient_live_progress")
+    if before.dial.received >= block.dial.received or before.ingress.acked >= block.ingress.acked:
+        raise ValueError("missing_first_block_progress")
+    if block.dial.received >= held.dial.received or proof["dial_progress"] < BODY:
+        raise ValueError("incomplete_live_dial")
+    if proof["ingress_progress"] < BODY:
+        raise PendingAck("incomplete_live_ack")
+    if block.ingress.acked >= held.ingress.acked:
+        raise ValueError("missing_final_ack_progress")
     return proof
+
+
+def held_pair(before: list[Frame], block: list[Frame], capture: Callable[[], list[Frame]],
+              peer: Endpoint, bodies: dict[int, dict], expected: str) -> tuple[list[Frame], list[dict]]:
+    """Clients are parked after their only GET. Recheck both bindings on every read."""
+    if len(before) != 2 or len(block) != 2 or bodies.keys() != {0, 1}:
+        raise ValueError("held_pair_scope")
+    deadline = time.monotonic() + 1
+    history: list[list[Frame]] = [[], []]
+    while True:
+        held = capture()
+        proofs = []
+        for i, (start, first, current) in enumerate(zip(before, block, held, strict=True)):
+            try:
+                proofs.append(verify_live_body(start, first, current, peer, prior=tuple(history[i]),
+                                               expected=expected, **bodies[i]))
+            except PendingAck:
+                pass
+            history[i].append(current)
+        if time.monotonic() >= deadline:
+            raise ValueError("held_capture_timeout")
+        if len(proofs) == 2:
+            return held, proofs
+        time.sleep(.01)
+        if time.monotonic() >= deadline:
+            raise ValueError("held_ack_timeout")
 
 
 def shared_checkpoint(frame: Frame, initial: tuple[int, int], current: tuple[int, int],
