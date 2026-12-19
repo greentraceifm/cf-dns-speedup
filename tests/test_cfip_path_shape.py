@@ -233,6 +233,8 @@ class PathShape(unittest.TestCase):
         image = b"test"
         with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
             for mark, status in ((True, b"LOCAL_TLS_DELTA_OBSERVED"), (True, b"OPEN_COUNT_AMBIGUOUS"),
+                                 (True, b"OUTBOUND_EARLY_CONFLICT"), (True, b"OUTBOUND_EARLY_UNCONFIRMED"),
+                                 (True, b"OUTBOUND_HANDSHAKE_CHANGED"),
                                  *((True, name.encode("ascii")) for name in DELTA_ERRORS),
                                  (True, b"OUTBOUND_DELTA_AMBIGUOUS"), (False, b"TLS_UNCONFIRMED"),
                                  (True, b"OUTBOUND_TUPLE_UNCONFIRMED"), (False, b"TLS_CODEC_UNAVAILABLE"),
@@ -469,16 +471,30 @@ edge=020200C0:01BB
 open_counts() { if [[ -z ${final:-} ]]; then echo '10 12'; else echo "$counts"; fi; }
 owned_tcp() {
     echo '3 7 010200C0:1111 020200C0:01BB 01'
-    if [[ -n ${baseline:-} && $trial != absent ]]; then echo '4 8 010200C0:2222 020200C0:01BB 01'; fi
+    if [[ -n ${baseline:-} && $trial != absent ]]; then
+        if [[ $trial == changed && -n $early_sample ]]; then
+            echo '5 9 010200C0:3333 020200C0:01BB 01'
+        else
+            echo '4 8 010200C0:2222 020200C0:01BB 01'
+        fi
+        if [[ $trial == conflict || ($trial == late && -n $early_sample) ]]; then
+            echo '6 10 010200C0:4444 020200C0:01BB 01'
+        fi
+    fi
 }
-check_edge_tuple() { [[ $trial != missing ]]; }
+check_edge_tuple() {
+    if [[ ${2:-} == early ]]; then echo '8 100 2 3'; else [[ $trial != missing ]]; fi
+}
 rc=0
 check_ingress || rc=$?
 socket_receipt "$mode" "$rc"
 """
             for case, expected in (("ok", b"TLS_CLIENT_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n"),
                                    ("extra", b"TLS_CLIENT_VERIFIED OPEN_COUNT_AMBIGUOUS\n"),
-                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_NO_NEW_EDGE\n"),
+                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_UNCONFIRMED\n"),
+                                   ("conflict", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_CONFLICT\n"),
+                                   ("late", b"TLS_CLIENT_VERIFIED OUTBOUND_SAME_PEER_CONFLICT\n"),
+                                   ("changed", b"TLS_CLIENT_VERIFIED OUTBOUND_HANDSHAKE_CHANGED\n"),
                                    ("missing", b"TLS_CLIENT_VERIFIED OUTBOUND_TUPLE_UNCONFIRMED\n"),
                                    ("wrong_name", b"TLS_UNCONFIRMED\n"), ("truncated", b"TLS_UNCONFIRMED\n")):
                 counts = "12 12" if case == "extra" else "11 12"
@@ -617,6 +633,27 @@ run_socket_audit """ + shape.DIAG_ARTIFACT + " a b c d tls")
         for bad in (previous, new, "", previous+"\n"+previous+"\n"+new):
             self.assertNotEqual(check(bad).returncode, 0)
 
+    def test_early_socket_continuity(self):
+        result = self.shell(r"""
+mode=tls baseline=initial
+edge_snapshot() { echo '4 8 010200C0 2222'; return "$fixture_status"; }
+local_tuple() { echo '1 1 1 1'; }
+sample_socket() { echo "$sample"; }
+sample='8 100 12 13'
+for fixture_status in 21 23 26 0; do
+    outcome=0
+    early_checkpoint || outcome=$?
+    echo "$outcome"
+done
+for sample in '8 100 12 14' '8 101 12 14' '8 100 11 14' '8 100 13 12' '7 100 12 14'; do
+    outcome=0
+    check_edge_tuple "$early_edge" || outcome=$?
+    echo "$outcome"
+done
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["29", "30", "30", "0", "0", "1", "1", "1", "1"])
+
     def test_tls_outbound_refusals_emit_one_reason_and_no_rows(self):
         program = r"""
 edge=020200C0:01BB
@@ -625,7 +662,7 @@ new='4 8 010200C0:2222 020200C0:01BB 01'
 other='5 9 010200C0:3333 020200C0:01BB 01'
 open_counts() { echo '10 12'; }
 ingress_frame() { return 0; }
-tls_handshake() { return 0; }
+tls_handshake() { early_rc=0 early_edge='4 8 010200C0 2222'; }
 timeout() { printf '\x05\x00\x00\x01\x7f\x00\x00\x01\x04\x2e'; }
 sleep() { return 0; }
 check_edge_tuple() { [[ $1 == '4 8 010200C0 2222' ]]; }

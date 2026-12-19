@@ -281,6 +281,14 @@ check_edge_tuple() (
     printf -v src '%d.%d.%d.%d' "0x${ip:6:2}" "0x${ip:4:2}" "0x${ip:2:2}" "0x${ip:0:2}"
     port=$((16#$hex))
     first=$(sample_socket) || return 1
+    if [[ ${2:-} == early ]]; then
+        compare_samples "$inode" "$first" "$first" || return 1
+        printf '%s\n' "$first"
+        return
+    fi
+    if [[ $mode == tls ]]; then
+        compare_samples "$inode" "$early_sample" "$first" || return 1
+    fi
     before=$(local_tuple /proc/net/nf_conntrack) || return 1
     after=$(local_tuple /proc/net/nf_conntrack) || return 1
     last=$(sample_socket) || return 1
@@ -288,6 +296,17 @@ check_edge_tuple() (
     read -r _ _ sent received <<<"$last"
     (( sent > 1 && received > 0 ))
 )
+
+# Take a checkpoint before forwarding the first complete TLS response record.
+# Retain failures through client validation. Never print identities or counters.
+early_checkpoint() {
+    local rc=0
+    early_edge=$(edge_snapshot "$baseline" post) || rc=$?
+    if (( rc == 21 )); then return 29; fi
+    (( rc == 0 )) || return 30
+    early_sample=$(check_edge_tuple "$early_edge" early) || return 30
+    [[ -n $early_sample ]] || return 30
+}
 
 # FD 3 is reserved for the fixed Python TLS client, never a shell command.
 # Only its ClientHello and final handshake flight enter the SOCKS connection.
@@ -324,6 +343,9 @@ tls_handshake() {
         data=$(timeout 3 dd bs=1 count="$len" <&"$client" 2>/dev/null | base64 | tr -d '\n') || return 1
         [[ $(printf '%s' "$data" | base64 -d | wc -c) -eq $len ]] || return 1
         tls_received=$((tls_received+5+len))
+        if (( n == 0 )); then
+            if early_checkpoint; then early_rc=0; else early_rc=$?; fi
+        fi
         printf 'RECORD %s %s\n' "$kind" "$data"
         IFS= read -r -t 3 -n 2800 line <&3 || return 1
         if [[ $line == 'FINISH '* ]]; then
@@ -339,6 +361,7 @@ tls_handshake() {
 
 check_connect() {
     local start a p baseline selected final answer finish
+    local early_rc=30 early_edge='' early_sample=''
     start=$(open_counts) || return 10
     read -r a p <<<"$start"
     baseline=$(owned_tcp) || return 10
@@ -350,8 +373,12 @@ check_connect() {
     [[ $answer =~ ^BQAAA[Q-Za-f][A-Za-z0-9+/]{8}==$ ]] || return 11
     sleep 1 || return 11
     ingress_frame 40 12 || return 11
-    if [[ $mode == tls ]]; then tls_handshake || return 15; fi
+    if [[ $mode == tls ]]; then
+        tls_handshake || return 15
+        (( early_rc == 0 )) || return "$early_rc"
+    fi
     selected=$(edge_snapshot "$baseline" post) || return $?
+    if [[ $mode == tls && $selected != "$early_edge" ]]; then return 31; fi
     check_edge_tuple "$selected" || return 13
     if [[ $mode == connect ]]; then ingress_frame 40 12 || return 11; fi
     final=$(edge_snapshot "$baseline" final) || return $?
@@ -503,6 +530,9 @@ socket_receipt() {
         26) echo OUTBOUND_POST_UNREADABLE ;;
         27) echo OUTBOUND_FINAL_UNREADABLE ;;
         28) echo OUTBOUND_FINAL_CHANGED ;;
+        29) echo OUTBOUND_EARLY_CONFLICT ;;
+        30) echo OUTBOUND_EARLY_UNCONFIRMED ;;
+        31) echo OUTBOUND_HANDSHAKE_CHANGED ;;
         *) echo INCONCLUSIVE ;;
     esac
 }

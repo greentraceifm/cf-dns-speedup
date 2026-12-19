@@ -93,6 +93,8 @@ def observe(reader: BinaryIO, writer: BinaryIO) -> bytes:
                       b"OUTBOUND_OTHER_ADDED\n", b"OUTBOUND_NO_NEW_EDGE\n",
                       b"OUTBOUND_POST_UNREADABLE\n", b"OUTBOUND_FINAL_UNREADABLE\n",
                       b"OUTBOUND_FINAL_CHANGED\n",
+                      b"OUTBOUND_EARLY_CONFLICT\n", b"OUTBOUND_EARLY_UNCONFIRMED\n",
+                      b"OUTBOUND_HANDSHAKE_CHANGED\n",
                       b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n"):
         raise ValueError("unexpected result")
     # No authenticated server response to our Finished was read.

@@ -16,8 +16,8 @@ ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 DIAG = FILTER.with_name("cfip-diag-v2.c")
 SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
-SOCKET_AUDIT_SHA = "7e39b3f5fd7d4bf1cad0d84f675721d215e6082923a187a6c7de03278bb813d0"
-TLS_CHECK_SHA = "c45096e87c62d7aced9d192008d16bbb12cc88da37f6ae1135b4bfa208939698"
+SOCKET_AUDIT_SHA = "a121ed71c34e572b0d0e4ff324147717747a056031e7bb59d86e53db274ce4da"
+TLS_CHECK_SHA = "d1199df8234dac87440caa8b30ca3ea35c8816c330ead916b7e680f4f9074be5"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
 EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
@@ -305,6 +305,8 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
                     b"OUTBOUND_OTHER_ADDED\n", b"OUTBOUND_NO_NEW_EDGE\n",
                     b"OUTBOUND_POST_UNREADABLE\n", b"OUTBOUND_FINAL_UNREADABLE\n",
                     b"OUTBOUND_FINAL_CHANGED\n",
+                    b"OUTBOUND_EARLY_CONFLICT\n", b"OUTBOUND_EARLY_UNCONFIRMED\n",
+                    b"OUTBOUND_HANDSHAKE_CHANGED\n",
                     b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n") if observed else
                    (*not_staged, b"TLS_UNCONFIRMED\n", b"INCONCLUSIVE\n", b"PRECONNECT_UNSTABLE\n",
                     b"CONNECT_UNCONFIRMED\n"))
