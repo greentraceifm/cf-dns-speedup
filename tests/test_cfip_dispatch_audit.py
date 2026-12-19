@@ -52,6 +52,57 @@ class DispatchAudit(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.capture()
 
+    def test_sleep_requires_a_full_window_and_never_overrides_evidence(self):
+        row = dict(status="no_invocation_record", receipt_present=False)
+        tick = self.tick
+        windows = [(tick, tick+300)]
+        self.assertEqual(evidence.coverage(row, tick, tick+300, windows), "sleep_covered")
+        self.assertEqual(evidence.coverage(row, tick, tick+299, []), "window_open")
+        for partial in ([], [(tick+.1, tick+300)], [(tick, tick+299.9)]):
+            self.assertEqual(evidence.coverage(row, tick, tick+300, partial), "unknown_gap")
+        for changed, expected in ((dict(receipt_present=True), "unlinked_receipt"),
+                                  (dict(status="no_terminal_record"), "missing_terminal"),
+                                  (dict(status="blocked", requires_review=True), "review_required"),
+                                  (dict(status="rejected", requires_review=False,
+                                        receipt_present=True, intent_present=True), "rejected")):
+            self.assertEqual(evidence.coverage(dict(row, **changed), tick, tick+300, windows), expected)
+
+    def test_system_power_records_validate_source_time_and_uniqueness(self):
+        event = (b'<Event xmlns="urn:example"><System><Provider Name="Microsoft-Windows-Power-Troubleshooter"/>'
+                 b'<EventID>1</EventID><Channel>System</Channel></System><EventData>'
+                 b'<Data Name="SleepTime">2026-12-18T22:40:00.0000001Z</Data>'
+                 b'<Data Name="WakeTime">2026-12-18T22:45:00.0000000Z</Data></EventData></Event>')
+        tick = int(evidence.datetime(2026, 12, 19, 6, 40, tzinfo=evidence.watch.BEIJING).timestamp())
+
+        def parse(item):
+            return evidence.sleep_windows(b"<Events>"+item+b"</Events>", tick+300)
+
+        self.assertGreater(parse(event)[0][0], tick)
+        self.assertEqual(parse(event.replace(b"1Z", b"0Z")), [(tick, tick+300)])
+        for bad in (event*2, event.replace(b"System</", b"Other</"), event.replace(b"45:", b"46:"),
+                    event.replace(b"WakeTime", b"SleepTime"), event.replace(b"0Z", b"0")):
+            with self.assertRaises(ValueError):
+                parse(bad)
+
+    def test_coverage_across_beijing_midnight_uses_current_ledger_and_cutoff(self):
+        home = self.root
+        (home / "rotation").mkdir()
+        (home / "dispatch-audit").mkdir()
+        now = self.day+2400
+        with patch.object(audit.rotation, "HOME", home), \
+                patch.object(audit.rotation.qualification, "history", return_value=[]) as history, \
+                patch.object(evidence, "windows_power", return_value=[]):
+            result = evidence.report(home, now, days=2, since=now-4*3600, power=True)
+            history.assert_called_once_with(home / "rotation", now)
+            previous, current = result["rows"]
+            self.assertNotEqual(previous["date"], current["date"])
+            self.assertEqual((previous["hour"], current["hour"]), (21, 0))
+            self.assertEqual(result["coverage"], {"unknown_gap": 1, "window_open": 1})
+            self.assertFalse(result["scheduler_wake_verified"] or result["migration_authorized"])
+            for invalid in (dict(days=8), dict(days=True), dict(since=now+1)):
+                with self.assertRaises(ValueError):
+                    evidence.report(home, now, **invalid)
+
     def test_daily_evidence_needs_a_matching_invocation(self):
         home = self.root
         self.root = home / "dispatch-audit"

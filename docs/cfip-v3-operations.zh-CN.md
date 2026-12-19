@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261219-031：`python -B tools/cfip_dispatch_evidence.py --days 2 --windows-power` 只读回看最多七个北京自然日。可加 `--since` 指定已知调度版本生效的 Unix 秒，不指定时只按当前时刻表回放，不能据此计算旧版本漏跑率。`coverage` 和预测比较分别统计。仅当系统唤醒事件覆盖整个 `[40:00,45:00)` 且没有调用或回执时标记 `sleep_covered`。`unknown_gap` 不能断言未唤醒；`unlinked_receipt` 不归给当前计划。窗口内无记录先记 `window_open`，缺终态须核查。无任务身份的桌面事件不参与归因。不可补跑、退款、授权迁移或晋级。回退只恢复审计工具及测试。
+
 CFIP-20261219-025：四段隔离初测出现 `calibration_byte_attribution/counter_read`，表示连接字节计数不可核实，不表示生产同址校准。只有 v1 回执一致、退出码 1、完整预扣、至少两帧、每段私有观察及完整传输顺序和字节一致、最后一段未获归属时，检查器才将其视作已结束的失败。仍为 `rejected/NONE`，不退额度、不补跑、不晋级。退出码 90、清理异常、缺少回执或其他无法解释的拒绝仍须复核。下一自然时点须另核验清理与环境，回退时恢复旧检查器并暂停，不改写原始历史。
 
 CFIP-20261219-024：同次 TLS 首条响应的 `OUTBOUND_EARLY_` 拒绝原因按现场证据区分。`TRANSITION` 为过渡连接，`IDENTITY_REUSED` 为身份复用，`BASELINE_LOST` 为原有连接记录缺失，`OTHER_ADDED` 为新出现其他连接，`NO_NEW_EDGE` 为未发现新目标连接，`UNREADABLE` 为快照不可用，`SOCKET_UNCONFIRMED` 为单连接身份或双向进展证据不足。`CONFLICT`、`UNCONFIRMED` 保留原义。任何此类结果均不发内层 HTTP 请求，不证明候选失效或路径等价。不得倒推旧记录。回退须同步恢复诊断脚本、客户端、解析器和依赖清单。
