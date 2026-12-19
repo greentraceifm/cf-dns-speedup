@@ -33,6 +33,34 @@ class Flow(unittest.TestCase):
         self.assertEqual(proof["production_samples"], 0)
         self.assertNotIn("127.", str(proof))
 
+    def test_peer_order_and_rejection(self):
+        first = self.binding.ingress
+        second = (("127.0.0.1", 4001), first[1])
+        tasks = {first: "a", second: "b"}
+        addresses = [("192.0.2.1", port) for port in (5001, 5002)]
+        owned = {first[::-1], second[::-1], *((a, self.edge) for a in addresses)}
+        one = first, ["a"*32], ["192.0.2.1:5002"]
+        two = second, ["b"*32], ["192.0.2.1:5001"]
+
+        def bind(rows, sockets=owned):
+            return flow.peer_bindings(rows, tasks, "lab", (100, 10), "192.0.2.1", self.edge, sockets)
+
+        result = bind([two, one])
+        self.assertEqual(result, bind([one, two]))
+        self.assertEqual(result[first].dial, (addresses[1], self.edge))
+        self.assertEqual(result[second].session, two[1][0])
+        for bad in ([], [one], [one, one], [one, two, two], [one, (second, one[1], two[2])],
+                    [one, (second, two[1], one[2])], [one, (second, two[1], [])],
+                    [one, (second, [], two[2])], [one, (second, two[1]*2, two[2])],
+                    [one, (second, two[1], two[2]*2)], [one, (second, two[1], ["192.0.2.3:5001"])],
+                    [one, (second, two[1], ["192.0.2.1:65536"])]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bind(bad)
+        with self.assertRaises(ValueError):
+            bind([one, two], owned - {second[::-1]})
+        with self.assertRaises(ValueError):
+            bind([one, two], owned | {(addresses[0], ("127.0.0.2", 1234))})
+
     def test_link_counts_require_progress_and_clean_controls(self):
         start, block, end = (1, 0, 0, 0), (2, 1, 0, 0), (2, 7, 0, 0)
         flow.verify_link_counts([start, block, end])

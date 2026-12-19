@@ -82,8 +82,8 @@ timeout 50 docker exec "$client" python -B /lab/test-cfip-marked-route.py client
 [[ $(timeout 5 docker wait "$counter") == 0 ]]
 timeout 5 docker exec "$peer" touch /tmp/client-verified
 wait "$worker"
-[[ $(wc -l <"$lab/peer") == 10 && $(wc -l <"$lab/client") == 9 ]]
-[[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/peer") == 9 ]]
+[[ $(wc -l <"$lab/peer") == 12 && $(wc -l <"$lab/client") == 11 ]]
+[[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/peer") == 11 ]]
 [[ $(grep -Ec '^[0-9a-f]{64} [0-9a-f]{64}$' "$lab/client") == 5 ]]
 [[ $(grep -Ec '^[0-9a-f]{64} -$' "$lab/client") == 2 ]]
 # Match by the independent request identifier, never by completion order.
@@ -97,21 +97,28 @@ awk '
     }
     !($1 in peer) || ($2 != "-" && $2 != peer[$1]) { exit 1 }
     NF == 3 {
-        if ($2 == "-" || ($3 != "completed" && $3 != "survivor")) exit 1
+        if ($2 == "-" || ($3 != "completed" && $3 != "survivor" && $3 != "simultaneous")) exit 1
         count[$3]++
     }
     NF != 2 && NF != 3 { exit 1 }
     { delete peer[$1] }
-    END { if (length(peer) || count["completed"] != 1 || count["survivor"] != 1) exit 1 }
+    END { if (length(peer) || count["completed"] != 1 || count["survivor"] != 1 ||
+              count["simultaneous"] != 2) exit 1 }
 ' "$lab/peer" "$1"
 }
 verify_receipts "$lab/client"
 # Removing the retirement scenario leaves two otherwise valid receipts.
-awk '{print $1, $2}' "$lab/client" >"$lab/without-close"
+awk '$3=="completed" || $3=="survivor" {NF=2} {print}' "$lab/client" >"$lab/without-close"
 if verify_receipts "$lab/without-close"; then exit 1; fi
+awk '$3=="simultaneous" {
+    if (!key) {key=$1; proof=$2; next}
+    print key,$2,$3; print $1,proof,$3; next
+} {print}' "$lab/client" >"$lab/swapped"
+if verify_receipts "$lab/swapped"; then exit 1; fi
 cleanup
 trap - EXIT
-echo "LAB_OK topology=$topology peer_matches=7 port_flows=3 production_pairs=0 cleanup=ok"
+echo "LAB_OK topology=$topology peer_matches=9 port_flows=4 production_pairs=0 cleanup=ok"
+echo "LAB_OK simultaneous layout=$layout topology=$topology pre_get=2 peer_matches=2 swapped_rejected=1 target_egress=1 production_pairs=0 cleanup=ok"
 echo "LAB_OK witnessed_close layout=$layout topology=$topology peer_matches=2 surviving_pre_get=1 surviving_first_block=1 production_pairs=0 cleanup=ok"
 echo "LAB_OK ambient_layout=$layout topology=$topology background_verified=2 target_peer_matches=1 production_pairs=0 cleanup=ok"
 if [[ $layout == mixed ]]; then
@@ -121,8 +128,8 @@ echo 'LAB_OK marked_native_veth arms=2 wrong_mark_rejected=2 peer_matches=2 body
 echo 'LAB_OK shared_marked_veth sequential_bindings=2 peer_matches=2 ambiguous_aborts=2 competing_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK ambient_marked_veth background_unbound=2 background_progress=2 peer_matches=1 hidden_open_rejected=1 rejected_http_bytes=0 body_bytes_each=20971520 production_pairs=0 cleanup=ok'
 echo 'LAB_OK socks_stage caller_verified=1 accept_only=1 new_edge=1 peer_matches=1 swapped_callers_rejected=2 production_pairs=0 cleanup=ok'
-echo 'LAB_OK device_witness matched_flows=3 wrong_device_bytes=0 wrong_port_bytes=0 peer_matches=3 production_pairs=0 cleanup=ok'
-echo 'LAB_OK link_counts matched_flows=3 same_peer_background=2 paused_delta=0 caps_dropped=1 raw_send_denied=1 wrong_device=0 wrong_port=0 drops=0 payload_copied=0 production_pairs=0 cleanup=ok'
+echo 'LAB_OK device_witness matched_flows=4 wrong_device_bytes=0 wrong_port_bytes=0 peer_matches=4 production_pairs=0 cleanup=ok'
+echo 'LAB_OK link_counts matched_flows=4 same_peer_background=2 paused_delta=0 caps_dropped=1 raw_send_denied=1 wrong_device=0 wrong_port=0 drops=0 payload_copied=0 production_pairs=0 cleanup=ok'
 echo 'LAB_OK post_binding_open independent_ends=2 active_delta=1 passive_delta=1 stale_pair_rejected=1 midpoint=ok peer_matches=1 production_pairs=0 cleanup=ok'
 done
 done

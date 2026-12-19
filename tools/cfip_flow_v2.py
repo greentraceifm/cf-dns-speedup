@@ -300,6 +300,38 @@ def verify_local_open(bound: Frame, before: Ambient, after: Ambient, endpoints: 
             raise ValueError("proxy_changed")
 
 
+def peer_bindings(replies: list[tuple[Connection, list[str], list[str]]],
+                  tasks: dict[Connection, str], environment: str, generation: tuple[int, int],
+                  source: str, peer: Endpoint, owned: set[Connection]) -> dict[Connection, Binding]:
+    """Disconnected lab only: two simultaneous callers with address-preserving TLS receipts.
+
+    Each reply is read on its own caller before GET, not inferred from open
+    order. The peer's independent completion log must still match both IDs.
+    """
+    if (len(replies) != 2 or len(tasks) != 2 or len(set(tasks.values())) != 2
+            or not all(tasks.values()) or not environment or len(generation) != 2
+            or any(type(n) is not int or n <= 0 for n in generation)):
+        raise ValueError("pair_scope")
+    bindings = {}
+    ids = set()
+    expected = set()
+    for ingress, tokens, sources in replies:
+        if (ingress not in tasks or ingress in bindings or ingress[0][0] != "127.0.0.1"
+                or ingress[1][0] != "127.0.0.1" or len(tokens) != 1 or len(sources) != 1
+                or not re.fullmatch("[0-9a-f]{32}", tokens[0]) or tokens[0] in ids):
+            raise ValueError("pair_receipt")
+        match = re.fullmatch(re.escape(source) + r":([1-9][0-9]{0,4})", sources[0])
+        if not match or int(match[1]) > 65535:
+            raise ValueError("pair_source")
+        dial = ((source, int(match[1])), peer)
+        bindings[ingress] = Binding(tasks[ingress], environment, tokens[0], generation, ingress, dial)
+        expected.update((ingress[::-1], dial))
+        ids.add(tokens[0])
+    if len(expected) != 4 or owned != expected:
+        raise ValueError("pair_sockets")
+    return bindings
+
+
 def marked_checkpoint(baseline: tuple[int, int], current: tuple[int, int],
                       held: frozenset[tuple[str, Endpoint, Endpoint]],
                       first: list[Frame], latest: list[Frame]) -> None:

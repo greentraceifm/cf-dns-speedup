@@ -81,6 +81,7 @@ class LabOrigin(http.server.ThreadingHTTPServer):
         self.midpoint = None
         self.tls_context = None
         self.tls_outcomes = []
+        self.allow_pair_head = False
         self.curl_expected = False
         self.handler_failed = threading.Event()
 
@@ -122,6 +123,23 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return
         super().handle()
 
+    def do_HEAD(self):
+        # Only the disconnected, address-preserving peer is allowed to issue
+        # a pre-body receipt. A second HEAD must not reuse this connection.
+        if (not self.server.allow_pair_head or not isinstance(self.connection, ssl.SSLSocket)
+                or self.path != "/20MiB" or self.headers.get_all("Host") != [FIXED_HOST]
+                or self.request_version != "HTTP/1.1" or hasattr(self, "pair_id")):
+            self.send_error(400)
+            return
+        self.pair_id = uuid.uuid4().hex
+        self.close_connection = False
+        self.send_response(200)
+        self.send_header("Connection", "keep-alive")
+        self.send_header("Content-Length", str(len(OBJECT)))
+        self.send_header("X-Lab-Request", self.pair_id)
+        self.send_header("X-Lab-Source", "%s:%d" % self.upstream_source)
+        self.end_headers()
+
     def do_GET(self):
         if self.server.curl_expected and (self.request_version != "HTTP/1.1" or
                                           self.headers.get_all("Accept-Encoding") != ["identity"]):
@@ -133,7 +151,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
         request = self.headers["X-Lab-Request"]
         fixed = request is None and self.headers["Host"] == FIXED_HOST
         if fixed:
-            request = uuid.uuid4().hex
+            request = self.pair_id if hasattr(self, "pair_id") else uuid.uuid4().hex
         if not re.fullmatch("[a-f0-9]{32}", request or ""):
             self.send_error(400)
             return
@@ -460,7 +478,9 @@ def check_test_auth(port=TEST_PORT, wrong_password="wrong"):
 
 def download(port, origin_port, expected_peer, request, first_block=None, password=None, on_connect=None,
              tls_context=None, before_get=None, curl_cert=None, mid_body=None, observe_caller=None,
-             redirected=False, time_left=None):
+             redirected=False, time_left=None, pair_head=None):
+    if pair_head and (not tls_context or not before_get or request is not None or curl_cert or redirected):
+        raise EvidenceError("missing fixed TLS preflight")
     if redirected and (port != origin_port or expected_peer != LOOPBACK or request is not None
                        or password is not None or on_connect or observe_caller or curl_cert or not tls_context
                        or not before_get or not first_block or not mid_body):
@@ -500,6 +520,15 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
             stream = stack.enter_context(sock.makefile("rb"))
             if observe_caller:
                 observe_caller(sock)
+            if pair_head:
+                sock.sendall(f"HEAD /20MiB HTTP/1.1\r\nHost: {FIXED_HOST}\r\n\r\n".encode("ascii"))
+                if stream.readline(256) != b"HTTP/1.0 200 OK\r\n":
+                    raise EvidenceError("missing lab preflight")
+                response = http.client.parse_headers(stream)
+                if (response.get_all("Connection") != ["keep-alive"]
+                        or response.get_all("Content-Length") != [str(len(OBJECT))]):
+                    raise EvidenceError("invalid lab preflight")
+                pair_head((sock.getsockname(), sock.getpeername()), response)
             if not before_get((sock.getsockname(), sock.getpeername())):
                 return None
         if time_left:
@@ -512,6 +541,8 @@ def download(port, origin_port, expected_peer, request, first_block=None, passwo
         if status.split()[:2] != [b"HTTP/1.0", b"200"]:
             raise AssertionError("unexpected HTTP response")
         headers = http.client.parse_headers(stream)
+        if pair_head and headers.get_all("X-Lab-Request") != response.get_all("X-Lab-Request"):
+            raise EvidenceError("preflight did not survive GET")
         if ((request is not None and (headers["X-Lab-Origin-Peer"] != expected_peer
                                       or headers["X-Lab-Request"] != request))
                 or headers["Content-Length"] != str(len(OBJECT))):

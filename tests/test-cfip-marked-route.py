@@ -139,6 +139,7 @@ def start(stack, config: dict, address: flow.Endpoint) -> int:
 
 def peer(stack) -> None:
     origin = lab.LabOrigin(PORT, CLIENT)
+    origin.allow_pair_head = True
     stack.callback(origin.server_close)
     origin.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     origin.tls_context.load_cert_chain(CERT, "/key.pem")
@@ -165,14 +166,14 @@ def peer(stack) -> None:
     deadline = time.monotonic() + 60
     drained = Path("/tmp/client-verified")
     while not origin.handler_failed.is_set():
-        if drained.is_file() and len(origin.tls_outcomes) >= 12:
+        if drained.is_file() and len(origin.tls_outcomes) >= 14:
             break
         if time.monotonic() >= deadline:
             raise lab.EvidenceError("missing client verification or peer completion")
         time.sleep(.05)
     with origin.arrival_lock:
-        if (origin.handler_failed.is_set() or len(origin.arrivals) != 9 or len(origin.tls_outcomes) != 12
-                or len({src for src, _ in origin.tls_outcomes}) != 12
+        if (origin.handler_failed.is_set() or len(origin.arrivals) != 11 or len(origin.tls_outcomes) != 14
+                or len({src for src, _ in origin.tls_outcomes}) != 14
                 or {src for src, n in origin.tls_outcomes if n > 0}
                 != {a.upstream_source for _, a in origin.arrivals}
                 or sum(n == 0 for _, n in origin.tls_outcomes) != 3):
@@ -216,6 +217,8 @@ add rule ip cfip_redirect output oifname "lo" ip daddr {lab.LOOPBACK} tcp dport 
 """)
             stack.callback(nft, "delete", "table", "ip", "cfip_redirect")
         config = dict(profiles[0], inbounds=listeners)
+        with contextlib.ExitStack() as session:
+            simultaneous(session, config, topology)
         with contextlib.ExitStack() as session:
             shared(session, config, False, retire=True)
         ambient(stack, config, topology)
@@ -477,6 +480,83 @@ def ambient(stack, config: dict, topology: str) -> None:
             finish.set()
         for job in background_tasks:
             print(receipt(job.result(), None))
+
+
+def simultaneous(stack, config: dict, topology: str) -> None:
+    """Both HEAD replies must arrive before either GET. No opening-order inference."""
+    port = config["inbounds"][0]["port"]
+    pid = start(stack, config, (lab.LOOPBACK, port))
+    expected, udp = listener_scope(config)
+    pinned = listener_ids(pid, expected, udp)
+    profile = hashlib.sha256(json.dumps(config, sort_keys=True).encode("ascii")).hexdigest()
+    generation = lab.tcp_stamp(pid).generation
+    device = DeviceWitness(stack, topology)
+    gate = threading.Barrier(3, timeout=8)
+    replies = {}
+    tasks = [uuid.uuid4().hex for _ in range(2)]
+
+    def fetch(index):
+        def reply(ingress, headers):
+            replies[index] = (ingress, headers.get_all("X-Lab-Request", []),
+                              headers.get_all("X-Lab-Source", []))
+
+        def pause(ingress):
+            if ingress != replies[index][0]:
+                raise lab.EvidenceError("different caller after HEAD")
+            gate.wait()
+            gate.wait()
+            return True
+
+        try:
+            return lab.download(port, PORT, lab.LOOPBACK, None, pair_head=reply, before_get=pause,
+                                first_block=pause, tls_context=ssl.create_default_context(cafile=CERT))
+        except Exception:
+            gate.abort()
+            raise
+
+    def capture():
+        snap = snapshot(pid, expected, udp, pinned)
+        callers = {replies[i][0]: tasks[i] for i in range(2)}
+        if snap.generation != generation or set(callers) != lab.owned_tcp(os.getpid()):
+            raise lab.EvidenceError("changed caller or proxy")
+        bound = flow.peer_bindings(list(replies.values()), callers, profile, generation, CLIENT, EDGE,
+                                   set(snap.sockets))
+        frames = []
+        for caller in callers:
+            frame = flow.observe(bound[caller], lab.tcp_stamp, required_mark=MARK)
+            for conn, sock in ((caller[::-1], frame.ingress), (frame.binding.dial, frame.dial)):
+                seen = snap.sockets[conn]
+                if (sock.inode, sock.cookie) != (seen.inode, seen.cookie):
+                    raise lab.EvidenceError("identity changed during receipt join")
+            frames.append(frame)
+        if (len({s.cookie for f in frames for s in (f.ingress, f.dial)}) != 4
+                or len({s.inode for f in frames for s in (f.ingress, f.dial)}) != 4):
+            raise lab.EvidenceError("duplicate live identity")
+        return frames
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(fetch, i) for i in range(2)]
+        try:
+            gate.wait()
+            before = capture()
+            device.begin(before[0])
+            gate.wait()
+            gate.wait()
+            block = capture()
+            device.sample(block[0])
+            gate.wait()
+            requests = [job.result(timeout=12) for job in jobs]
+        except Exception:
+            gate.abort()
+            raise
+    device.finish(before[0], block[0])
+    for start_frame, end_frame, request in zip(before, block, requests):
+        proof = flow.verify(start_frame.binding, end_frame.binding, [start_frame, end_frame], EDGE,
+                            http=200, received=len(lab.OBJECT), digest=lab.OBJECT_SHA, expected=lab.OBJECT_SHA)
+        if (request != start_frame.binding.session or proof["status"] != "LAB_ONLY"
+                or proof["production_samples"] or proof["apply"]):
+            raise lab.EvidenceError("invalid concurrent receipt")
+        print(receipt(request, start_frame.binding.dial), "simultaneous")
 
 
 def shared(stack, config: dict, race: bool, *, retire: bool = False) -> None:

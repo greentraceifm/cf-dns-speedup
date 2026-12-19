@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 static const unsigned int CLIENT = 0xc0000201U, EDGE = 0xc0000202U;
-enum { PORT = 24443, CHANNELS = 4, RUNS = 3 };
+enum { PORT = 24443, CHANNELS = 4, RUNS = 4 };
 
 /* Pre-open inactive descriptors, then drop every capability. A packet socket
  * can still transmit after capset, so allow output only on the control fd. */
