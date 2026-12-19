@@ -201,6 +201,69 @@ class Invocations(unittest.TestCase):
                             dict(status="cleanup_failed"), dict(status="transport_unknown"), dict(end=TICK-1)):
                     self.assertFalse(watch.resolved(dict(result, **bad)))
 
+    def timeout_then_candidate(self):
+        intent, base = fixture(TICK)
+        result = {k: base[k] for k in ("start", "ip", "incumbent", "mode", "executor", "source",
+                                        "task_id", "observer_version", "renewal", "cycle", "production_samples")}
+        result["task_reason"] = "test"
+        raw = (b"RETEST_RESERVED=83886080\nPRIVATE_OPENS=1 0 0\n"
+               b"leg=1 mode=isolated_fixed_incumbent transfer=rejected rc=28 http=200 "
+               b"bytes=8906443 file_bytes=8906443 elapsed=35.000867 tls_ready_s=1.805910 "
+               b"ttfb_s=2.425250 after_tls_s=0.619340 response_s=32.575617 response_MiBps=0.261\n"
+               b"INCUMBENT_FAILED=1\nPRIVATE_OPENS=2 0 0\n"
+               b"leg=2 mode=isolated_fixed_candidate transfer=complete rc=0 http=200 "
+               b"bytes=20971520 file_bytes=20971520 elapsed=15.102537 tls_ready_s=1.102612 "
+               b"ttfb_s=1.629865 after_tls_s=0.527253 response_s=13.472672 response_MiBps=1.484\n"
+               b"DRILL_RC=1\n")
+        ROT.record_response(result, raw, TICK+75)
+        return intent, result
+
+    def test_timeout_then_candidate_keeps_debit_and_clears_both_history_checks(self):
+        intent, result = self.timeout_then_candidate()
+        def invoke(*args, **kwargs):
+            ROT.inv.save(self.state/f"attempt-{TICK//1800}.json", intent)
+            ROT.inv.save(self.state/f"result-{TICK//1800}.json", result)
+            ROT.qualification.publish(self.state, intent, result)
+            watch.time.time.return_value = result["end"]
+            return result
+        ROT.run.side_effect = invoke
+        self.assertEqual(watch.run_once(self.home, PIN)["status"], "transfer_failed")
+        with self.assertRaises(ValueError):
+            watch.run_once(self.home, PIN)
+        ROT.run.side_effect = None
+        ROT.previous_runs.side_effect = REAL_HISTORY
+        watch.time.time.return_value = TICK+10800
+        with patch.object(watch, "resolved", return_value=False):
+            self.assertEqual(watch.run_once(self.home, PIN)["reason"], "prior_unresolved")
+        before = {p: p.read_bytes() for p in self.home.glob("*/*.json")}
+        watch.time.time.return_value = TICK+18000
+        with patch.object(ROT, "executor_digest", return_value=ENV["executor"]):
+            self.assertEqual(watch.run_once(self.home, PIN)["reason"], "no_due_candidate")
+        self.assertEqual(ROT.run.call_count, 2)
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        receipt = watch.load(self.state/f"qualification-v1-{TICK//1800}.json")
+        self.assertEqual((receipt["level"], receipt["reserved"], receipt["observed"], receipt["reason"]),
+                         ("NONE", 83886080, 29877963, "curl_timeout"))
+
+    def test_timeout_then_candidate_requires_consistent_terminal(self):
+        _, row = self.timeout_then_candidate()
+        self.assertTrue(watch.resolved(row))
+        first, second = row["transfer_phases"]
+        for change in (dict(drill_rc=90), dict(status="cleanup_failed"), dict(reservation_seen=False),
+                       dict(reserved_bytes=41943040), dict(renewal=True), dict(mode="calibration"),
+                       dict(observer_version=True), dict(production_samples=1), dict(samples=[]),
+                       dict(complete_legs=1), dict(failed_leg=True), dict(role="candidate"),
+                       dict(http=503), dict(curl_rc=0), dict(reason="curl_failed"), dict(seconds=34.0),
+                       dict(received=8906442), dict(file_bytes=0), dict(observed_bytes=29877962),
+                       dict(observed_legs=3), dict(private_opens=[]), dict(private_opens=[{}, {}]),
+                       dict(transfer_phases=[first]), dict(transfer_phases=[second, first]),
+                       dict(transfer_phases=[dict(first, received=0), second]),
+                       dict(transfer_phases=[first, dict(second, role="incumbent")]),
+                       dict(transfer_phases=[first, dict(second, transfer="rejected")]),
+                       dict(transfer_phases=[first, dict(second, received=1)])):
+            with self.subTest(change=change):
+                self.assertFalse(watch.resolved(dict(row, **change)))
+
     def counter_stop(self, count=3):
         intent, base = fixture(TICK)
         result = {k: base[k] for k in ("start", "ip", "incumbent", "mode", "executor", "source",

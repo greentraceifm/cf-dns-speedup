@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261220-001",
+  "reason": "Recognize a settled first-leg timeout followed by a complete but unsampled candidate transfer without unblocking unknown failures.",
+  "scope": ["Windows invocation journal", "history checks", "regression tests", "operations and tracker"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation_watch.py", "read-only dual history replay", "Windows discovery", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Pause the Windows invocation, restore the reader and tests at f77fb6e91325b30d6b780fdc6516a75c39867173 and the previous approved reference. Preserve all prior receipts and debits.",
+  "pending": "Require matching CI and independent cleanup checks before changing the Windows reference. No retry, executor change, qualification, DNS write or budget adjustment."
+}

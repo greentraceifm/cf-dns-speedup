@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261220-001：隔离初测首段现役 HTTP 200 部分接收后超时，执行器允许再测试候选。若第二段完整传输但未生成样本，`failed_leg=1` 与 `observed_legs=2` 可以同时成立。仅在 v1 意图、终态、资格回执一致，退出码 1、四段预扣、两段角色、计时、实收及私有观察匹配且样本数为零时，按已结束的 `transfer_failed/NONE` 处理。无法从第一段错误推断第二段未生成样本的原因。清理异常、回执缺失或矛盾仍停。保留原失败、预扣和后续被拦截的记录，不补跑。下个自然窗口另查清理和环境。回退先暂停任务，恢复上一版检查器与批准基线，不改历史。
+
 CFIP-20261219-039：`cfip_dispatch_evidence.py` 的 `timing` 独立于执行结果。调用与回执核对后，意图在第 0 至 59 秒为 `first_minute`；调用已到第 60 至 299 秒为 `late_start`；调用准点但意图跨过首分钟为 `late_intent`。仅这三类显示 `start_to_intent_s`，不能据此把耗时归给某次网络操作。后两类仍不算准点匹配。`no_start` 无调用也无回执，`start_only` 仅有启动，`no_intent` 有终态而无可核对意图，`orphan_intent` 仅有回执，`outside_call_window` 意图越窗，`unverified_timing` 缺少对应终态或需要复核。缺启动不等于调度器未触发。只读对账，无自动补跑。
 
 CFIP-20261219-037：`python -B tools/cfip_dispatch_evidence.py --joint-pin ENV_SHA256 --since FIRST_TICK --windows-power` 仅在本地按 Windows 实际计划时点读取两套预测。两份分别核对旧调度模块和严格组合模块摘要、执行器、环境、输入和预算。同输入却出现不同 Windows 选择时拒绝。区别 `version_drift`、`missing_projection`、`different_inputs` 和 `no_common_task`，保留各自未选原因。只有两套都选同一任务，才核对同一份调用、意图、终态及回执。时点和字节仅统计一次，分开报告候选与校准。没有预测不等于没有执行，没有调用不等于测速失败。不替换现有任务。

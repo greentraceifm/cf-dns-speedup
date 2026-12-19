@@ -77,38 +77,70 @@ def checked_outcome(state: Path, entry: dict, ended: int) -> dict:
     return result
 
 
-def isolated_counter_stop(result: dict) -> bool:
-    """A finished transfer can lack attribution. Never turn it into a sample."""
+def isolated_stop(result: dict, *, fallback: bool = False) -> bool:
+    """Check settled isolated failures only. Neither outcome establishes a sample."""
     fields = {
-        "byte_frames", "byte_issue", "complete_legs", "cycle", "drill_rc", "end", "executor",
+        "complete_legs", "cycle", "drill_rc", "end", "executor",
         "incumbent", "ip", "mode", "observed_bytes", "observed_legs", "observer_version",
         "private_opens", "production_samples", "reason", "renewal", "reservation_seen",
         "reserved_bytes", "response_sha256", "source", "start", "status", "task_id",
         "task_reason", "transfer_phases",
     }
+    fields |= ({"curl_rc", "failed_leg", "file_bytes", "http", "received", "role", "seconds"}
+               if fallback else {"byte_frames", "byte_issue"})
     context = {"isolated_multi_day", "minimum_gap", "pending", "production", "retained",
                "shadow_before", "target_gap"}
     if not fields <= result.keys() <= fields | context:
         return False
     count = result["observed_legs"]
     phases, opens = result["transfer_phases"], result["private_opens"]
-    if (result["reason"] != "calibration_byte_attribution" or result["byte_issue"] != "counter_read"
-            or result["source"] != "inventory" or result["task_reason"] != "test"
+    if (result["mode"] != "isolated" or result["source"] != "inventory" or result["task_reason"] != "test"
             or result["renewal"] is not False or type(result["observer_version"]) is not int
             or result["observer_version"] != 1 or type(result["production_samples"]) is not int
-            or result["production_samples"] != 0 or type(result["byte_frames"]) is not int
-            or not 2 <= result["byte_frames"] <= 99999 or count != result["complete_legs"]+1
-            or result["observed_bytes"] != count*20971520
+            or result["production_samples"] != 0
             or any(type(rows) is not list or len(rows) != count for rows in (phases, opens))):
         return False
+    if fallback:
+        # The executor may continue after leg 1 times out. The parser retains the
+        # first failure, even when leg 2 transferred a body but produced no sample.
+        if (count != 2 or result["complete_legs"] != 0 or result["reason"] != "curl_timeout"
+                or any(type(result[k]) is not int for k in ("failed_leg", "curl_rc", "http", "received", "file_bytes"))
+                or result["failed_leg"] != 1 or result["role"] != "incumbent"
+                or result["curl_rc"] != 28 or result["http"] != 200
+                or not 0 < result["received"] == result["file_bytes"] < 20971520
+                or result["observed_bytes"] != result["received"] + 20971520
+                or type(result["seconds"]) is not float or not 0 < result["seconds"] <= 36):
+            return False
+    elif (result["reason"] != "calibration_byte_attribution" or result["byte_issue"] != "counter_read"
+          or type(result["byte_frames"]) is not int or not 2 <= result["byte_frames"] <= 99999
+          or count != result["complete_legs"]+1 or result["observed_bytes"] != count*20971520):
+        return False
     for i, (phase, delta) in enumerate(zip(phases, opens)):
+        partial = fallback and i == 0
         if (type(phase) is not dict or type(phase.get("leg")) is not int or phase["leg"] != i+1
-                or phase.get("role") != rotation.ORDER[i] or phase.get("transfer") != "complete"
-                or type(phase.get("received")) is not int or phase["received"] != 20971520
+                or phase.get("role") != rotation.ORDER[i]
+                or phase.get("transfer") != ("rejected" if partial else "complete")
+                or type(phase.get("received")) is not int
+                or phase["received"] != (result["received"] if partial else 20971520)
                 or type(delta) is not dict or delta.keys() != {"active", "passive"}
                 or any(type(n) is not int or not 0 <= n < 10**10 for n in delta.values())):
             return False
+        if fallback and (not valid_phase(phase) or partial and phase["seconds"] != result["seconds"]):
+            return False
     return True
+
+
+def valid_phase(phase: dict) -> bool:
+    timing = {"seconds", "tls_ready_s", "ttfb_s", "after_tls_s", "response_s", "response_MiBps"}
+    if (phase.keys() != timing | {"leg", "role", "transfer", "received"}
+            or any(type(phase[k]) is not float for k in timing)):
+        return False
+    tls, first, elapsed = phase["tls_ready_s"], phase["ttfb_s"], phase["seconds"]
+    duration = phase["response_s"]
+    return (0 < tls <= first < elapsed <= 36 and duration > 0
+            and abs(first-tls-phase["after_tls_s"]) <= 1e-8
+            and abs(elapsed-first-duration) <= 1e-8
+            and abs(phase["received"]/1048576/duration-phase["response_MiBps"]) <= .000501)
 
 
 def resolved(result: dict) -> bool:
@@ -133,6 +165,8 @@ def resolved(result: dict) -> bool:
         return False
     if status == "transfer_failed":
         failed = result.get("failed_leg")
+        if failed == 1 and result["observed_legs"] > 1:
+            return isolated_stop(result, fallback=True)
         received = result.get("received")
         order = (rotation.CAL_ORDER if result.get("mode") == "calibration" else
                  rotation.ORDER[1:3] if result.get("renewal") else rotation.ORDER)
@@ -144,7 +178,7 @@ def resolved(result: dict) -> bool:
                 <= (failed-1)*20971520 + received)
     if status == "rejected" and result.get("mode") == "isolated":
         # rc=1 above is required: failed cleanup or unlock returns 90.
-        return isolated_counter_stop(result)
+        return isolated_stop(result)
     return (status == "rejected" and result.get("mode") == "calibration"
             and result.get("reason") in {"calibration_byte_attribution", "calibration_flow_identity"})
 
