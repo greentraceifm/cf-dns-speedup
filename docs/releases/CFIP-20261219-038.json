@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-038",
+  "reason": "A socket already opened while waiting for the first TLS flight must not be attributed to that flight.",
+  "scope": ["optional handshake diagnostic", "dependency pins", "socket regression tests", "path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "Windows discovery", "Linux strict regression", "no-payload preflight refusals"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the optional diagnostic, both pins, tests and dependency manifest together from ebcbfcc8bfbcfb08b03d2b1dc8808721828f98d0. No installed service changes.",
+  "pending": "No production attribution, egress proof or promotion. Early native dials are deliberately inconclusive."
+}

@@ -28,7 +28,8 @@ def flight(stream: BinaryIO, kind: bytes, data: bytes) -> None:
     stream.flush()
 
 
-def handshake(reader: BinaryIO, writer: BinaryIO) -> bool:
+def handshake(reader: BinaryIO, writer: BinaryIO) -> bool | None:
+    """None means VM36 declined to forward the first client flight."""
     client, incoming, outgoing = tls_client()
     try:
         client.do_handshake()
@@ -37,8 +38,10 @@ def handshake(reader: BinaryIO, writer: BinaryIO) -> bool:
     else:
         raise ValueError("initial state")
     total = 0
-    for _ in range(12):
+    for index in range(12):
         line = reader.readline(23000)
+        if index == 0 and line == b"PREHELLO_UNSTABLE\n":
+            return None
         if line == b"TLS_UNCONFIRMED\n":
             return False
         if not line.endswith(b"\n"):
@@ -76,7 +79,10 @@ def observe(reader: BinaryIO, writer: BinaryIO) -> bytes:
             raise ValueError("unexpected start")
         return first
     try:
-        if not handshake(reader, writer):
+        completed = handshake(reader, writer)
+        if completed is None:
+            return b"PREHELLO_UNSTABLE\n"
+        if not completed:
             return b"TLS_UNCONFIRMED\n"
     except (ValueError, ssl.SSLError):
         writer.write(b"STOP\n")

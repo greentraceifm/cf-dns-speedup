@@ -16,10 +16,10 @@ ACCOUNTING = FILTER.with_name("cfip-path-accounting-v1.awk")
 DIAG = FILTER.with_name("cfip-diag-v2.c")
 SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
-SOCKET_AUDIT_SHA = "328cd443d25967ff1395697d9b011c1a19ec9d68baced922c4a11e288bee7bc2"
+SOCKET_AUDIT_SHA = "afff30affd939352d5c4663c0c100286c33289fabcb00f4dd5f269b2e6bfbafe"
 COUNTER = FILTER.with_name("cfip-counter-v2.sh")
 COUNTER_SHA = "717b606bed563af2149db52677e763787aab5033f88d972849a3ba555eb07bea"
-TLS_CHECK_SHA = "d61bbf8ba0fa712d8cb470394cbab81491e771e7ad03e0ee36081c5dd4c0699b"
+TLS_CHECK_SHA = "104a35bef5b26e1b7072ef7bae4a79e0047926e781880c0cb612250750e85f9f"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
 EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
@@ -320,7 +320,7 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
                     b"OUTBOUND_HANDSHAKE_CHANGED\n",
                     b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n") if observed else
                    (*not_staged, b"TLS_UNCONFIRMED\n", b"INCONCLUSIVE\n", b"PRECONNECT_UNSTABLE\n",
-                    b"CONNECT_UNCONFIRMED\n"))
+                    b"CONNECT_UNCONFIRMED\n", b"PREHELLO_UNSTABLE\n"))
         if status not in allowed:
             raise ValueError("TLS receipt")
         return dict(status=status.decode("ascii").strip(), artifact_sha256=DIAG_ARTIFACT,

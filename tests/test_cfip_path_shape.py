@@ -279,7 +279,7 @@ class PathShape(unittest.TestCase):
                                  *((True, b"OUTBOUND_EARLY_" + reason) for reason in (
                                      b"TRANSITION", b"IDENTITY_REUSED", b"BASELINE_LOST", b"OTHER_ADDED",
                                      b"NO_NEW_EDGE", b"UNREADABLE", b"SOCKET_UNCONFIRMED")),
-                                 (True, b"OUTBOUND_HANDSHAKE_CHANGED"),
+                                 (True, b"OUTBOUND_HANDSHAKE_CHANGED"), (False, b"PREHELLO_UNSTABLE"),
                                  *((True, name.encode("ascii")) for name in DELTA_ERRORS),
                                  (True, b"OUTBOUND_DELTA_AMBIGUOUS"), (False, b"TLS_UNCONFIRMED"),
                                  (True, b"OUTBOUND_TUPLE_UNCONFIRMED"), (False, b"TLS_CODEC_UNAVAILABLE"),
@@ -308,7 +308,7 @@ class PathShape(unittest.TestCase):
                 self.assertIn(shape.rotation.inv.digest(payload), reader.call_args.args[0])
             for raw in (b"LOCAL_TLS_DELTA_OBSERVED\n", b"TLS_CLIENT_VERIFIED TLS_UNCONFIRMED\n",
                         *((name+"\n").encode("ascii") for name in DELTA_ERRORS),
-                        b"TLS_CLIENT_VERIFIED OUTBOUND_UNKNOWN\n",
+                        b"TLS_CLIENT_VERIFIED OUTBOUND_UNKNOWN\n", b"TLS_CLIENT_VERIFIED PREHELLO_UNSTABLE\n",
                         b"TLS_CLIENT_VERIFIED TLS_CODEC_UNAVAILABLE\n",
                         b"TLS_HANDSHAKE_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n",
                         b"LOCAL_CONNECT_DELTA_OBSERVED\n", b"TLS_UNCONFIRMED\nextra\n"):
@@ -531,10 +531,14 @@ class SocketAudit(unittest.TestCase):
             code += r"""
 identity() { echo fixed; }
 edge=020200C0:01BB
-open_counts() { if [[ -z ${final:-} ]]; then echo '10 12'; else echo "$counts"; fi; }
+open_counts() {
+    if [[ -n ${final:-} ]]; then echo "$counts"
+    elif [[ $trial == fleeting && -n ${line:-} ]]; then echo '11 12'
+    else echo '10 12'; fi
+}
 owned_tcp() {
     echo '3 7 010200C0:1111 020200C0:01BB 01'
-    if [[ -n ${baseline:-} && $trial != absent ]]; then
+    if [[ -n ${baseline:-} && $trial != absent && ($trial == premature || -n ${n:-} || -n $early_sample) ]]; then
         if [[ $trial == changed && -n $early_sample ]]; then
             echo '5 9 010200C0:3333 020200C0:01BB 01'
         else
@@ -553,6 +557,8 @@ check_ingress || rc=$?
 socket_receipt "$mode" "$rc"
 """
             for case, expected in (("ok", b"TLS_CLIENT_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n"),
+                                   ("premature", b"PREHELLO_UNSTABLE\n"),
+                                   ("fleeting", b"PREHELLO_UNSTABLE\n"),
                                    ("extra", b"TLS_CLIENT_VERIFIED OPEN_COUNT_AMBIGUOUS\n"),
                                    ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_NO_NEW_EDGE\n"),
                                    ("conflict", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_CONFLICT\n"),
@@ -578,7 +584,9 @@ socket_receipt "$mode" "$rc"
                         req = b"\x05\x01\x00\x03\x1egreentrace-speedtest.pages.dev\x01\xbb"
                         self.assertEqual(receive_exact(peer, len(req)), req)
                         peer.sendall(bytes.fromhex("05 00 00 01 7f 00 00 01 04 2e"))
-                        if case == "truncated":
+                        if case in ("premature", "fleeting"):
+                            self.assertEqual(peer.recv(1), b"")
+                        elif case == "truncated":
                             header = receive_exact(peer, 5)
                             self.assertEqual(header[0], 22)
                             size = int.from_bytes(header[3:], "big")
@@ -723,6 +731,27 @@ run_socket_audit """ + shape.DIAG_ARTIFACT + " a b c d tls")
             self.assertNotEqual(check(previous+"\n"+other).returncode, 0)
         for bad in (previous, new, "", previous+"\n"+previous+"\n"+new):
             self.assertNotEqual(check(bad).returncode, 0)
+
+    def test_prehello_rejects_unrelated_dials_and_read_errors(self):
+        result = self.shell(r"""
+first='3 7 010200C0:1111 020200C0:01BB 01'
+second='4 8 010200C0:2222 020200C0:01BB 01'
+baseline="$first"$'\n'"$second"
+start='1 2' counts='1 2' failure=0
+owned_tcp() { printf '%s\n' "$fixture_rows"; return "$failure"; }
+open_counts() { echo "$counts"; }
+fixture_rows="$second"$'\n'"$first"
+before_hello || exit 1
+for counts in '1 3' '2 2' ''; do before_hello && exit 1; done
+counts=$start failure=20
+before_hello && exit 1
+failure=0
+for fixture_rows in "$first" "$first"$'\n'"$first" "$baseline"$'\n'"$second" "${baseline/4 8/4 9}"; do
+    before_hello && exit 1
+done
+exit 0
+""")
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
 
     def test_early_socket_continuity(self):
         result = self.shell(r"""

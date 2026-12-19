@@ -340,11 +340,27 @@ tls_codec_check() {
     tls_flight "$data" 1 >/dev/null && (( tls_sent == 2048 ))
 }
 
+# Reject even a single pre-existing dial or a short-lived open while waiting
+# for the maintenance client. The original pre-CONNECT baseline stays in force.
+before_hello() {
+    local rows count
+    rows=$(owned_tcp) || return 1
+    printf '%s\nNEXT\n%s\n' "$baseline" "$rows" | awk '
+        $0=="NEXT"{phase++;next}
+        NF!=5 {bad=1;next}
+        !phase {if(old[$0]++)bad=1;left++;next}
+        {if(--old[$0]!=0)bad=1;left--}
+        END{exit (bad || phase!=1 || left!=0)}' || return 1
+    count=$(open_counts) && [[ $count == "$start" ]]
+}
+
 tls_handshake() {
     local tls_sent=40 tls_received=12 header kind major minor hi lo len data line n
     printf 'TLS_READY\n'
     IFS= read -r -t 3 -n 2800 line <&3 || return 1
-    [[ $line == 'HELLO '* ]] && tls_flight "${line#HELLO }" "$client" || return 1
+    [[ $line == 'HELLO '* ]] || return 1
+    before_hello || return 39
+    tls_flight "${line#HELLO }" "$client" || return 1
     for ((n=0; n<12; n++)); do
         header=$(timeout 4 dd bs=1 count=5 <&"$client" 2>/dev/null | hexdump -v -e '1/1 "%u "') || return 1
         read -r kind major minor hi lo <<<"$header"
@@ -372,7 +388,7 @@ tls_handshake() {
 
 check_connect() {
     local start a p baseline selected final answer finish
-    local early_rc=30 early_edge='' early_sample=''
+    local early_rc=30 early_edge='' early_sample='' tls_rc=0
     start=$(open_counts) || return 10
     read -r a p <<<"$start"
     baseline=$(owned_tcp) || return 10
@@ -382,10 +398,12 @@ check_connect() {
     answer=$(timeout 2 dd bs=1 count=10 <&"$client" 2>/dev/null | base64) || return 11
     # Exactly ten bytes with the IPv4 success prefix 05 00 00 01.
     [[ $answer =~ ^BQAAA[Q-Za-f][A-Za-z0-9+/]{8}==$ ]] || return 11
-    sleep 1 || return 11
+    if [[ $mode == connect ]]; then sleep 1 || return 11; fi
     ingress_frame 40 12 || return 11
     if [[ $mode == tls ]]; then
-        tls_handshake || return 15
+        tls_handshake || tls_rc=$?
+        if (( tls_rc == 39 )); then return 39; fi
+        (( tls_rc == 0 )) || return 15
         (( early_rc == 0 )) || return "$early_rc"
     fi
     selected=$(edge_snapshot "$baseline" post) || return $?
@@ -572,6 +590,7 @@ socket_receipt() {
         36) echo OUTBOUND_EARLY_NO_NEW_EDGE ;;
         37) echo OUTBOUND_EARLY_UNREADABLE ;;
         38) echo OUTBOUND_EARLY_SOCKET_UNCONFIRMED ;;
+        39) echo PREHELLO_UNSTABLE ;;
         40) echo LOCAL_COUNTER_TIMEOUT ;;
         41) echo LOCAL_COUNTER_READ_FAILED ;;
         42) echo LOCAL_COUNTER_MISSING ;;
