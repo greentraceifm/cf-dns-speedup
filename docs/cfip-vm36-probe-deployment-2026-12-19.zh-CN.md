@@ -13,6 +13,7 @@
 - 临时探测端口：`127.0.0.1:19080`。
 - 固定执行目录：`/opt/cfip-vm36-probe-v1`。
 - 固定入口：`/usr/local/sbin/cfip-vm36-paired-probe-v1`。
+- 固定入口显式绑定上述版本目录，不根据 `/usr/local/sbin` 的父目录推导代码位置。
 - 运行模式：按需执行，不安装 systemd 或 init 服务，不加入定时任务。
 
 ## 保护条件

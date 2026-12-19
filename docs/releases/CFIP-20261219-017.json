@@ -1,0 +1,13 @@
+{
+  "id": "CFIP-20261219-017",
+  "reason": "Bind the installed VM36 paired-probe entry to its fixed version directory so the /usr/local/sbin launcher executes the deployed files.",
+  "scope": ["vm36", "shadow probe", "release packaging", "documentation"],
+  "risk": "low",
+  "tests": ["bash -n tools/vm36-paired-probe-entry.sh", "tests/test-vm36-paired-probe.sh", "Linux strict CI", "installed-path smoke test"],
+  "deploy": ["vm36"],
+  "artifacts": {
+    "vm36": "b1a626609402fe246a22af323ed40083cc9c98ba5a6c3360f7b9707f3824200f"
+  },
+  "rollback": "Restore only the VM36 paired-probe entry from the deployment backup. Do not alter PassWall, Xray, DNS or qualification data.",
+  "pending": "CI, deployment receipt, post-deploy readback, isolation rehearsal and the first complete real pairing remain pending."
+}
