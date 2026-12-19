@@ -307,6 +307,22 @@ class PathShape(unittest.TestCase):
                     self.assertEqual(result["socket_capability"]["status"], "INGRESS_LOCK_UNAVAILABLE")
                     self.assertEqual(reader.call_count, 4)
 
+    def test_window_boundaries_and_redacted_errors(self):
+        tick = NOW // 86400 * 86400 + 2 * 3600 + 40 * 60  # 10:40 Beijing
+        for offset in (-121, 650):
+            self.mocks["time"].return_value = tick + offset
+            shape.check_window()
+        for offset in (-120, 0, 299, 649):
+            self.mocks["time"].return_value = tick + offset
+            with self.assertRaises(ValueError) as err:
+                shape.check_window()
+            self.assertEqual(shape.blocked_reason(err.exception), "protected_window")
+        self.mocks["_read_bytes"].assert_not_called()
+        for error in (ValueError("private remote output"), OSError("environment"), KeyError("executor")):
+            self.assertEqual(shape.blocked_reason(error), "unconfirmed")
+        for detail, code in (("environment", "environment_mismatch"), ("unstable snapshot", "unstable_snapshot")):
+            self.assertEqual(shape.blocked_reason(ValueError(detail)), code)
+
     def test_alignment_rechecks_window_and_snapshot_age_before_staging(self):
         reader = self.mocks["_read_bytes"]
         with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(b"test")):
@@ -315,8 +331,10 @@ class PathShape(unittest.TestCase):
                 reader.side_effect = [b"SAME\n"+reply(FLAGS), b"test", b"READY\n"]
                 self.mocks["time"].side_effect = [NOW+12, end]
                 with patch.object(shape.rotation.schedule, "protected_time", side_effect=lambda t: t >= NOW+192), \
-                        self.assertRaisesRegex(ValueError, "protected window"):
+                        self.assertRaisesRegex(ValueError, "protected window") as err:
                     shape.audit(PIN, observe_tls=True, align_health=True)
+                self.assertEqual(shape.blocked_reason(err.exception),
+                                 "protected_window" if end == NOW+72 else "stale_snapshot")
                 self.assertEqual(reader.call_count, 3)
 
     def test_program_drift_stops_before_transfer(self):

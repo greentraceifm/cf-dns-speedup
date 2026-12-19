@@ -346,11 +346,32 @@ def socket_capability(active: str, current: dict, image: bytes, *, local_tuple: 
                 request_binding_verified=False, egress_verified=False, production_samples=0)
 
 
-def check_window(stamp: int) -> None:
+def check_window(stamp: int | None = None) -> None:
     now = int(time.time())
-    if (not stamp <= now <= stamp+120 or any(rotation.schedule.protected_time(t)
-            or rotation.schedule.windows_task(t) for t in range(now-350, now+121))):
+    if stamp is not None and not stamp <= now <= stamp+120:
+        raise ValueError("protected window: stale snapshot")
+    if any(rotation.schedule.protected_time(t) or rotation.schedule.windows_task(t)
+           for t in range(now-rotation.schedule.FINISH, now+121)):
         raise ValueError("protected window")
+
+
+def blocked_reason(error: Exception) -> str:
+    # Never propagate arbitrary exception text from a host or a configuration.
+    codes = {
+        "protected window": "protected_window",
+        "protected window: stale snapshot": "stale_snapshot",
+        "unstable snapshot": "unstable_snapshot",
+        "executor": "executor_mismatch",
+        "environment": "environment_mismatch",
+        "diagnostic source": "diagnostic_source_mismatch",
+        "diagnostic artifact": "diagnostic_artifact_mismatch",
+        "unreviewed diagnostic program": "diagnostic_program_mismatch",
+        "health phase receipt": "invalid_health_receipt",
+        "TLS receipt": "invalid_tls_receipt",
+    }
+    if type(error) is ValueError and len(error.args) == 1 and isinstance(error.args[0], str):
+        return codes.get(error.args[0], "unconfirmed")
+    return "unconfirmed"
 
 
 def align_health_frame() -> bool:
@@ -433,10 +454,13 @@ if __name__ == "__main__":
                         help="Wait for at most one healthy frame before a single TLS lock attempt")
     args = parser.parse_args()
     try:
+        if any((args.observe_socket, args.observe_local_tuple, args.observe_ingress,
+                args.observe_connect, args.observe_tls)):
+            check_window()
         result = audit(args.environment_pin, receiver=args.receiver, observe_shared=args.observe_shared,
                        observe_accounting=args.observe_accounting, observe_socket=args.observe_socket,
                        observe_local_tuple=args.observe_local_tuple, observe_ingress=args.observe_ingress,
                        observe_connect=args.observe_connect, observe_tls=args.observe_tls, align_health=args.align_health)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
-        raise SystemExit("CFIP_PATH_SHAPE=BLOCKED invalid, unreviewed or unstable snapshot") from None
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
+        raise SystemExit(f"CFIP_PATH_SHAPE=BLOCKED reason={blocked_reason(exc)}") from None
     print(json.dumps(result, sort_keys=True))

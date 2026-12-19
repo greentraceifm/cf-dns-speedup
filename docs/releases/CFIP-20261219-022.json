@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-022",
+  "reason": "Distinguish protected rotation slots, stale snapshots and diagnostic pin errors without exposing remote output.",
+  "scope": ["on-demand VM36 path audit", "diagnostic tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "protected window boundaries", "redaction", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Use b875024a1c778304fa43c61f205022ef61288ee6 for local diagnostics only. No service or scheduled task changes.",
+  "pending": "No retroactive classification of prior failures. Independent live request and egress evidence remain outstanding."
+}
