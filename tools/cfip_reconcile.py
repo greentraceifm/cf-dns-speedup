@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+import cfip_probe_receipt as probe
+
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "1c9842a396b3a8539ee17cdc2c5b6acbf22a5a38"
 TARGETS = ("sidecar", "vm36")
@@ -73,7 +75,21 @@ def registration(sha: str) -> dict:
                 beijing=utc.astimezone(timezone(timedelta(hours=8))).isoformat(), record=record)
 
 
-def compare(entry: dict, receipts: dict) -> dict:
+def corrections(entries: list[dict]) -> dict:
+    seen = {}
+    amendments = {}
+    for entry in entries:
+        if "correction" in entry["record"]:
+            source = entry["record"]["correction"]["sha"]
+            if source not in seen or source in amendments:
+                raise ValueError("unknown or duplicate correction")
+            git("merge-base", "--is-ancestor", source, entry["sha"])
+            amendments[source] = probe.correction(seen[source], entry)
+        seen[entry["sha"]] = entry
+    return amendments
+
+
+def compare(entry: dict, receipts: dict, amendment: dict | None = None) -> dict:
     """A missing readback is never evidence of success."""
     digest = hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     states = {}
@@ -90,6 +106,11 @@ def compare(entry: dict, receipts: dict) -> dict:
             states[name] = "DRIFT"
         elif name in TARGETS:
             expected = entry["record"]["artifacts"][name]
+            if amendment and name == amendment["target"]:
+                expected = amendment["corrected"]
+                if item.get("correction_sha") != amendment["by"]:
+                    states[name] = "DRIFT"
+                    continue
             if not re.fullmatch("[a-f0-9]{64}", expected) or item.get("installed") != expected:
                 states[name] = "DRIFT"
             else:
@@ -106,23 +127,41 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--registration-only", action="store_true")
     mode.add_argument("--github", action="store_true")
+    mode.add_argument("--vm36-probe", metavar="COMMIT", help="read-only installed package check")
     parser.add_argument("--receipts", type=Path)
     args = parser.parse_args()
     git("merge-base", "--is-ancestor", BASE, "HEAD")
     commits = git("rev-list", "--reverse", "--no-merges", BASE + "..HEAD").splitlines()
     if not commits:
         raise ValueError("empty range")
+    if args.vm36_probe:
+        if args.vm36_probe not in commits:
+            raise ValueError("unregistered commit")
+        source = registration(args.vm36_probe)
+        expected = source["record"]["artifacts"]["vm36"]
+        digest, _ = probe.package(source["sha"])
+        amendment = None
+        if digest != expected:
+            entries = [registration(sha) for sha in commits[commits.index(source["sha"]):]]
+            amendment = corrections(entries)[source["sha"]]
+        result = probe.readback(source["sha"])
+        print(json.dumps(dict(result, original=expected, effective=digest, correction=amendment)))
+        return int(result["state"] != "MATCH")
     receipts = json.loads(args.receipts.read_text("utf8")) if args.receipts else {}
     failed = False
-    for sha in commits:
-        entry = registration(sha)
+    entries = [registration(sha) for sha in commits]
+    amendments = corrections(entries)
+    for entry in entries:
+        sha = entry["sha"]
         if not args.registration_only:
-            result = compare(entry, receipts.get(sha, {}))
+            result = compare(entry, receipts.get(sha, {}), amendments.get(sha))
             if args.github:
                 result["remote"] = github_status(entry)
                 result["states"]["github"] = result["remote"]["state"]
             failed |= bool(set(result["states"].values()) - {"MATCH", "NOT_APPLICABLE"})
             entry.update(result)
+        if sha in amendments:
+            entry["artifact_correction"] = amendments[sha]
         print(json.dumps(entry, sort_keys=True))
     return int(failed)
 

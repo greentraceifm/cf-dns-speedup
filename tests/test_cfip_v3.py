@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -87,6 +88,47 @@ class V3(unittest.TestCase):
     def test_router_dependencies(self):
         script = (ROOT / "tools/vm36-doctor.sh").read_text("utf8")
         self.assertIn("for tool in " + " ".join(doctor.SPEC["profiles"]["vm36"]) + "; do", script)
+
+    def test_package_layout(self):
+        sha = "90daf4fb1b906c70c4e12c713f123bf07a0758ae"
+        digest, installed = audit.probe.package(sha)
+        self.assertEqual(digest, "6f94dd6d1dd55bc47cf499c3860173e53c8379bfb2782c4806e0b9b09c799288")
+        data = {"manifest.sha256": digest, **installed}
+        rows = [f"{value}  {name}\n".encode() for name, value in data.items()]
+        raw = b"".join(rows)
+        self.assertEqual(audit.probe.verify(sha, raw)["state"], "MATCH")
+        with patch.object(audit.probe, "package", return_value=(digest, installed)):
+            for row in rows:
+                for bad in (raw.replace(row, b""), raw.replace(row, b"0"*64 + row[64:])):
+                    self.assertEqual(audit.probe.verify(sha, bad)["state"], "DRIFT")
+            for bad in (raw + rows[0], raw.replace(audit.probe.ENTRY.encode(), b"vm36-paired-probe-entry.sh"),
+                        raw.replace(b"manifest.sha256", b"../manifest.sha256")):
+                with self.assertRaises(ValueError):
+                    audit.probe.verify(sha, bad)
+
+    @patch.object(audit, "git")
+    def test_correction(self, git):
+        def load(number):
+            return json.loads((ROOT / f"docs/releases/CFIP-20261219-{number}.json").read_text("utf8"))
+        original, change = load("018"), load("019")
+        fields = change["correction"]
+        sha = fields["sha"]
+        source = dict(id=original["id"], sha=sha, record=original)
+        update = dict(id=change["id"], sha="d"*40, record=change)
+        correction = audit.corrections([source, update])[sha]
+        git.assert_called_once_with("merge-base", "--is-ancestor", sha, update["sha"])
+        item = dict(id=source["id"], sha=sha, digest=audit.compare(source, {})["digest"],
+                    installed=fields["corrected"], verified=True)
+        self.assertEqual(audit.compare(source, {"vm36": item}, correction)["states"]["vm36"], "DRIFT")
+        item["correction_sha"] = update["sha"]
+        self.assertEqual(audit.compare(source, {"vm36": item}, correction)["states"]["vm36"], "MATCH")
+        self.assertEqual(audit.compare(source, {"vm36": item})["states"]["vm36"], "DRIFT")
+        with patch.object(audit.probe, "package", return_value=(fields["corrected"], {})):
+            for key in fields:
+                with self.subTest(key=key), patch.dict(fields, {key: "wrong"}), self.assertRaises(ValueError):
+                    audit.corrections([source, update])
+            with self.assertRaises(ValueError):
+                audit.corrections([source, update, update])
 
     def test_restore_only(self):
         with self.assertRaises(ValueError):
