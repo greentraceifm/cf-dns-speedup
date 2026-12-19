@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-040",
+  "reason": "038 Linux runs 50463321932 and 50463326248 rejected CONNECT before the TLS control. Allow one bounded recheck of lagging acknowledgements after exact payload receipt.",
+  "scope": ["optional handshake diagnostic", "dependency pins", "socket regression tests", "path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "Windows discovery", "Linux strict regression", "exact counter and identity checks"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Disable optional diagnostics or restore the full diagnostic set and dependency pins from ebcbfcc8bfbcfb08b03d2b1dc8808721828f98d0. Do not use the failed 038 snapshot.",
+  "pending": "Only local diagnostic timing. No HTTP payload, production sample, DNS write, or scheduler change."
+}

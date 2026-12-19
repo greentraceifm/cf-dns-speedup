@@ -732,6 +732,38 @@ run_socket_audit """ + shape.DIAG_ARTIFACT + " a b c d tls")
         for bad in (previous, new, "", previous+"\n"+previous+"\n"+new):
             self.assertNotEqual(check(bad).returncode, 0)
 
+    def test_only_delayed_connect_acks_can_settle_once(self):
+        result = self.shell(r"""
+client_pid=123 client=9 caller=7 inode=8 work=fixed artifact=fixed sport=39000
+still_owned() { return 0; }
+check_file() { return 0; }
+readlink() { echo 'socket:[7]'; }
+timeout() {
+    if [[ $4 == 39000 ]]; then echo "$outgoing"; else echo "$incoming"; fi
+}
+sleep() { waits=$((waits+1)); outgoing=$after_local incoming=$after_peer; }
+run() {
+    local local_acks=1 server_acks=0 initial_local='7 20 4 2' initial_server='8 21 2 3'
+    local outgoing=$1 incoming=$2 after_local=${3:-'7 20 41 12'} after_peer=${4:-'8 21 12 40'}
+    local rc=0 waits=0
+    connect_frame || rc=$?
+    echo "$rc $waits"
+}
+run '7 20 41 12' '8 21 12 40'
+run '7 20 41 12' '8 21 2 40'
+run '7 20 4 12' '8 21 12 40'
+run '7 20 41 12' '8 21 2 40' '7 20 41 12' '8 21 2 40'
+run '7 20 4 12' '8 21 12 40' '7 22 41 12'
+run '7 20 4 11' '8 21 12 40'
+run '7 20 42 12' '8 21 12 40'
+run '7 20 41 12' '8 21 12 39'
+run '7 20 41 12' '8 22 2 40'
+run '7 20 41 12' '8 21 1 40'
+run '' '8 21 2 40'
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["0 0", "0 1", "0 1", "1 1", "1 1"] + ["1 0"]*6)
+
     def test_prehello_rejects_unrelated_dials_and_read_errors(self):
         result = self.shell(r"""
 first='3 7 010200C0:1111 020200C0:01BB 01'

@@ -16,7 +16,7 @@
     "tls_only": ["connect_only", "hexdump", "wc", "tr", "date +%s", "current VM36 health sample", "OpenClaw Python 3.10+ with SSL MemoryBIO, TLS 1.3, ALPN and Ubuntu CA bundle"],
     "counter_only": ["ingress_only", "current VM36 health sample", "date +%s", "cat", "nf_conntrack loopback accounting", "timeout status 124"],
     "counter_sha256": "717b606bed563af2149db52677e763787aab5033f88d972849a3ba555eb07bea",
-    "shell_sha256": "afff30affd939352d5c4663c0c100286c33289fabcb00f4dd5f269b2e6bfbafe",
+    "shell_sha256": "e3198894864875265c5728198f369f462684c4cd0f9e110e123949f97c8b6c40",
     "tls_client_sha256": "104a35bef5b26e1b7072ef7bae4a79e0047926e781880c0cb612250750e85f9f",
     "requires": ["bash", "base64", "gunzip", "sha256sum", "chmod", "mktemp", "rm", "rmdir", "readlink", "awk", "timeout", "jq", "pidof", "inet_diag", "tcp_diag"],
     "source_sha256": "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb",

@@ -184,14 +184,30 @@ ingress_frame() {
         (( sent <= 1 && returned <= 1 && got == 0 && read_count == 0 )) || return 1
         initial_local=$local_row initial_server=$accepted_row
         local_acks=$sent server_acks=$returned
-    elif [[ ${3:-} == tls ]]; then
+        return 0
+    fi
+    initial_local=$local_row initial_server=$accepted_row
+    if [[ ${3:-} == tls ]]; then
         # Queued bytes can be tickets or alerts. Never infer peer acceptance.
         (( sent == local_acks + request_bytes && read_count == request_bytes &&
            returned == server_acks + got && got >= response_bytes && got <= 65536 ))
+    elif [[ ${3:-} == connect_ack ]]; then
+        # Both payloads must be complete. Only a lagging TCP ACK may settle.
+        (( got == response_bytes && read_count == request_bytes &&
+           sent <= local_acks + request_bytes && returned <= server_acks + response_bytes )) || return 1
+        (( sent == local_acks + request_bytes && returned == server_acks + response_bytes )) || return 44
     else
         (( sent == local_acks + request_bytes && got == response_bytes &&
            returned == server_acks + response_bytes && read_count == request_bytes ))
     fi
+}
+
+connect_frame() {
+    local rc=0
+    ingress_frame 40 12 connect_ack || rc=$?
+    if (( rc != 44 )); then return "$rc"; fi
+    sleep 1 || return 1
+    ingress_frame 40 12
 }
 
 open_counts() {
@@ -398,8 +414,12 @@ check_connect() {
     answer=$(timeout 2 dd bs=1 count=10 <&"$client" 2>/dev/null | base64) || return 11
     # Exactly ten bytes with the IPv4 success prefix 05 00 00 01.
     [[ $answer =~ ^BQAAA[Q-Za-f][A-Za-z0-9+/]{8}==$ ]] || return 11
-    if [[ $mode == connect ]]; then sleep 1 || return 11; fi
-    ingress_frame 40 12 || return 11
+    if [[ $mode == connect ]]; then
+        sleep 1 || return 11
+        ingress_frame 40 12 || return 11
+    else
+        connect_frame || return 11
+    fi
     if [[ $mode == tls ]]; then
         tls_handshake || tls_rc=$?
         if (( tls_rc == 39 )); then return 39; fi
