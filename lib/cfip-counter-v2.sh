@@ -16,6 +16,11 @@ cfip_counter_rows() {
       for(i=1;i<=4;i++) if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]+0>255)return 0
       return 1
     }
+    # Native loopback IPv4/TCP, no retransmission allowance for payload.
+    function greeting(p,b,payload,minpkts,    headers) {
+      headers=b-payload
+      return p>=minpkts && p<=12 && headers>=40*p && headers<=80*p && headers%4==0
+    }
     BEGIN {
       # The only non-HTTPS case is the local, greeting-only diagnostic.
       service=(host=="127.0.0.1" && edge=="127.0.0.1" ? 1070 : 443)
@@ -36,15 +41,26 @@ cfip_counter_rows() {
       if(NF<18)issue[pass]="incomplete"
       else if($13!="src=" edge || $14!="dst=" host || $15!="sport=" service ||
               $16!="dport=" port)issue[pass]="reverse"
-      else if($11!~/^packets=[0-9]+$/ || $12!~/^bytes=[0-9]+$/ ||
-              $17!~/^packets=[0-9]+$/ || $18!~/^bytes=[1-9][0-9]*$/)issue[pass]="format"
-      else if(length($18)>14 || substr($18,7)+0>26214400)issue[pass]="range"
+      else if($11!~/^packets=[1-9][0-9]*$/ || $12!~/^bytes=[1-9][0-9]*$/ ||
+              $17!~/^packets=[1-9][0-9]*$/ || $18!~/^bytes=[1-9][0-9]*$/)issue[pass]="format"
+      else if(length($18)>14 || substr($18,7)+0>26214400 || length($12)>14 ||
+              substr($12,7)+0>26214400 || length($11)>15 || length($17)>15)issue[pass]="range"
       else if(state[pass]=="other")issue[pass]="state"
       else {
-        for(i=19;i<=NF;i++)
+        assured=0
+        for(i=19;i<=NF;i++){
+          if($i=="[ASSURED]")assured++
           if(($i~/^zone=/ && $i!="zone=0") || $i~/^(bytes|packets|src|dst|sport|dport)=/)
             issue[pass]="ambiguous"
+          if($i~/^\[(HW_)?OFFLOAD\]$/ || $i=="[UNREPLIED]")issue[pass]="untracked"
+        }
+        if(assured!=1)issue[pass]="unconfirmed"
+        txp[pass]=substr($11,9)+0
+        tx[pass]=substr($12,7)+0
+        rxp[pass]=substr($17,9)+0
         value[pass]=substr($18,7)+0
+        if(service==1070 && (phase!="live" || !greeting(txp[pass],tx[pass],3,3) ||
+          !greeting(rxp[pass],value[pass],2,2)))issue[pass]="greeting"
         if(value[pass]<floor+0)issue[pass]="regression"
       }
     }
@@ -58,7 +74,7 @@ cfip_counter_rows() {
       status="rejected"
       if(issue[1]=="ok" && issue[2]=="ok"){
         if(state[1]=="closing" && state[2]=="established")issue[2]="reopened"
-        else if(value[2]<value[1])issue[2]="regression"
+        else if(value[2]<value[1] || tx[2]<tx[1] || txp[2]<txp[1] || rxp[2]<rxp[1])issue[2]="regression"
         else if(phase=="live" && state[2]=="closing")issue[2]="closing_live"
         else if(phase=="final" && value[2]<20971520)issue[2]="short"
         else status="observed"

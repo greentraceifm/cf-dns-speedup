@@ -206,10 +206,12 @@ class PathShape(unittest.TestCase):
             for raw in (b"LOCAL_COUNTER_OBSERVED\n", b"LOCAL_COUNTER_MISSING\n", b"INCONCLUSIVE\n",
                         b"INGRESS_LOCK_UNAVAILABLE\n", b"HEALTH_WINDOW_UNAVAILABLE\n",
                         b"LOCAL_COUNTER_TIMEOUT\n", b"LOCAL_COUNTER_REJECTED\n", b"LOCAL_COUNTER_READ_FAILED\n"):
-                reader.side_effect = [b"SAME\n"+reply(FLAGS), image, b"READY\n", raw]
+                reader.side_effect = [b"CLEAN\n", b"CLEAN\n", b"SAME\n"+reply(FLAGS), image, b"READY\n", raw,
+                                      b"CLEAN\n", b"CLEAN\n"]
                 report = shape.audit(PIN, observe_counter=True, align_health=True)
                 check = report["socket_capability"]
-                self.assertIn(b"cfip_counter_rows()", reader.call_args.kwargs["payload"])
+                self.assertEqual(report["resource_recheck"], "clean")
+                self.assertIn(b"cfip_counter_rows()", reader.call_args_list[-3].kwargs["payload"])
                 self.assertEqual(check["loopback_live_verified"], raw == b"LOCAL_COUNTER_OBSERVED\n")
                 self.assertEqual(check["cleanup_verified"], b"UNAVAILABLE" not in raw)
                 self.assertFalse(check["final_verified"] or check["request_binding_verified"] or
@@ -222,6 +224,21 @@ class PathShape(unittest.TestCase):
                 shape.socket_capability(SLOTS["auto"], CURRENT, image, counter=True)
             with self.assertRaises(ValueError):
                 shape.audit(PIN, observe_counter=True, observe_tls=True)
+
+    def test_counter_resources_block_dirty_start_and_recheck_even_after_failure(self):
+        reader = self.mocks["_read_bytes"]
+        reader.side_effect = [b"CLEAN\n", b"UNKNOWN\n"]
+        with self.assertRaisesRegex(ValueError, "resource"):
+            shape.audit(PIN, observe_counter=True)
+        self.mocks["preflight"].assert_not_called()
+        for observed, final in ((ValueError("transport"), b"CLEAN\n"), (b"LOCAL_COUNTER_OBSERVED\n", b"")):
+            reader.side_effect = [b"CLEAN\n", b"CLEAN\n", b"SAME\n"+reply(FLAGS), b"test", observed,
+                                  b"CLEAN\n", final]
+            with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(b"test")), self.assertRaises(ValueError):
+                shape.audit(PIN, observe_counter=True)
+            last = reader.call_args.kwargs["payload"]
+            self.assertIn(b"flock -n", last)
+            self.assertNotIn(b"rm ", last)
 
     def test_connect_delta_is_opt_in_and_never_promotes(self):
         reader = self.mocks["_read_bytes"]

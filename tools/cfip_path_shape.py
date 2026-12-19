@@ -18,7 +18,7 @@ SOCKET_AUDIT = FILTER.with_name("cfip-socket-audit-v1.sh")
 TLS_CHECK = FILTER.with_name("cfip_tls_check.py")
 SOCKET_AUDIT_SHA = "328cd443d25967ff1395697d9b011c1a19ec9d68baced922c4a11e288bee7bc2"
 COUNTER = FILTER.with_name("cfip-counter-v2.sh")
-COUNTER_SHA = "772a22ff9558e0c81b4c97901cbc218320921224048e56f49b355649eac4721e"
+COUNTER_SHA = "717b606bed563af2149db52677e763787aab5033f88d972849a3ba555eb07bea"
 TLS_CHECK_SHA = "d61bbf8ba0fa712d8cb470394cbab81491e771e7ad03e0ee36081c5dd4c0699b"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
@@ -408,6 +408,36 @@ def align_health_frame() -> bool:
     return raw == b"READY\n"
 
 
+def counter_resources() -> None:
+    """Separate SSH reads after the diagnostic shell and inherited lock FDs exit."""
+    check = r"""
+set -eu
+[[ -d /tmp && -r /tmp && -x /tmp && ! -L /tmp ]]
+shopt -s nullglob
+files=(/tmp/cfip-compat.* /tmp/cfip-kdiag.*)
+(( ${#files[@]} == 0 )) || exit 1
+for file in /proc/[0-9]*/exe; do
+    exe=$(readlink "$file" 2>/dev/null) || continue
+    case "$exe" in /tmp/cfip-compat.*|/tmp/cfip-kdiag.*) exit 1 ;; esac
+done
+"""
+    locks = r"""
+for file in /tmp/{cfip-sidecar-auto-sync,cfip-candidate-gate,cf-dns-speedup,cf-dns-speedup-passwall-node-observe}.lock; do
+    [[ -f $file && ! -L $file ]]
+    exec {fd}<"$file"
+    flock -n "$fd"
+    [[ ! -L $file && $file -ef /proc/$BASHPID/fd/$fd ]]
+    exec {fd}<&-
+done
+"""
+    for remote, extra in (("timeout 8 /bin/bash -s", ""), (rotation.source.VM36+" --stdin", locks)):
+        program = check + extra + "\necho CLEAN\n"
+        if extra:
+            program = "exec timeout 8 /bin/bash -s <<'CFIP_RESOURCES'\n" + program + "CFIP_RESOURCES\n"
+        if rotation.source._read_bytes(remote, payload=program.encode("ascii"), timeout=20) != b"CLEAN\n":
+            raise ValueError("counter resource check")
+
+
 def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = False,
           observe_socket: bool = False, observe_local_tuple: bool = False, receiver: bool = False,
           observe_ingress: bool = False, observe_connect: bool = False, observe_tls: bool = False,
@@ -418,6 +448,9 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
         raise ValueError("separate socket observation required")
     if not review.q.HASH.fullmatch(pin) or rotation.executor_digest() != EXECUTOR:
         raise ValueError("executor")
+    if observe_counter:
+        check_window()
+        counter_resources()
     _, stamp, slots = rotation.preflight()
     current = rotation.current_environment(slots["auto"])
     if (not review.q.calibration.valid_environment(current) or current["executor"] != EXECUTOR
@@ -428,17 +461,22 @@ def audit(pin: str, *, observe_shared: bool = False, observe_accounting: bool = 
     if observe_shared or observe_accounting:
         comparison["shared_baseline"] = shared_baseline(slots["auto"], accounting=observe_accounting)
     if observe_socket or observe_local_tuple or observe_ingress or observe_connect or observe_tls or observe_counter:
-        image = diag_artifact()
-        check_window(stamp)
-        ready = not align_health or align_health_frame()
-        if align_health:
-            comparison["health_phase"] = "ready" if ready else "skipped"
+        try:
+            image = diag_artifact()
             check_window(stamp)
-        if ready:
-            comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
-                                                                 local_tuple=observe_local_tuple,
-                                                                 ingress=observe_ingress, connect=observe_connect,
-                                                                 tls=observe_tls, counter=observe_counter)
+            ready = not align_health or align_health_frame()
+            if align_health:
+                comparison["health_phase"] = "ready" if ready else "skipped"
+                check_window(stamp)
+            if ready:
+                comparison["socket_capability"] = socket_capability(slots["auto"], current, image,
+                                                                     local_tuple=observe_local_tuple,
+                                                                     ingress=observe_ingress, connect=observe_connect,
+                                                                     tls=observe_tls, counter=observe_counter)
+        finally:
+            if observe_counter:
+                counter_resources()
+                comparison["resource_recheck"] = "clean"
     checked = rotation.current_environment(slots["auto"])
     _, end, occupied = rotation.source.read_live_slots()
     if (current != checked or slots != {k: str(v) for k, v in occupied.items()}

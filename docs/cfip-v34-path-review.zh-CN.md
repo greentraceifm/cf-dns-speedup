@@ -318,6 +318,8 @@ CFIP-20261219-002 根据现场只读观察增加混合入口。保留单 SOCKS �
 
 `LOCAL_COUNTER_OBSERVED` 只涵盖本机 `live` 双读；不验证外部 443 连接、关闭后 `final` 读数或下载时限。禁止据此重判已失败的记录。现行轮测不调用该诊断。
 
+030 采纳独立评审意见。回环双读还要求符合三字节发、两字节收的 IPv4/TCP 头部字节范围；双向包数与字节均不得倒退。缺少唯一 `ASSURED` 或出现卸载标记均拒绝。检查前及临时制品阶段结束后，另经维护入口核实两机诊断目录和可见进程、VM36 四把项目锁。检查不删除未知文件。竞争、断链、清理不明时不能报通过。此检查不排除不可见进程、短暂复用或未观察到的中间状态。
+
 ## 跨隧道回执核对（029）
 
 现役路径的外层 WebSocket 升级和内层测速请求属于不同连接层次。[官方 HTTP 字段](https://developers.cloudflare.com/logs/logpush/logpush-job/datasets/zone/http_requests/)中的 `EdgeServerIP` 是回源侧地址。[WebSocket 计数说明](https://developers.cloudflare.com/network/websockets/)仅把初始升级计作 HTTP 请求。升级成功或隧道末端的回环源地址，都不能单独定位 VM36 的测速拨号。

@@ -28,6 +28,12 @@ check final "$row" "${row/dport=49200/dport=49201}" "rejected $ok reverse establ
 check live "$row" "${row/21000000/x}" "rejected $ok format established -"
 check live "$row" "${row/21000000/999999999}" "rejected $ok range established -"
 check live "$row" "${row/21000000/20000000}" "rejected $ok regression established -"
+check live "$row" "${row/bytes=3000/bytes=2000}" "rejected $ok regression established -"
+check live "$row" "${row/packets=20/packets=19}" "rejected $ok regression established -"
+check live "$row" "${row/packets=80/packets=79}" "rejected $ok regression established -"
+check live "$row" "${row/ASSURED/PENDING}" "rejected $ok unconfirmed established -"
+check live "$row" "$row [OFFLOAD]" "rejected $ok untracked established -"
+check live "$row" "$row [HW_OFFLOAD]" "rejected $ok untracked established -"
 check live "$row" "$row zone=1" "rejected $ok ambiguous established -"
 check live "$row" "${row% bytes=210*}" "rejected $ok incomplete established -"
 check final "${row/21000000/10000}" "${row/21000000/10000}" "rejected $ok short established -"
@@ -36,9 +42,15 @@ check final "$row" "$row" 'rejected read_failed' 2
 check live "$row" "$row" 'rejected read_failed' 0 truncated
 loop=${row//192.0.2.1/127.0.0.1}
 loop=${loop//192.0.2.2/127.0.0.1}
-first=${loop//port=443/port=1070}
+large=${loop//port=443/port=1070}
+first=$large second=$large reader=0 end=CFIP_END
+if cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1 >/dev/null; then exit 1; fi
+first=${large/packets=20 bytes=3000/packets=4 bytes=219}
+first=${first/packets=80 bytes=21000000/packets=3 bytes=166}
 second=$first reader=0 end=CFIP_END
-[[ $(cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1) == "counter_v2 live observed $ok $ok 21000000" ]]
+[[ $(cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1) == "counter_v2 live observed $ok $ok 166" ]]
+second=${first/bytes=166/bytes=167}
+if cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1 >/dev/null; then exit 1; fi
 first=$loop second=$loop
 if cfip_counter_diagnose live 127.0.0.1 49200 127.0.0.1 1 >/dev/null; then exit 1; fi
 check live "${row//port=443/port=1070}" "" 'rejected missing unknown missing unknown -'
