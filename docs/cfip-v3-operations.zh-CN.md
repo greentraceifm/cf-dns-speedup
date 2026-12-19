@@ -1,5 +1,7 @@
 # V3 运行及对账
 
+CFIP-20261219-024：同次 TLS 首条响应的 `OUTBOUND_EARLY_` 拒绝原因按现场证据区分。`TRANSITION` 为过渡连接，`IDENTITY_REUSED` 为身份复用，`BASELINE_LOST` 为原有连接记录缺失，`OTHER_ADDED` 为新出现其他连接，`NO_NEW_EDGE` 为未发现新目标连接，`UNREADABLE` 为快照不可用，`SOCKET_UNCONFIRMED` 为单连接身份或双向进展证据不足。`CONFLICT`、`UNCONFIRMED` 保留原义。任何此类结果均不发内层 HTTP 请求，不证明候选失效或路径等价。不得倒推旧记录。回退须同步恢复诊断脚本、客户端、解析器和依赖清单。
+
 CFIP-20261219-023：`python -B tools/cfip_dispatch_evidence.py` 仅从本机核对北京当日已到的 Windows 时点。分别列出预测分歧、调用状态、意图与调用延迟、预扣和已知实收。意图延迟 60 秒起不算准点。旧预测匹配但缺少完整调用记录时标记 `unconfirmed_invocation`，不追改原始历史。`no_invocation_record` 不表示测速失败，也不能证明未唤醒。缺失字节不是零，结果不授权迁移、补跑或晋级。
 
 014 在 `python -B tools/cfip_path_review.py --environment-pin ENV_SHA256` 后加 `--dispatch-trial`，核对本机与 `.110` 对同一批需求的计算。保留核准的环境指纹。默认关闭，不创建预测文件、调用记录或执行任务。回退时省略此参数。若需恢复程序，将本次工具及测试一起还原到 013。路径报告的 `BLOCKED` 仍按原规则返回退出码 1。

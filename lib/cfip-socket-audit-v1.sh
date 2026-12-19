@@ -304,10 +304,19 @@ check_edge_tuple() (
 early_checkpoint() {
     local rc=0
     early_edge=$(edge_snapshot "$baseline" post) || rc=$?
-    if (( rc == 21 )); then return 29; fi
-    (( rc == 0 )) || return 30
-    early_sample=$(check_edge_tuple "$early_edge" early) || return 30
-    [[ -n $early_sample ]] || return 30
+    case $rc in
+        0) ;;
+        20) return 32 ;;
+        21) return 29 ;;
+        22) return 33 ;;
+        23) return 34 ;;
+        24) return 35 ;;
+        25) return 36 ;;
+        26) return 37 ;;
+        *) return 30 ;;
+    esac
+    early_sample=$(check_edge_tuple "$early_edge" early) || return 38
+    [[ -n $early_sample ]] || return 38
 }
 
 # FD 3 is reserved for the fixed Python TLS client, never a shell command.
@@ -535,6 +544,13 @@ socket_receipt() {
         29) echo OUTBOUND_EARLY_CONFLICT ;;
         30) echo OUTBOUND_EARLY_UNCONFIRMED ;;
         31) echo OUTBOUND_HANDSHAKE_CHANGED ;;
+        32) echo OUTBOUND_EARLY_TRANSITION ;;
+        33) echo OUTBOUND_EARLY_IDENTITY_REUSED ;;
+        34) echo OUTBOUND_EARLY_BASELINE_LOST ;;
+        35) echo OUTBOUND_EARLY_OTHER_ADDED ;;
+        36) echo OUTBOUND_EARLY_NO_NEW_EDGE ;;
+        37) echo OUTBOUND_EARLY_UNREADABLE ;;
+        38) echo OUTBOUND_EARLY_SOCKET_UNCONFIRMED ;;
         *) echo INCONCLUSIVE ;;
     esac
 }

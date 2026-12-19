@@ -94,6 +94,10 @@ def observe(reader: BinaryIO, writer: BinaryIO) -> bytes:
                       b"OUTBOUND_POST_UNREADABLE\n", b"OUTBOUND_FINAL_UNREADABLE\n",
                       b"OUTBOUND_FINAL_CHANGED\n",
                       b"OUTBOUND_EARLY_CONFLICT\n", b"OUTBOUND_EARLY_UNCONFIRMED\n",
+                      b"OUTBOUND_EARLY_TRANSITION\n", b"OUTBOUND_EARLY_IDENTITY_REUSED\n",
+                      b"OUTBOUND_EARLY_BASELINE_LOST\n", b"OUTBOUND_EARLY_OTHER_ADDED\n",
+                      b"OUTBOUND_EARLY_NO_NEW_EDGE\n", b"OUTBOUND_EARLY_UNREADABLE\n",
+                      b"OUTBOUND_EARLY_SOCKET_UNCONFIRMED\n",
                       b"OUTBOUND_HANDSHAKE_CHANGED\n",
                       b"OUTBOUND_TUPLE_UNCONFIRMED\n", b"OPEN_COUNT_AMBIGUOUS\n"):
         raise ValueError("unexpected result")

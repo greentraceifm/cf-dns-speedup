@@ -234,6 +234,9 @@ class PathShape(unittest.TestCase):
         with patch.object(shape, "DIAG_ARTIFACT", shape.rotation.inv.digest(image)):
             for mark, status in ((True, b"LOCAL_TLS_DELTA_OBSERVED"), (True, b"OPEN_COUNT_AMBIGUOUS"),
                                  (True, b"OUTBOUND_EARLY_CONFLICT"), (True, b"OUTBOUND_EARLY_UNCONFIRMED"),
+                                 *((True, b"OUTBOUND_EARLY_" + reason) for reason in (
+                                     b"TRANSITION", b"IDENTITY_REUSED", b"BASELINE_LOST", b"OTHER_ADDED",
+                                     b"NO_NEW_EDGE", b"UNREADABLE", b"SOCKET_UNCONFIRMED")),
                                  (True, b"OUTBOUND_HANDSHAKE_CHANGED"),
                                  *((True, name.encode("ascii")) for name in DELTA_ERRORS),
                                  (True, b"OUTBOUND_DELTA_AMBIGUOUS"), (False, b"TLS_UNCONFIRMED"),
@@ -509,7 +512,7 @@ socket_receipt "$mode" "$rc"
 """
             for case, expected in (("ok", b"TLS_CLIENT_VERIFIED LOCAL_TLS_DELTA_OBSERVED\n"),
                                    ("extra", b"TLS_CLIENT_VERIFIED OPEN_COUNT_AMBIGUOUS\n"),
-                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_UNCONFIRMED\n"),
+                                   ("absent", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_NO_NEW_EDGE\n"),
                                    ("conflict", b"TLS_CLIENT_VERIFIED OUTBOUND_EARLY_CONFLICT\n"),
                                    ("late", b"TLS_CLIENT_VERIFIED OUTBOUND_SAME_PEER_CONFLICT\n"),
                                    ("changed", b"TLS_CLIENT_VERIFIED OUTBOUND_HANDSHAKE_CHANGED\n"),
@@ -659,13 +662,15 @@ local_tuple() { echo '1 1 1 1'; }
 sample_socket() { echo "$sample"; }
 fixture_status=0
 for sample in '8 100 1 13' '8 100 12 0' '8 100 0 0'; do
-    if early_checkpoint; then exit 1; fi
-done
-sample='8 100 12 13'
-for fixture_status in 21 23 26 0; do
     outcome=0
     early_checkpoint || outcome=$?
-    echo "$outcome"
+    [[ $outcome == 38 ]] || exit 1
+done
+sample='8 100 12 13'
+for fixture_status in 20 21 22 23 24 25 26 12 99 0; do
+    outcome=0
+    early_checkpoint || outcome=$?
+    socket_receipt tls "$outcome"
 done
 for sample in '8 100 12 14' '8 101 12 14' '8 100 11 14' '8 100 13 12' '7 100 12 14'; do
     outcome=0
@@ -674,7 +679,10 @@ for sample in '8 100 12 14' '8 101 12 14' '8 100 11 14' '8 100 13 12' '7 100 12 
 done
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["29", "30", "30", "0", "0", "1", "1", "1", "1"])
+        expected = ["OUTBOUND_EARLY_"+name for name in (
+            "TRANSITION", "CONFLICT", "IDENTITY_REUSED", "BASELINE_LOST", "OTHER_ADDED",
+            "NO_NEW_EDGE", "UNREADABLE", "UNCONFIRMED", "UNCONFIRMED")]
+        self.assertEqual(result.stdout.splitlines(), expected + ["LOCAL_TLS_DELTA_OBSERVED", "0", "1", "1", "1", "1"])
 
     def test_tls_outbound_refusals_emit_one_reason_and_no_rows(self):
         program = r"""
