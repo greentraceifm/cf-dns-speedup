@@ -583,6 +583,28 @@ class Review(unittest.TestCase):
                 self.assertEqual(report["status"], "BLOCKED")
                 self.assertFalse(report["production_authorized"] or report["apply"])
 
+    def test_device_hooks_and_legacy_coverage_cannot_replace_session_evidence(self):
+        for counts in (b"[0,0]\n", b"[1,1]\n"):
+            with self.subTest(counts=counts), self.snapshot(self.records, legacy_hot=3), \
+                    patch.object(path.rotation.source, "_read_bytes", return_value=counts):
+                report = path.audit(PIN, observe_hooks=True)
+                self.assertEqual((report["legacy_pairs"], report["legacy_hot"]), (20, 3))
+                self.assertEqual((report["trusted_pairs"], report["verified_hot"]), (0, 0))
+                self.assertEqual(report["trusted_status"], "BLOCKED")
+                self.assertIn("request_binding_missing", report["trusted_reasons"])
+                self.assertIn("egress_evidence_missing", report["trusted_reasons"])
+                self.assertFalse(report["production_authorized"] or report["apply"])
+
+    def test_relabelled_v1_receipts_are_not_session_evidence(self):
+        intent, result = fixture(calibration=True)
+        intent["observer_version"] = result["observer_version"] = 2
+        with self.assertRaisesRegex(ValueError, "inconsistent intent"):
+            path.q.receipt(intent, result)
+        witness = self.observations(self.records)
+        witness["schema"] = "cfip.session.v2"
+        with self.snapshot(self.records), self.assertRaisesRegex(ValueError, "witness scope"):
+            path.audit(PIN, witness=witness, witness_pin=path.fingerprint(witness))
+
     def test_legacy_hold_with_no_samples_does_not_report_success(self):
         with self.snapshot([], legacy_hot=3), patch("builtins.print") as output:
             self.assertEqual(path.main(["--environment-pin", PIN]), 1)

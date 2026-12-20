@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261220-002",
+  "reason": "Stop the V3.5 feasibility track at P0: neither independent shared-session binding nor observed egress was available.",
+  "scope": ["feasibility decision", "engineering constraints", "tracker", "negative regression tests"],
+  "risk": "low",
+  "tests": ["pinned read-only shape and path audit", "VM36 package readback", "tests/test_cfip_path_review.py", "Windows discovery", "Linux strict CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore only the documentation and test changes against 645e3f48549ef54e7f14cab64cb3291ce8b9a51a. Preserve the change history, v1 ledger, environment pin and schedule. No runtime rollback.",
+  "pending": "BLOCKED at P0. No production pairs or qualification. Require a new independently reviewable source for request binding and egress before resuming."
+}
