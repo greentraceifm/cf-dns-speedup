@@ -4377,31 +4377,49 @@ print_champion_summary() {
 }
 
 print_sync_health() {
-  local latest="$APP_DIR/sidecar-auto-sync.latest.tsv" now
+  local latest="$APP_DIR/sidecar-auto-sync.latest.tsv" history="$APP_DIR/sidecar-auto-sync-history.tsv" now
   now="$(date +%s)" || return 1
-  if [ ! -s "$latest" ]; then
+  if [ ! -s "$history" ]; then
     echo "sidecar_receipt=missing"
     return
   fi
-  # A receipt describes the daily sync only, never the active proxy speed.
+  # Failed attempts append to history without replacing the last success.
+  [ -s "$latest" ] || latest=/dev/null
   awk -F '\t' -v now="$now" '
-    NR==1 {header=($0=="observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail")}
-    NR==2 && NF==6 && $2~/^[a-z_]+$/ {
-      raw=$1; gsub(/[-:]/," ",raw)
+    BEGIN {header="observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail"}
+    function epoch(s,    raw,t) {
+      raw=s; gsub(/[-:]/," ",raw)
       t=mktime(raw " -1")
-      if (t>0 && t<=now && strftime("%Y-%m-%d %H:%M:%S",t)==$1) {
-        stamp=$1; status=$2
-      }
+      return t>0 && t<=now && strftime("%Y-%m-%d %H:%M:%S",t)==s ? t : -1
     }
+    FILENAME==ARGV[1] {
+      if (FNR==1) history_header=($0==header)
+      else {
+        previous=t; t=epoch($1); stamp=$1; status=$2; terminal=$0; fields=NF; detail=$6
+      }
+      next
+    }
+    FNR==1 {latest_header=($0==header)}
+    {rows=FNR; latest=$0}
     END {
-      if (!header || NR!=2 || stamp=="") {print "sidecar_receipt=invalid"; exit}
+      n=split(detail,a,"task_id="); id=a[2]
+      start=epoch(substr(id,1,4) "-" substr(id,5,2) "-" substr(id,7,2) " " substr(id,10,2) ":" substr(id,12,2) ":" substr(id,14,2))
+      failed=(status~/^(failed|failed_rolled_back|rollback_failed)$/)
+      known=(status~/^(awaiting_primary_repair_candidate|awaiting_primary_baseline|awaiting_safe_competition_transition|awaiting_multiday_gate|no_candidate|already_present|primary_planned|planned|primary_updated|updated)$/)
+      if (!history_header || fields!=6 || n!=2 || (a[1]!="" && a[1]!~/;$/) ||
+          id!~/^[0-9]+T[0-9]+-[1-9][0-9]*$/ || substr(id,9,1)!="T" || substr(id,16,1)!="-" ||
+          start<=0 || t<start || t-start>1800 || previous>=start ||
+          (!failed && (!known || !latest_header || rows!=2 || latest!=terminal))) {
+        print "sidecar_receipt=invalid"; exit
+      }
       day=strftime("%Y %m %d",now)
       due=mktime(day " 04 35 00 -1")
       if (now<due) due-=86400
       print "sidecar_observed_at=" stamp
-      if (t<due) print "sidecar_receipt=stale"
+      if (start<due) print "sidecar_receipt=stale"
+      else if (failed) {print "sidecar_receipt=failed"; print "sidecar_status=" status}
       else {print "sidecar_receipt=current"; print "sidecar_status=" status}
-    }' "$latest"
+    }' "$history" "$latest"
 }
 
 health_check_command() {

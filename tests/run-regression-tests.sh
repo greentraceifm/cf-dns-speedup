@@ -1042,12 +1042,21 @@ pass "runtime fallback degradation history is isolated and actionable"
   mkdir "$APP_DIR"
   print_sync_health | grep -qx 'sidecar_receipt=missing' || fail "missing sync receipt"
   receipt="$APP_DIR/sidecar-auto-sync.latest.tsv"
-  printf 'observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail\n2026-12-30 04:36:23\talready_present\t\t\t\tprivate\n' > "$receipt"
+  history="$APP_DIR/sidecar-auto-sync-history.tsv"
+  printf 'observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail\n2026-12-30 04:36:23\talready_present\t\t\t\tprivate;task_id=20261230T043500-123\n' > "$receipt"
+  print_sync_health | grep -qx 'sidecar_receipt=missing' || fail "missing sync history"
+  cp "$receipt" "$history"
   summary=$(print_sync_health)
   [[ $summary == *sidecar_receipt=current* && $summary == *sidecar_status=already_present* && $summary != *private* ]] ||
     fail "current sync receipt and redaction"
   clock='2026-12-31 04:35:00'
   print_sync_health | grep -qx 'sidecar_receipt=stale' || fail "previous sync presented as current"
+  clock='2026-12-30 17:00:00'
+  printf '2026-12-30 05:01:00\tfailed\t\t\t\tprivate;task_id=20261230T050000-234\n' >> "$history"
+  print_sync_health | grep -qx 'sidecar_receipt=failed' || fail "stale success masks failed retry"
+  sed 's/already_present/updated/' "$receipt" > "$history"
+  print_sync_health | grep -qx 'sidecar_receipt=invalid' || fail "mismatched history"
+  cp "$receipt" "$history"
   printf 'extra\n' >> "$receipt"
   print_sync_health | grep -qx 'sidecar_receipt=invalid' || fail "ambiguous sync receipt"
 )
