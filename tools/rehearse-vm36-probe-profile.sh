@@ -1439,7 +1439,10 @@ if [[ -n $measure ]]; then
           printf 'CAL_BYTE_REJECT=%s frames=%d\n' "${corroboration##* byte_issue=}" "$byte_frames" >&2
           die "calibration byte attribution rejected"
         fi
-        cfip_observe_finish || die "calibration flow identity rejected"
+        if ! cfip_observe_finish; then
+          printf 'FLOW_FINAL_REJECT=%d %s\n' "$attempted_legs" "${observer_issue:-unknown}" >&2
+          die "calibration flow identity rejected"
+        fi
       fi
       if [[ $measure == --calibrate-active ]]; then
         if [[ $port == 1070 ]]; then

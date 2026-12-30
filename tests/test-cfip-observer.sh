@@ -111,6 +111,28 @@ if with_idle | check; then fail competing_established; fi
   if cfip_candidate_clear "$byte_edge" "${pair#* }" 73; then fail candidate_closing; fi
   filter='/^sl/d'
   if cfip_candidate_clear "$byte_edge" "${pair#* }" 73; then fail candidate_incomplete; fi
+  local_port=50000
+  reject_final() {
+    filter=$2
+    if cfip_observe_finish; then fail "unexpected acceptance $1"; fi
+    [[ $observer_issue == "candidate_$1" ]] || fail "wanted $1 got $observer_issue"
+  }
+  reject_final closing '/^3:/s/ 01 / 08 /'
+  reject_final closing '/^3:/{s/ 01 / 05 /;s/ 73$/ 0/;}'
+  reject_final state '/^3:/s/ 73$/ 0/'
+  reject_final state '/^3:/s/ 01 / 02 /'
+  reject_final duplicate '/^3:/p'
+  reject_final competing '/^3:/s/C351/C352/'
+  reject_final reuse '/^3:/s/ 73$/ 74/'
+  reject_final snapshot '/^sl/d'
+  reject_final snapshot '/^3:/s/ 73$/ invalid/'
+  filter=""
+  cfip_observe_finish >/dev/null || fail candidate_finish
+  [[ -z $observer_issue ]] || fail stale_issue
+  if (sha256sum() { printf 'bad\n'; }; cfip_observe_finish); then fail bad_checksum; fi
+  drill_timeout() { candidate_table; return 124; }
+  reject_final read ''
+  (set +o pipefail; reject_final read '')
 )
 counter_row() {
   printf 'ipv4 2 tcp 6 100 ESTABLISHED src=192.0.2.1 dst=104.21.34.75 sport=50003 dport=443 packets=2 bytes=150 src=104.21.34.75 dst=192.0.2.1 sport=443 dport=50003 packets=2 bytes=180\n'

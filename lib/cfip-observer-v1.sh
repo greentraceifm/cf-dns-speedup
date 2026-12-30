@@ -185,22 +185,45 @@ cfip_check_edge() {
 }
 
 cfip_candidate_clear() {
-  local edge skip=""
+  local edge skip="" verdict
+  candidate_issue=endpoint
   edge=$(cfip_endpoint "$1:443") || return 1
   if [[ -n ${2:-} ]]; then
     skip=$(cfip_endpoint "$2") && [[ ${3:-} =~ ^[1-9][0-9]*$ ]] || return 1
   fi
-  drill_timeout 2 cat /proc/net/tcp /proc/net/tcp6 | awk -v e="$edge" -v d="$skip" -v inode="${3:-}" '
+  # Classify the same snapshot that decided the gate. A second read could
+  # miss a short-lived competitor, and a failed producer must never clear it.
+  candidate_issue="read"
+  verdict=$(set -o pipefail
+    drill_timeout 2 cat /proc/net/tcp /proc/net/tcp6 | awk -v e="$edge" -v d="$skip" -v inode="${3:-}" '
     $1=="sl" && $2=="local_address" {headers++; next}
-    $1~/^[0-9]+:$/ && headers && NF>=10 {
+    $1~/^[0-9]+:$/ && headers && NF>=10 && $10~/^[0-9]+$/ {
       l=$2; r=$3
       sub(/^0000000000000000FFFF0000/,"",l)
       sub(/^0000000000000000FFFF0000/,"",r)
-      if(r==e && $4!="06" && (l!=d || ++remaining>1 || $10!=inode || $4!="01"))bad=1
+      if(r!=e || $4=="06")next
+      if(l!=d)competing=1
+      else if(++remaining>1)duplicate=1
+      else if($10!="0" && ("i" $10)!=("i" inode))reuse=1
+      else if($4~/^(04|05|07|08|09|0B)$/)closing=1
+      else if($4!="01" || $10=="0")invalid=1
       next
     }
     {bad=1}
-    END {exit (bad || headers!=2)}'
+    END {
+      if(bad || headers!=2)print "snapshot"
+      else if(competing)print "competing"
+      else if(duplicate)print "duplicate"
+      else if(reuse)print "reuse"
+      else if(invalid)print "state"
+      else if(closing)print "closing"
+      else print "clear"
+    }') || return 1
+  case $verdict in
+    clear) candidate_issue=""; return 0 ;;
+    snapshot|competing|duplicate|reuse|state|closing) candidate_issue=$verdict ;;
+  esac
+  return 1
 }
 
 cfip_socket_ids() {
@@ -354,19 +377,28 @@ cfip_observe_frame() {
 }
 
 cfip_observe_finish() {
-  local checksum
+  local checksum candidate_issue
+  observer_issue=binding
   [[ -n $observer_id && $byte_pair == "127.0.0.1:$local_port "* &&
-    ( $port != 1070 || $byte_pair == "$observed" ) ]] &&
-    (( byte_valid && observer_frames >= 2 && observer_frames == byte_frames )) || return 1
+    ( $port != 1070 || $byte_pair == "$observed" ) ]] || return 1
+  observer_issue=frames
+  (( byte_valid && observer_frames >= 2 && observer_frames == byte_frames )) || return 1
   if [[ $port == 1070 ]]; then
     (( loop_frames >= 2 && loop_frames <= observer_frames )) || return 1
+    observer_issue=edge
     cfip_check_edge "${byte_pair#* }" || return 1
     printf 'CFIP_LOOP_V1=%d %d %d\n' "$attempted_legs" "$loop_frames" "$loop_received"
   elif [[ $port == 19171 ]]; then
-    cfip_candidate_clear "$byte_edge" "${byte_pair#* }" "${observer_id##* }" || return 1
+    if ! cfip_candidate_clear "$byte_edge" "${byte_pair#* }" "${observer_id##* }"; then
+      observer_issue=candidate_${candidate_issue:-read}
+      return 1
+    fi
   fi
+  observer_issue=checksum
   checksum=$(printf '%s\n' "$started $attempted_legs $port $byte_edge $observer_id $observer_trace" |
     sha256sum) || return 1
+  [[ ${checksum%% *} =~ ^[a-f0-9]{64}$ ]] || return 1
+  observer_issue=""
   printf 'CFIP_FLOW_V1=%d %s %d %s\n' "$attempted_legs" "$byte_edge" "$observer_frames" "${checksum%% *}"
 }
 

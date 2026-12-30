@@ -29,6 +29,34 @@ def receipt():
 
 
 class Rotation(unittest.TestCase):
+    def test_final_identity_rejection_is_bounded_and_bound_to_leg(self):
+        def check(*notes, rc=1):
+            lines = ["RETEST_RESERVED=83886080"]
+            for i, role in enumerate(rot.ORDER[:3], 1):
+                lines.append(f"leg={i} mode=isolated_fixed_{role} transfer=complete rc=0 http=200 "
+                             "bytes=20971520 file_bytes=20971520 elapsed=5.000000 ok")
+                if i < 3:
+                    lines.append(receipt()[i])
+            lines.extend([*notes, " ERROR: calibration flow identity rejected", f"DRILL_RC={rc}"])
+            result = dict(mode="isolated", start=NOW)
+            rot.record_response(result, "\n".join(lines).encode(), NOW+40)
+            self.assertEqual(result["status"], "rejected")
+            self.assertNotIn("sensitive", json.dumps(result))
+            return result
+
+        note = "FLOW_FINAL_REJECT=3 "
+        for issue in ("binding", "frames", "checksum", "candidate_endpoint", "candidate_read",
+                      "candidate_snapshot", "candidate_competing", "candidate_duplicate",
+                      "candidate_reuse", "candidate_state", "candidate_closing"):
+            result = check(note+issue)
+            self.assertEqual((result["failed_leg"], result["role"], result["identity_issue"]),
+                             (3, "candidate", issue))
+        good = note+"candidate_closing"
+        for notes in ((), (note+"sensitive",), (good, good), (good, "other"), (note+"edge",),
+                      (good.replace("=3", "=2"),), (good+" sensitive",)):
+            self.assertNotIn("identity_issue", check(*notes))
+        self.assertNotIn("identity_issue", check(good, rc=2))
+
     def test_scheduled_dispatch(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(rot, "HOME", home))

@@ -792,6 +792,17 @@ def record_response(result, raw, end):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")
         if result["reason"] == "calibration_flow_identity":
             result.update(frame_counts(lines))
+            notes = [s for s in lines if s.startswith("FLOW_FINAL_REJECT=")]
+            if (rc == 1 and len(notes) == 1 and len(lines) >= 3 and lines[-3] == notes[0]
+                    and lines[-2].endswith("calibration flow identity rejected")
+                    and (match := re.fullmatch(
+                        r"FLOW_FINAL_REJECT=([1-4]) (binding|frames|edge|checksum|"
+                        r"candidate_(?:endpoint|read|snapshot|competing|duplicate|reuse|state|closing))", notes[0]))):
+                leg, issue = int(match[1]), match[2]
+                if (leg == result.get("observed_legs") and leg <= len(order)
+                        and (not issue.startswith("candidate_") or order[leg-1] == "candidate")
+                        and (issue != "edge" or order[leg-1] == "production")):
+                    result.update(failed_leg=leg, role=order[leg-1], identity_issue=issue)
         if result["reason"] == "calibration_byte_attribution":
             codes = [s for s in lines if s.startswith("CAL_BYTE_REJECT=")]
             if len(codes) == 1 and (match := re.fullmatch(
