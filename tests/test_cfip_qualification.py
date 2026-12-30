@@ -543,7 +543,7 @@ class Qualification(unittest.TestCase):
         self.assertEqual((complete["missing_pairs"], complete["missing_periods"]), (0, 0))
         self.assertFalse(complete["missing_peak"])
         self.assertEqual(complete["status"], "PENDING")
-        for reason in ("calibration_environment", "renewal_environment_changed"):
+        for reason in ("calibration_environment", "renewal_environment_changed", "unreviewed_xray"):
             intent, result = fixture(calibration=True)
             failed = q.receipt(intent, dict(result, status="rejected", reason=reason))
             self.assertNotIn("environment", failed)

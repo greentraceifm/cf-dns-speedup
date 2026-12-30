@@ -203,7 +203,7 @@ def verify_review(records: list[dict], reviewed: dict, current: dict, now: int, 
 
 def environment_break(item: dict, current: dict) -> bool:
     # A failed end-of-run fingerprint check has no trusted environment attached.
-    return (item.get("reason") in ("calibration_environment", "renewal_environment_changed")
+    return (item.get("reason") in ("calibration_environment", "renewal_environment_changed", "unreviewed_xray")
             or ("environment" in item and item["environment"] != current))
 
 
