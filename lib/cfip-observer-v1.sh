@@ -205,6 +205,7 @@ cfip_candidate_clear() {
       if(l!=d)competing=1
       else if(++remaining>1)duplicate=1
       else if($10!="0" && ("i" $10)!=("i" inode))reuse=1
+      else if($4=="08" && $10!="0")wait_owner=1
       else if($4~/^(04|05|07|08|09|0B)$/)closing=1
       else if($4!="01" || $10=="0")invalid=1
       next
@@ -217,13 +218,40 @@ cfip_candidate_clear() {
       else if(reuse)print "reuse"
       else if(invalid)print "state"
       else if(closing)print "closing"
+      else if(wait_owner)print "wait_owner"
       else print "clear"
     }') || return 1
   case $verdict in
     clear) candidate_issue=""; return 0 ;;
-    snapshot|competing|duplicate|reuse|state|closing) candidate_issue=$verdict ;;
+    snapshot|competing|duplicate|reuse|state|closing|wait_owner) candidate_issue=$verdict ;;
   esac
   return 1
+}
+
+cfip_candidate_finish() {
+  local inode=${observer_id##* } reply
+  if cfip_candidate_clear "$byte_edge" "${byte_pair#* }" "$inode"; then return 0; fi
+  # Only a unique CLOSE_WAIT with the original nonzero inode can enter
+  # teardown verification. Never retry an ambiguous or failed snapshot.
+  [[ $candidate_issue == wait_owner ]] || return 1
+  candidate_issue=closing
+  [[ ${measure:-} == --measure-retest || ${measure:-} == --measure-renew ]] &&
+    [[ ${probe_pid:-} =~ ^[1-9][0-9]*$ && ${probe_birth:-} =~ ^[0-9]+$ &&
+       $observer_id == "$probe_pid $probe_birth "*" $byte_pair "* &&
+       ${corroboration:-} == " byte_check=consistent byte_frames=$byte_frames edge_reply_bytes="* ]] || return 1
+  drill_require_time 7 || return 1
+  drill_owned_child "$probe_pid" "$probe_birth" &&
+    cfip_owns_sockets "$probe_pid" "$inode" || return 1
+  sleep 1 || return 1
+  # No skip tuple on the final check: even the original dial must be gone.
+  cfip_candidate_clear "$byte_edge" || return 1
+  candidate_issue=closing
+  reply=$(drill_reply_bytes "$byte_pair") || return 1
+  [[ $reply =~ ^[1-9][0-9]{7}$ && $reply == "${corroboration##*=}" ]] &&
+    (( reply >= 20971520 && reply <= 26214400 && reply >= last_reply )) &&
+    drill_owned_child "$probe_pid" "$probe_birth" || return 1
+  observer_trace+=" owned_close_wait=$reply"
+  candidate_issue=""
 }
 
 cfip_socket_ids() {
@@ -389,7 +417,7 @@ cfip_observe_finish() {
     cfip_check_edge "${byte_pair#* }" || return 1
     printf 'CFIP_LOOP_V1=%d %d %d\n' "$attempted_legs" "$loop_frames" "$loop_received"
   elif [[ $port == 19171 ]]; then
-    if ! cfip_candidate_clear "$byte_edge" "${byte_pair#* }" "${observer_id##* }"; then
+    if ! cfip_candidate_finish; then
       observer_issue=candidate_${candidate_issue:-read}
       return 1
     fi

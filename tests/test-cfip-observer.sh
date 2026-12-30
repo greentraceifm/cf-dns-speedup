@@ -126,6 +126,37 @@ if with_idle | check; then fail competing_established; fi
   reject_final reuse '/^3:/s/ 73$/ 74/'
   reject_final snapshot '/^sl/d'
   reject_final snapshot '/^3:/s/ 73$/ invalid/'
+  (
+    # Simulate a complete private transfer whose exact outbound is still
+    # held in CLOSE_WAIT. The second table is only read after ownership.
+    measure=--measure-retest probe_pid=100 probe_birth=42
+    corroboration=' byte_check=consistent byte_frames=2 edge_reply_bytes=21800000'
+    first='/^3:/s/ 01 / 08 /' final='/^3:/d'
+    owned=1 counter=21800000 time_left=7
+    drill_require_time() { [[ $1 == 7 && $time_left == 7 ]]; }
+    drill_owned_child() { [[ $* == '100 42' && $alive == 1 ]]; }
+    cfip_owns_sockets() { [[ $owned == 1 && $* == '100 73' ]]; }
+    drill_reply_bytes() { [[ $1 == "$pair" && -n $counter ]] && printf '%s' "$counter"; }
+    sleep() { [[ $1 == 1 ]] && filter=$final && alive=${after_sleep:-1}; }
+    check_close() { filter=$first alive=1; cfip_observe_finish >/dev/null; }
+    check_close || fail owned_close_wait_drain
+    measure=--measure-renew check_close || fail owned_renewal_drain
+    if measure=--calibrate-active check_close; then fail non_private; fi
+    if owned=0 check_close; then fail unowned_close; fi
+    if probe_birth=43 check_close; then fail stale_child; fi
+    if after_sleep=0 check_close; then fail child_exited; fi
+    if time_left=0 check_close; then fail deadline; fi
+    if counter=21800001 check_close; then fail changed_counter; fi
+    if counter='' check_close; then fail missing_counter; fi
+    if corroboration='' check_close; then fail missing_final_bytes; fi
+    if first='/^3:/{s/ 01 / 08 /;s/ 73$/ 0/;}' check_close; then fail orphan; fi
+    if first='/^3:/{s/ 01 / 08 /;s/ 73$/ 74/;}' check_close; then fail wrong_inode; fi
+    if first='/^3:/{s/ 01 / 08 /;p;}' check_close; then fail ambiguous_close; fi
+    if first='/^3:/s/ 01 / 05 /' check_close; then fail unexpected_transition; fi
+    for final in "$first" '' '/^3:/s/C351/C352/' '/^sl/d' '/^3:/s/ 73$/ 74/'; do
+      if check_close; then fail unsafe_drain; fi
+    done
+  )
   filter=""
   cfip_observe_finish >/dev/null || fail candidate_finish
   [[ -z $observer_issue ]] || fail stale_issue
