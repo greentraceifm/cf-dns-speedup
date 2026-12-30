@@ -1227,29 +1227,40 @@ passwall_node_degraded_count() {
 }
 
 print_passwall_node_degradation() {
-  local section address count threshold latest_speed latest_status status
+  local section address threshold history now
   section="$(passwall_current_history_section)"
   address="$(passwall_current_address)"
   threshold="${CFST_PASSWALL_DEGRADED_WARN_COUNT:-2}"
-  count="$(passwall_node_degraded_count)"
-  latest_speed="n/a"
-  latest_status="no_history"
-  if [ -n "$section" ] && [ -s "$PASSWALL_NODE_HISTORY_FILE" ]; then
-    latest_speed="$(awk -F '\t' -v section="$section" -v address="$address" 'NR > 1 && (($2 == section && section != "") || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {speed=$9; found=1} END{if(found) print speed; else print "n/a"}' "$PASSWALL_NODE_HISTORY_FILE")"
-    latest_status="$(awk -F '\t' -v section="$section" -v address="$address" 'NR > 1 && (($2 == section && section != "") || (section == "runtime_fallback" && address != "")) && (address == "" || $4 == address) {status=$11; found=1} END{if(found) print status; else print "no_history"}' "$PASSWALL_NODE_HISTORY_FILE")"
-  fi
-  if [ -z "$section" ]; then
-    status="missing_current_node"
-  elif [ "$count" -ge "$threshold" ]; then
-    status="needs_maintenance"
-  elif [ "$count" -gt 0 ]; then
-    status="watch"
-  else
-    status="ok"
-  fi
-  printf 'section\taddress\tlatest_speed_MBps\tlatest_status\tconsecutive_degraded\tthreshold\tstatus\n'
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "${section:-unknown}" "${address:-unknown}" "$latest_speed" "$latest_status" "$count" "$threshold" "$status"
+  now="$(date +%s)" || return 1
+  history="$PASSWALL_NODE_HISTORY_FILE"
+  [ -s "$history" ] || history=/dev/null
+  # Report only. Do not reuse the all-time streak as a current health signal.
+  awk -F '\t' -v section="$section" -v address="$address" -v threshold="$threshold" \
+    -v now="$now" -v max_age="${CFST_PASSWALL_REAL_PASS_MAX_AGE_SECONDS:-21600}" \
+    -v min_speed="${CFST_PASSWALL_NODE_MIN_MBPS:-6.5}" '
+    BEGIN {OFS="\t"; state="no_history"; stamp="n/a"}
+    NR>1 && $2!="" && ($2==section || section=="runtime_fallback") && $4==address {
+      stamp="n/a"; state="invalid_history"
+      raw=$1; gsub(/[-:]/," ",raw)
+      t=mktime(raw " -1")
+      if (t<=0 || t>now || strftime("%Y-%m-%d %H:%M:%S",t)!=$1 || t<=previous) {
+        count=0; next
+      }
+      previous=t; stamp=$1
+      if (now-t>max_age) {state="stale_history"; count=0; next}
+      if ($9!~/^[0-9]+([.][0-9]+)?$/ || ($11!="ok" && $11!="degraded")) {count=0; next}
+      speed=$9; result=$11
+      if (result=="degraded" || speed+0<min_speed) count++; else count=0
+      state=(count>=threshold ? "needs_maintenance" : (count ? "watch" : "ok"))
+    }
+    END {
+      if (section=="" || address=="") state="missing_current_node"
+      print "section","address","latest_speed_MBps","latest_status","consecutive_degraded","threshold","status","observed_at"
+      if (state!="ok" && state!="watch" && state!="needs_maintenance") {
+        speed="n/a"; result=state; count=0
+      }
+      print (section==""?"unknown":section),(address==""?"unknown":address),speed,result,count+0,threshold,state,stamp
+    }' "$history"
 }
 
 passwall_node_degradation_command() {
@@ -4365,6 +4376,52 @@ print_champion_summary() {
   ' "$CHAMPION_POOL_FILE"
 }
 
+print_sync_health() {
+  local latest="$APP_DIR/sidecar-auto-sync.latest.tsv" history="$APP_DIR/sidecar-auto-sync-history.tsv" now
+  now="$(date +%s)" || return 1
+  if [ ! -s "$history" ]; then
+    echo "sidecar_receipt=missing"
+    return
+  fi
+  # Failed attempts append to history without replacing the last success.
+  [ -s "$latest" ] || latest=/dev/null
+  awk -F '\t' -v now="$now" '
+    BEGIN {header="observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail"}
+    function epoch(s,    raw,t) {
+      raw=s; gsub(/[-:]/," ",raw)
+      t=mktime(raw " -1")
+      return t>0 && t<=now && strftime("%Y-%m-%d %H:%M:%S",t)==s ? t : -1
+    }
+    FILENAME==ARGV[1] {
+      if (FNR==1) history_header=($0==header)
+      else {
+        previous=t; t=epoch($1); stamp=$1; status=$2; terminal=$0; fields=NF; detail=$6
+      }
+      next
+    }
+    FNR==1 {latest_header=($0==header)}
+    {rows=FNR; latest=$0}
+    END {
+      n=split(detail,a,"task_id="); id=a[2]
+      start=epoch(substr(id,1,4) "-" substr(id,5,2) "-" substr(id,7,2) " " substr(id,10,2) ":" substr(id,12,2) ":" substr(id,14,2))
+      failed=(status~/^(failed|failed_rolled_back|rollback_failed)$/)
+      known=(status~/^(awaiting_primary_repair_candidate|awaiting_primary_baseline|awaiting_safe_competition_transition|awaiting_multiday_gate|no_candidate|already_present|primary_planned|planned|primary_updated|updated)$/)
+      if (!history_header || fields!=6 || n!=2 || (a[1]!="" && a[1]!~/;$/) ||
+          id!~/^[0-9]+T[0-9]+-[1-9][0-9]*$/ || substr(id,9,1)!="T" || substr(id,16,1)!="-" ||
+          start<=0 || t<start || t-start>1800 || previous>=start ||
+          (!failed && (!known || !latest_header || rows!=2 || latest!=terminal))) {
+        print "sidecar_receipt=invalid"; exit
+      }
+      day=strftime("%Y %m %d",now)
+      due=mktime(day " 04 35 00 -1")
+      if (now<due) due-=86400
+      print "sidecar_observed_at=" stamp
+      if (start<due) print "sidecar_receipt=stale"
+      else if (failed) {print "sidecar_receipt=failed"; print "sidecar_status=" status}
+      else {print "sidecar_receipt=current"; print "sidecar_status=" status}
+    }' "$history" "$latest"
+}
+
 health_check_command() {
   mkdir -p "$APP_DIR"
   {
@@ -4449,8 +4506,11 @@ health_check_command() {
     echo "=== champion-summary ==="
     print_champion_summary
     echo
-    echo "=== summary ==="
-    cat "$LAST_RUN_SUMMARY" 2>/dev/null || true
+    echo "=== daily-sidecar-sync ==="
+    print_sync_health
+    echo "=== legacy-local-scanner (historical only) ==="
+    printf 'legacy_summary_file=%s\n' "$LAST_RUN_SUMMARY"
+    awk '/^finished_at=[0-9: -]+$/ {print "legacy_" $0}' "$LAST_RUN_SUMMARY" 2>/dev/null || true
     echo
     echo "=== lock ==="
     ls -ld "$LOCK_DIR" 2>/dev/null || echo "no_lock"

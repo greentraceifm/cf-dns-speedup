@@ -15,6 +15,11 @@ elif [[ ${1-} == --retention-baseline ]]; then
   accepted_old=("${current_old[@]}")
   sync_sha=$retention_sha
   shift
+elif [[ ${1-} == --health-baseline ]]; then
+  accepted_base=$health_base
+  accepted_old=("$health_main_sha" "${current_old[@]:1}")
+  sync_sha=$retention_sha
+  shift
 elif [[ ${1-} == --reserve-baseline ]]; then
   accepted_base=$reserve_base
   accepted_old=("$reserve_main_sha" "${current_old[@]:1}")
