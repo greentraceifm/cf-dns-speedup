@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-002",
+  "reason": "The health report replayed an obsolete local scan error and an expired proxy streak as current conditions.",
+  "scope": ["VM36 health report", "release baseline", "read-only loader pin"],
+  "risk": "medium",
+  "tests": ["fresh, stale, absent and future observations", "daily receipt rollover", "Linux regression", "VM36 transaction and rollback"],
+  "deploy": ["vm36"],
+  "artifacts": {"vm36": "d2b3a51c51631e01a46ba5ffc30e5c726fd9f7bc3cac77f68f7f4e4ddf5cd7d8"},
+  "rollback": "Under the four release locks verify ownership and restore the prior main script from the transaction backup, baseline 8ce08275080a5c357be8470c00f02931a8e91484. Restore the matching reader pin. Do not restore a historical budget.",
+  "pending": "Require verified CI, transaction receipt and live readback. No scheduler, DNS, qualification or proxy changes."
+}

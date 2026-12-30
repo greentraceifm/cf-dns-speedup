@@ -13,6 +13,8 @@ accepted_old=(
 current_base=ad9de7372bafd3c23d5ea2a7713a4e73ac26439f
 retention_base=a995a090ef4b07cb023c7577d3d8384e5119aca1
 reserve_base=b0bd0e6747d47408995971c6b4bcbda0905f3cb0
+health_base=8ce08275080a5c357be8470c00f02931a8e91484
+health_main_sha=94add91b7a5de8b745e0d18958475eae371f88f90fa5dbd40a94d3ef2f5b8bb3
 reserve_main_sha=4aef6d4f625d795d8644dc8793a9f6c2bcd6dab24d1629e3dbee2214cea2364f
 current_old=(
   190254b1af021fc0c888042f76154e91fa8381960a42842e454d47e937edacc3
@@ -253,6 +255,7 @@ release() (
     "$current_base") pins=("${current_old[@]}");;
     "$retention_base") pins=("${current_old[@]}"); sync_sha=$retention_sha;;
     "$reserve_base") pins=("$reserve_main_sha" "${current_old[@]:1}"); sync_sha=$retention_sha;;
+    "$health_base") pins=("$health_main_sha" "${current_old[@]:1}"); sync_sha=$retention_sha;;
     "$current_base:retention")
       files=(sidecar-auto-sync.sh)
       pins=("$sync_sha")

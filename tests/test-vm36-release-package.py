@@ -199,5 +199,10 @@ class ReserveBaselineSelection(RetentionBaselineSelection):
     pin_field = "RESERVE_OLD"
 
 
+class HealthBaselineSelection(RetentionBaselineSelection):
+    baseline = deploy.HEALTH_BASE
+    pin_field = "HEALTH_OLD"
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -670,7 +670,11 @@ EOF
 CFST_PASSWALL_DEGRADED_WARN_COUNT=2
 passwall_node_degraded_count_result="$(passwall_node_degraded_count)"
 [ "$passwall_node_degraded_count_result" = "2" ] || fail "passwall node degraded count should track latest consecutive lows, got $passwall_node_degraded_count_result"
-print_passwall_node_degradation > "$TMP_DIR/passwall-node-degradation.tsv"
+(date() { command date -d '2026-07-06 09:05:01' +%s; }; print_passwall_node_degradation) > "$TMP_DIR/passwall-node-degradation.tsv"
+awk -F '\t' 'NR==2 && $5==1 && $7=="watch" {ok=1} END{exit !ok}' "$TMP_DIR/passwall-node-degradation.tsv" ||
+  fail "yesterday's lows must not inflate current degradation"
+printf '2026-07-06 09:10:00\tsectionA\tauto3\tauto3.example.test\t443\t5242880\t3.1\t1650000\t1.57\t200\tdegraded\n' >> "$PASSWALL_NODE_HISTORY_FILE"
+(date() { command date -d '2026-07-06 09:10:01' +%s; }; print_passwall_node_degradation) > "$TMP_DIR/passwall-node-degradation.tsv"
 awk -F '\t' 'NR == 2 && $1 == "sectionA" && $3 == "1.57" && $5 == "2" && $7 == "needs_maintenance" {found=1} END {exit found ? 0 : 1}' "$TMP_DIR/passwall-node-degradation.tsv" \
   || fail "passwall node degradation report should flag maintenance after repeated lows"
 pass "passwall node degradation reports consecutive low-throughput observations"
@@ -1018,12 +1022,36 @@ EOF
 CFST_PASSWALL_DEGRADED_WARN_COUNT=2
 passwall_node_degraded_count_result="$(passwall_node_degraded_count)"
 [ "$passwall_node_degraded_count_result" = "2" ] || fail "runtime fallback degradation count should use the active runtime address"
-print_passwall_node_degradation > "$TMP_DIR/passwall-runtime-degradation.tsv"
+(date() { command date -d '2026-07-05 15:05:00' +%s; }; print_passwall_node_degradation) > "$TMP_DIR/passwall-runtime-degradation.tsv"
 awk -F '\t' 'NR == 2 && $1 == "runtime_fallback" && $2 == "104.17.10.9" && $3 == "1.53" && $5 == "2" && $7 == "needs_maintenance" {found=1} END {exit found ? 0 : 1}' "$TMP_DIR/passwall-runtime-degradation.tsv" \
   || fail "runtime fallback degradation report should flag repeated low throughput"
 passwall_stable_repair_degraded_count_result="$(date() { command date -d '2026-07-05 15:06:00' +%s; }; passwall_stable_repair_degraded_count)"
 [ "$passwall_stable_repair_degraded_count_result" = "2" ] || fail "stable repair should count only the active runtime fallback history"
 pass "runtime fallback degradation history is isolated and actionable"
+(
+  date() { command date -d "$clock" +%s; }
+  clock='2026-12-30 17:00:00'
+  print_passwall_node_degradation | awk -F '\t' 'NR==2 && $3=="n/a" && $5==0 && $7=="stale_history" && $8=="2026-07-05 15:05:00" {ok=1} END{exit !ok}' ||
+    fail "old runtime history must be dated, not actionable"
+  clock='2026-07-05 15:04:59'
+  print_passwall_node_degradation | grep -q 'invalid_history' || fail "future history accepted"
+  clock='2026-12-30 17:00:00'
+  PASSWALL_NODE_HISTORY_FILE=/dev/null
+  print_passwall_node_degradation | grep -q 'no_history' || fail "no samples treated as healthy"
+  APP_DIR="$TMP_DIR/health"
+  mkdir "$APP_DIR"
+  print_sync_health | grep -qx 'sidecar_receipt=missing' || fail "missing sync receipt"
+  receipt="$APP_DIR/sidecar-auto-sync.latest.tsv"
+  printf 'observed_at\tstatus\tcandidate_ip\trecord_name\tprevious_ip\tdetail\n2026-12-30 04:36:23\talready_present\t\t\t\tprivate\n' > "$receipt"
+  summary=$(print_sync_health)
+  [[ $summary == *sidecar_receipt=current* && $summary == *sidecar_status=already_present* && $summary != *private* ]] ||
+    fail "current sync receipt and redaction"
+  clock='2026-12-31 04:35:00'
+  print_sync_health | grep -qx 'sidecar_receipt=stale' || fail "previous sync presented as current"
+  printf 'extra\n' >> "$receipt"
+  print_sync_health | grep -qx 'sidecar_receipt=invalid' || fail "ambiguous sync receipt"
+)
+pass "daily sync and observation freshness are independent"
 current_passwall_node="slowNode"
 current_acl_node="slowNode"
 passwall_restart_for_node_benchmark() { :; }
