@@ -758,7 +758,32 @@ ${new/1002/1003}"
   ( byte_valid=0; [[ $(drill_byte_result) == *" byte_issue=progress" ]] ) || fail invalid_progress
   ( byte_frames=1; [[ $(drill_byte_result) == *" byte_issue=few_frames" ]] ) || fail invalid_frames
   ( local_port=4001; [[ $(drill_byte_result) == *" byte_issue=port" ]] ) || fail invalid_port
-  ( table=""; [[ $(drill_byte_result) == *" byte_issue=counter_read" ]] ) || fail counter_missing
+  check_counter_failure() (
+    local table=$1 reason=$2
+    [[ $(drill_byte_result) == *" byte_issue=counter_final_$reason" ]] || fail "final $reason"
+    byte_frames=0 last_size=0 last_reply=0
+    if drill_note_bytes "$byte_pair"; then fail "accepted $reason"; fi
+    [[ $byte_issue == "counter_live_$reason" && $byte_frames == 0 && $last_reply == 0 ]] ||
+      fail "live $reason"
+  )
+  check_counter_failure "" missing
+  check_counter_failure "$fixture_reply"$'\n'"$fixture_reply" duplicate
+  check_counter_failure "${fixture_reply/dport=1002/dport=1001}" reverse
+  check_counter_failure "${fixture_reply/bytes=6000/bytes=6000 [UNREPLIED]}" untracked
+  check_counter_failure "${fixture_reply% packets=600*}" format
+  check_counter_failure "${fixture_reply/packets=100/packets=?}" format
+  check_counter_failure "${fixture_reply/22000000/0x3}" format
+  check_counter_failure "${fixture_reply/22000000/0}" zero
+  check_counter_failure "${fixture_reply/22000000/999999999}" range
+  check_counter_failure "$fixture_reply bytes=1" ambiguous
+  (
+    drill_timeout() { printf '22000000\n'; return "$test_rc"; }
+    test_rc=124; check_counter_failure "" timeout
+    test_rc=137; check_counter_failure "" killed
+    test_rc=2; check_counter_failure "" read
+    drill_timeout() { printf 'private\n'; }
+    check_counter_failure "" read
+  )
   [[ $(drill_byte_result) == *" byte_issue=counter_range" ]] || fail counter_range
   drill_poll_init
   [[ ! -e $tmp/poll ]] || fail timer_residue

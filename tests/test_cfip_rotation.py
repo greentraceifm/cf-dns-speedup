@@ -173,6 +173,18 @@ class Rotation(unittest.TestCase):
             self.assertEqual(report["status"], "rejected")
             self.assertNotIn("private", json.dumps(report))
 
+    def test_counter_rejections_are_bounded_and_never_samples(self):
+        for phase in ("live", "final"):
+            for cause in ("missing", "duplicate", "reverse", "untracked", "format", "zero", "range",
+                          "ambiguous", "timeout", "killed", "read", "secret", "read\nCAL_BYTE_REJECT=pair"):
+                code = f"counter_{phase}_{cause}"
+                report = dict(mode="isolated")
+                raw = f"CAL_BYTE_REJECT={code} frames=0\nERROR: calibration byte attribution rejected\nDRILL_RC=1"
+                rot.record_response(report, raw.encode(), NOW)
+                self.assertEqual(report["status"], "rejected")
+                self.assertNotIn("samples", report)
+                self.assertEqual(report.get("byte_issue"), None if cause == "secret" or "\n" in cause else code)
+
     def test_skip_preserves_original_expiry_only(self):
         prior = dict(ip=IP, start=NOW-18000, floor=4)
         rows = [dict(ip=IP, epoch=NOW-18000)]

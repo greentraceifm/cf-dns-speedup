@@ -20,6 +20,10 @@ OBSERVER = TOOLS.parent / "lib/cfip-observer-v1.sh"
 GATE = "fac40e6cfb99bbbc85758fab14a2e115cc9f5e685be063de27f4527cb98b92c4"
 ORDER = ("incumbent", "candidate", "candidate", "incumbent")
 CAL_ORDER = ("production", "incumbent", "incumbent", "production")
+BYTE_ISSUE = (
+    r"frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size|identity|"
+    r"counter_(?:live|final)_(?:missing|duplicate|reverse|untracked|format|zero|range|ambiguous|timeout|killed|read)"
+)
 DNS_FAILURE = re.compile(
     r"slot=(auto[1-4]?) resolver=(127\.0\.0\.1|192\.168\.1\.1|1\.1\.1\.1) "
     r"attempt=([123]) reason=(timeout|NXDOMAIN|SERVFAIL|invalid_or_failed)")
@@ -407,7 +411,7 @@ def parse(lines, incumbent, candidate, start, end, *, calibration=False, failed=
         proof = re.fullmatch(r"byte_check=consistent byte_frames=([0-9]{1,5}) edge_reply_bytes=([0-9]{1,12})", match[4])
         if not proof:
             issue = re.fullmatch(r"byte_check=unknown byte_frames=[0-9]{1,5} byte_issue="
-                                 r"(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size)", match[4])
+                                 rf"({BYTE_ISSUE})", match[4])
             raise ReceiptError("byte_" + issue[1] if issue else "byte_evidence", leg, role)
         epoch, elapsed, speed = int(match[1]), float(match[2]), float(match[3])
         if epoch < last_end or not 0 < elapsed <= 35 or epoch + elapsed > end + 5:
@@ -791,7 +795,7 @@ def record_response(result, raw, end):
         if result["reason"] == "calibration_byte_attribution":
             codes = [s for s in lines if s.startswith("CAL_BYTE_REJECT=")]
             if len(codes) == 1 and (match := re.fullmatch(
-                    r"CAL_BYTE_REJECT=(frame_lost|few_frames|counter_read|counter_range|port|progress|pair|size|identity) "
+                    rf"CAL_BYTE_REJECT=({BYTE_ISSUE}) "
                     r"frames=([0-9]{1,5})", codes[0])):
                 result.update(byte_issue=match[1], byte_frames=int(match[2]))
                 causes = [s for s in lines if s.startswith("FLOW_REJECT=")]

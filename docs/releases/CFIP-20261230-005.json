@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-005",
+  "reason": "An isolated candidate completed its body with zero attributed frames. The old counter_read receipt cannot identify the failed check.",
+  "scope": ["on-demand VM36 probe", "local rotation receipt parser"],
+  "risk": "medium",
+  "tests": ["live and final counter rejection matrix", "failed producer with numeric prefix", "bounded receipt parsing", "Linux strict CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Use executor and parser from 8b7dc750decb3a4c7478fb80be7237681afc0a05 together. Preserve receipts, budget and cooldown.",
+  "pending": "Fresh L2 evidence only after CI. Do not reclassify historical rejections, restart scheduling or use L2 for failover."
+}

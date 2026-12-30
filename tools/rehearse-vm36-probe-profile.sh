@@ -828,16 +828,40 @@ drill_flow_pair() {
 }
 
 drill_reply_bytes() {
-  local dial=${1#* }
-  drill_timeout 3 awk -v host="${dial%:*}" -v port="${dial##*:}" -v edge="$byte_edge" '
+  local dial=${1#* } result rc=0
+  # Only a complete read may return a number. Never forward raw table fields.
+  result=$(drill_timeout 3 awk -v host="${dial%:*}" -v port="${dial##*:}" -v edge="$byte_edge" '
     $1=="ipv4" && $3=="tcp" && $7=="src=" host && $8=="dst=" edge &&
     $9=="sport=" port && $10=="dport=443" {
-      if(++n!=1 || $13!="src=" edge || $14!="dst=" host || $15!="sport=443" ||
-         $16!="dport=" port || $18!~/^bytes=[1-9][0-9]*$/ || length($18)>14)bad=1
+      if(++n!=1)next
+      if(/\[(UNREPLIED|(HW_)?OFFLOAD)\]/)issue="untracked"
+      else if(NF<18 || $11!~/^packets=[1-9][0-9]*$/ || $12!~/^bytes=[1-9][0-9]*$/ ||
+              $13!~/^src=/ || $14!~/^dst=/ || $15!~/^sport=/ || $16!~/^dport=/ ||
+              $17!~/^packets=[0-9]+$/ || $18!~/^bytes=[0-9]+$/)issue="format"
+      else if($13!="src=" edge || $14!="dst=" host || $15!="sport=443" ||
+              $16!="dport=" port)issue="reverse"
+      else if($17=="packets=0" || $18=="bytes=0")issue="zero"
+      else if($17~/^packets=0/ || $18~/^bytes=0/)issue="format"
+      else if(length($18)>14 || substr($18,7)+0>26214400)issue="range"
+      for(i=19;!issue && i<=NF;i++)if($i~/^(bytes|packets|src|dst|sport|dport)=/ ||
+          ($i~/^zone=/ && $i!="zone=0"))issue="ambiguous"
       value=substr($18,7)
     }
-    END {if(n!=1 || bad)exit 1; print value}
-  ' /proc/net/nf_conntrack 2>/dev/null
+    END {if(!n)print "missing"; else if(n>1)print "duplicate"; else if(issue)print issue; else print value}
+  ' /proc/net/nf_conntrack 2>/dev/null) || rc=$?
+  case $rc in
+    0)
+      if [[ $result =~ ^[1-9][0-9]{0,7}$ ]]; then printf '%s\n' "$result"; return 0; fi
+      case $result in
+        missing|duplicate|reverse|untracked|format|zero|range|ambiguous) ;;
+        *) result=read ;;
+      esac ;;
+    124) result=timeout ;;
+    137) result=killed ;;
+    *) result=read ;;
+  esac
+  printf '%s\n' "$result"
+  return 1
 }
 
 drill_reset_body() {
@@ -870,7 +894,7 @@ drill_note_bytes() {
     return 0
   fi
   if [[ -z $pair ]]; then pair=$(drill_flow_pair) || { byte_issue=pair; return 1; }; fi
-  reply=$(drill_reply_bytes "$pair") || { byte_issue=counter_read; return 1; }
+  reply=$(drill_reply_bytes "$pair") || { byte_issue=counter_live_$reply; return 1; }
   [[ -z $byte_pair || $pair == "$byte_pair" ]] || { byte_issue=pair; return 1; }
   (( size >= last_size && reply >= last_reply && reply >= size && reply <= 26214400 )) ||
     { byte_issue=progress; return 1; }
@@ -900,7 +924,7 @@ drill_byte_result() {
   if (( !byte_valid )); then issue=${byte_issue:-frame_lost}
   elif (( byte_frames < 2 )); then issue=few_frames
   elif [[ $byte_pair != "127.0.0.1:$local_port "* ]]; then issue=port
-  elif ! reply=$(drill_reply_bytes "$byte_pair"); then issue=counter_read
+  elif ! reply=$(drill_reply_bytes "$byte_pair"); then issue=counter_final_$reply
   elif (( reply < last_reply || reply < 20971520 || reply > 26214400 )); then issue=counter_range
   else
     printf ' byte_check=consistent byte_frames=%d edge_reply_bytes=%d' "$byte_frames" "$reply"
