@@ -5,6 +5,7 @@ set -eu
 export LC_ALL=C
 app=/root/cf-dns-speedup
 expected=94add91b7a5de8b745e0d18958475eae371f88f90fa5dbd40a94d3ef2f5b8bb3
+health_release=048c3586ec0c96181b5006bfe16931216a4de67478035e3d04cfe768b2cc786d
 
 stable_verdict() {
     awk -F '\t' '
@@ -69,7 +70,8 @@ stable_live() {
     attempt=1
     while :; do
         if [ ! -f "$app/cf-dns-speedup.sh" ] || [ -L "$app/cf-dns-speedup.sh" ] ||
-           ! digest=$(sha256sum <"$app/cf-dns-speedup.sh") || [ "${digest%% *}" != "$expected" ]; then
+           ! digest=$(sha256sum <"$app/cf-dns-speedup.sh") ||
+           { [ "${digest%% *}" != "$expected" ] && [ "${digest%% *}" != "$health_release" ]; }; then
             verdict='unknown reason=unreviewed_loader'
         elif report=$(timeout 45 bash "$app/cf-dns-speedup.sh" passwall-stable-pool-audit 2>&1); then
             verdict=$(printf '%s\n' "$report" | stable_verdict)
