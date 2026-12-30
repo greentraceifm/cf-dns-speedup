@@ -86,9 +86,17 @@ jobs:
           (cd "$lab" && echo 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  xray.zip' | sha256sum -c -)
           unzip -p "$lab/xray.zip" xray > "$lab/xray"
           chmod 0555 "$lab/xray"
+          install -m 0555 "$lab/xray" "$RUNNER_TEMP/cfip-generator-xray"
+          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
+            https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip -o "$lab/current.zip"
+          (cd "$lab" && echo '70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e  current.zip' | sha256sum -c -)
+          unzip -p "$lab/current.zip" xray > "$lab/current"
+          (cd "$lab" && echo '1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd  current' | sha256sum -c -)
+          chmod 0555 "$lab/current"
+          for binary in xray current; do
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=16m --memory 256m --pids-limit 128 \
-            --mount "type=bind,src=$lab/xray,dst=/lab/xray,readonly" \
+            --mount "type=bind,src=$lab/$binary,dst=/lab/xray,readonly" \
             --mount "type=bind,src=$lab/cfip-diag-v2,dst=/lab/cfip-diag-v2,readonly" \
             --mount "type=bind,src=$lab/curl,dst=/lab/curl,readonly" \
             --mount "type=bind,src=$GITHUB_WORKSPACE/tools/cfip_flow_v2.py,dst=/lab/cfip_flow_v2.py,readonly" \
@@ -96,9 +104,9 @@ jobs:
             --mount "type=bind,src=$GITHUB_WORKSPACE/tests/test-xray-client-route.py,dst=/lab/test.py,readonly" \
             python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 \
             python -B /lab/test.py
+          done
           shellcheck tests/test-cfip-marked-route.sh
           bash tests/test-cfip-marked-route.sh "$lab"
-          install -m 0555 "$lab/xray" "$RUNNER_TEMP/cfip-generator-xray"
           python3 -B tests/test-passwall-generator-fullsystem.py --test-guard \
             python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 

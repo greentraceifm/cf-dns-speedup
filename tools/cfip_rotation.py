@@ -780,6 +780,9 @@ def record_response(result, raw, end):
             return
     if rc != 0:
         result["reason"] = "drill_failed" if rc is not None else "missing_terminal"
+        if rc == 1 and len(lines) >= 2 and lines[-2].endswith(" ERROR: Xray differs from reviewed binary"):
+            result["reason"] = "unreviewed_xray"
+            return
         for issue in ("production peer", "isolated peer", "byte attribution", "environment", "flow identity"):
             if any(line.endswith(f"calibration {issue} rejected") for line in lines):
                 result["reason"] = "calibration_" + issue.replace(" ", "_")

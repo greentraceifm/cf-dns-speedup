@@ -1084,8 +1084,11 @@ mapfile -d '' -t args <"/proc/$pid/cmdline"
 drill_stat "$pid" || die "missing live process"
 birth=$proc_birth
 parser="/proc/$pid/exe"
-[[ $(sha256sum <"$parser") == 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d  -' ]] ||
-  die "Xray differs from reviewed binary"
+case "$(sha256sum <"$parser")" in
+  'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d  -') reviewed_xray=26.11.9 ;;
+  '1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd  -') reviewed_xray=26.12.22 ;;
+  *) die "Xray differs from reviewed binary" ;;
+esac
 test_listener_count() {
   drill_timeout 3 netstat -lnt | awk '$1=="Proto" {header=1}
     $1 ~ /^tcp/ && $4 ~ /:(19170|19171)$/ {n++} END {if (!header) exit 1; print n+0}'
@@ -1121,7 +1124,7 @@ calibration_environment() {
   local pw xr deps binary
   pw=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) || return 1
   xr=$(drill_timeout 4 "$parser" version) || return 1
-  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == 'Xray 26.11.9 '* ]] || return 1
+  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == "Xray $reviewed_xray "* ]] || return 1
   binary=$(sha256sum <"$parser") || return 1
   deps=$(sha256sum "$(command -v curl)" "$(command -v bash)" "$(command -v jq)" \
     "$(command -v flock)" "$(command -v awk)") || return 1

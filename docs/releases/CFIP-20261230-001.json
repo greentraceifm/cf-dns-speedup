@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-001",
+  "reason": "The VM36 executable changed to upstream Xray 26.12.22. A rejected preflight was reported as a generic drill failure.",
+  "scope": ["local L2 executor", "diagnostic receipt", "offline CI"],
+  "risk": "medium",
+  "tests": ["upstream zip and executable SHA256", "test_cfip_rotation.py", "two offline routing builds", "Linux strict CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the executor, receipt classifier and CI from 9f0d8da14999554ce05a0c5c45af6dcb2cb88851. Never change the installed core or reuse the old environment pin.",
+  "pending": "Require offline CI before L2 measurement. No new schedule, production attribution, automatic change or new qualification."
+}

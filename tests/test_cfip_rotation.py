@@ -612,6 +612,13 @@ echo ready=$CFIP_PHASE_WAIT
             self.assertEqual(report["receipt_error"], code)
             self.assertNotIn("failed_leg", report)
 
+    def test_binary_change_is_an_explicit_rejection(self):
+        report = {}
+        rot.record_response(report, b"2026-12-30 17:13:57 ERROR: Xray differs from reviewed binary\nDRILL_RC=1\n", NOW)
+        self.assertEqual((report["status"], report["reason"], report["reservation_seen"]),
+                         ("rejected", "unreviewed_xray", False))
+        self.assertNotIn("samples", report)
+
     def test_redacted_timeout(self):
         raw = (b"2026-12-13 20:53:34 using PassWall runtime JSON fallback: global.json\n"
                b"slot=auto1 resolver=1.1.1.1 attempt=1 reason=timeout\n"
