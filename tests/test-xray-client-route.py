@@ -1322,7 +1322,7 @@ def check_target_rejection(pid, password, target_port, context):
             raise EvidenceError("unexpected dial during destination rejection")
 
 
-def exercise_transport(transport):
+def exercise_transport(transport, dial_module):
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         d = Path(work)
         cert, key = d / "cert.pem", d / "key.pem"
@@ -1564,7 +1564,8 @@ def exercise_transport(transport):
                 logs = (d / "info").read_text().splitlines()
                 failed = read_trace((d / "access").read_text().splitlines(), logs, Job(TEST_PORT, CANDIDATE, outage),
                                     only(caller, "authenticated outage caller"), origin_port)
-                attempt = f"[{failed.session}] transport/internet/tcp: dialing TCP to tcp:{CANDIDATE}:{UPSTREAM_PORT}"
+                attempt = (f"[{failed.session}] transport/internet/{dial_module}: "
+                           f"dialing TCP to tcp:{CANDIDATE}:{UPSTREAM_PORT}")
                 if failed.dials or not any(line.endswith(attempt) for line in logs):
                     raise EvidenceError("outage did not fail during the candidate dial")
                 batch(pid, [Job.new(ORDINARY_PORT, NORMAL)])
@@ -1614,12 +1615,14 @@ def run():
     if os.getuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("run unprivileged with Docker --network none")
     with XRAY.open("rb") as binary:
-        if hashlib.file_digest(binary, "sha256").hexdigest() not in (
-            XRAY_SHA, "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd"
-        ):
+        dial_module = {
+            XRAY_SHA: "tcp",
+            "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd": "raw",
+        }.get(hashlib.file_digest(binary, "sha256").hexdigest())
+        if not dial_module:
             raise RuntimeError("binary differs from the VM36 build under review")
     for transport in ("ws", "raw"):
-        exercise_transport(transport)
+        exercise_transport(transport, dial_module)
 
 
 if __name__ == "__main__":
