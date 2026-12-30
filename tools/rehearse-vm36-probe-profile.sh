@@ -862,6 +862,13 @@ drill_note_bytes() {
   if [[ $measure == --calibrate-active ]] && (( size == object_bytes && byte_frames >= 2 )); then
     return 0
   fi
+  # A private download can finish during netstat. Only an unchanged, already
+  # observed pair may use the terminal counter check instead of a new frame.
+  if [[ ( $measure == --measure-retest || $measure == --measure-renew ) &&
+        -n $pair && $pair == "$byte_pair" && -n ${observer_id:-} ]] &&
+      (( size == object_bytes && byte_valid && byte_frames >= 2 && observer_frames == byte_frames )); then
+    return 0
+  fi
   if [[ -z $pair ]]; then pair=$(drill_flow_pair) || { byte_issue=pair; return 1; }; fi
   reply=$(drill_reply_bytes "$pair") || { byte_issue=counter_read; return 1; }
   [[ -z $byte_pair || $pair == "$byte_pair" ]] || { byte_issue=pair; return 1; }

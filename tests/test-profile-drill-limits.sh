@@ -726,6 +726,22 @@ ${new/1002/1003}"
       ( export "$change"; if drill_body_complete; then fail premature_completion; fi )
     done
   )
+  for mode in --measure-retest --measure-renew; do
+    (
+      measure=$mode object_bytes=4 byte_valid=1
+      observer_frames=2 observer_id=fixture
+      cfip_observe_frame() { return 1; } # Client has exited by the second size read.
+      if drill_body_complete; then fail early_private_completion; fi
+      printf 'abcd' >"$tmp/body"
+      drill_note_bytes "$byte_pair" || fail private_completion_during_netstat
+      [[ $byte_frames == 2 && $last_size == 3 && $last_reply == 200 ]] || fail synthetic_progress
+      if drill_note_bytes '127.0.0.1:4001 192.0.2.9:1002'; then fail changed_private_pair; fi
+      for change in 'byte_frames=1' 'observer_frames=1' 'observer_id=' 'object_bytes=5' 'byte_valid=0'; do
+        ( export "$change"; if drill_note_bytes "$byte_pair"; then fail incomplete_private_identity; fi )
+      done
+      printf 'abc' >"$tmp/body"
+    )
+  done
   (
     measure=--calibrate-active object_bytes=3
     drill_flow_pair() { return 1; }

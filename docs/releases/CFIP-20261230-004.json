@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-004",
+  "reason": "An isolated incumbent leg ended with process identity rejection after three progress frames. A reproducible completion race exists between the body precheck and netstat. The live cause is not independently proven.",
+  "scope": ["private L2 retest and renewal only"],
+  "risk": "medium",
+  "tests": ["private_completion_during_netstat failed before patch", "missing frames and changed pair rejection", "profile limits", "observer identity", "Linux strict CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the executor from 23f0a7ecfb7f9a22a30ecfadfa5aee7ad2160572. Preserve prior rejections and budget.",
+  "pending": "Requires a fresh isolated measurement after cooldown and CI. No replay, L3, DNS action or new scheduled task."
+}
