@@ -78,6 +78,7 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
             covered.add(ip)
 
     deadlines, renewals, cross_day, fresh, gaps = {}, {}, {}, {}, {}
+    full_rechecks = {}
     for row in retained:
         ip, expiry = row["ip"], row["expires"]
         floor = row["minimum"]
@@ -99,6 +100,12 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
                 and prior["samples"][0]["peer"] == active and prior["floor"] >= 2
                 and prior["expires"] > now):
             renewals[ip] = prior["expires"]
+        # Match the dynamic queue's final-hour revisit. Neither a partial
+        # group nor a two-leg trial can seed another two-leg renewal.
+        if (prior and prior["status"] in ("candidate_only", "renewed")
+                and prior["level"] == "L2" and prior["environment"] == current
+                and prior["floor"] >= 2 and prior["expires"] == prior["start"]+q.TTL):
+            full_rechecks[ip] = prior["expires"]
         fresh[ip] = prior["start"]+q.TTL if prior else now
 
     # Keep a full next-day retest ahead of a trial that would break its evidence chain.
@@ -126,6 +133,8 @@ def replay(now: int, slots: dict, retained: list[dict], records: list[dict], cur
                     continue
             if schedule.FINISH < renewal-tick <= schedule.WINDOW:
                 choices.append((1, min(renewal, deadlines[ip]), row["rank"], "renew", ip, 1))
+            elif ip in full_rechecks and schedule.FINISH < full_rechecks[ip]-tick <= schedule.WINDOW:
+                choices.append((2, min(full_rechecks[ip], deadlines[ip]), row["rank"], "test", ip, 2))
             elif ip not in cross_day and tick >= fresh[ip]:
                 choices.append((3, deadlines[ip], row["rank"], "test", ip, 2))
         # The existing single-pair windows reserve a place for calibration even with no inventory.

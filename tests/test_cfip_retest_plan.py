@@ -32,6 +32,42 @@ class Plan(unittest.TestCase):
         self.assertFalse(result["apply"])
         self.assertEqual(result["production_samples"], 0)
 
+    def test_partial_group_gets_a_full_retest_before_discovery(self):
+        # A 21:17 observation is due after 02:17. 02:40 is reserved for
+        # calibration; 03:10 is the last free tick before inventory expiry.
+        now = DAY+160*60
+        start = DAY-163*60
+        intent, result = fixture(start)
+        result.update(status="candidate_only", samples=result["samples"][1:3],
+                      complete_legs=3, observed_bytes=3*20971520+100,
+                      incumbent_failure=dict(role="incumbent", failed_leg=4, received=100,
+                                             file_bytes=100, curl_rc=28, http=200, reason="curl_timeout"))
+        partial = q.receipt(intent, result)
+        row = dict(self.row, expires=DAY+236*60, rank=5)
+        other = dict(row, rank=1, ip="104.17.4.7")
+        for prior in (partial, q.receipt(*fixture(start, renewal=True))):
+            replay = self.replay(now=now, retained=[other, row], records=[prior])
+            self.assertEqual([(j["start"], j["reason"], j["cost"]) for j in replay["jobs"] if j["ip"] == IP],
+                             [(DAY+190*60, "test", 2*schedule.GROUP)])
+            self.assertFalse(replay["cross_day_due"] or replay["apply"] or replay["production_samples"])
+            self.assertEqual(replay["jobs"][0]["reason"], "calibrate")
+
+    def test_partial_retest_window_and_guards(self):
+        tick = DAY+190*60
+        row = dict(self.row, expires=DAY+236*60)
+        for remaining, eligible in ((schedule.WINDOW+1, False), (schedule.WINDOW, True),
+                                    (schedule.FINISH+1, True), (schedule.FINISH, False)):
+            prior = q.receipt(*fixture(tick+remaining-q.TTL, renewal=True))
+            def jobs(**opts):
+                args = dict(now=tick, retained=[row], records=[prior])
+                return [j for j in self.replay(**dict(args, **opts))["jobs"] if j["ip"] == IP]
+            with self.subTest(remaining=remaining):
+                self.assertEqual(bool(jobs()), eligible)
+                self.assertFalse(jobs(records=[dict(prior, floor=1.99)]))
+                self.assertFalse(jobs(retained=[dict(row, expires=tick+schedule.FINISH)]))
+                self.assertFalse(jobs(reserved=schedule.SHADOW_LIMIT-schedule.GROUP))
+                self.assertFalse(jobs(busy=True))
+
     def test_defer_without_spending_tomorrows_budget(self):
         now = DAY+22*3600
         result = self.replay(now=now, records=[q.receipt(*fixture(now-350))],
