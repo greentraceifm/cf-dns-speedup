@@ -14,7 +14,7 @@ health_snapshot() {
     [[ ${#lines[@]} == 5 ]] || return 1
     for j in 0 1 2 3 4; do
         name=auto
-        if ((j)); then name+=$j; fi
+        if ((j)); then name="auto$j"; fi
         line=${lines[j]}
         ip=${line#*127.0.0.1=}
         ip=${ip%% *}
