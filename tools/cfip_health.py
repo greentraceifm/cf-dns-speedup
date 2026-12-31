@@ -1,7 +1,11 @@
 """Five-slot shadow health. Fixed HEAD checks never establish forwarding quality."""
 import argparse
+from collections import Counter
+import hashlib
+from itertools import combinations
 import json
 import math
+import re
 from statistics import median
 import time
 
@@ -127,14 +131,121 @@ def live() -> dict:
     return report(slots, rows, end, "direct_head")
 
 
+def slot_id(ip: str) -> str:
+    return hashlib.sha256(ip.encode("ascii")).hexdigest()[:16]
+
+
+def parse_attempt(raw: str, epoch: int) -> tuple[int, str, str, str]:
+    stamp, rc, http, tcp, tls, first, total, phase, pop = raw.split(",")
+    if (not re.fullmatch(r"[0-9]{10}", stamp) or not epoch <= int(stamp) < epoch+55
+            or not re.fullmatch(r"0|[1-9][0-9]{0,2}", rc) or int(rc) > 255
+            or not re.fullmatch(r"[0-9]{3}", http) or not re.fullmatch(r"-|[A-Z]{3}", pop)
+            or phase != "ok" and pop != "-"):
+        raise ValueError("invalid attempt")
+    times = [tcp, tls, first, total]
+    if phase == "unmeasured":
+        if http != "000" or times != ["-"]*4:
+            raise ValueError("invalid missing measurement")
+    elif not all(re.fullmatch(r"[0-9]{1,2}\.[0-9]{6}", t) for t in times):
+        raise ValueError("invalid timing")
+    elif phase not in ("peer", "unknown"):
+        milestones = [float(t) for t in times]
+        if any(t > milestones[-1] for t in milestones[:-1]) or any(
+                b and (not a or a > b) for a, b in zip(milestones[:2], milestones[1:3])):
+            raise ValueError("inconsistent timing")
+        if rc == "28":
+            expected = ("before_tcp" if not float(tcp) else "before_tls" if not float(tls)
+                        else "before_reply" if not float(first) else "after_reply")
+        else:
+            expected = {"7": "connect", "35": "tls", "0": "ok" if http == "200" else "http"}.get(rc)
+        if phase != expected or (phase == "ok" and not 0 < float(tcp) <= float(tls) <= float(first) <= float(total)):
+            raise ValueError("inconsistent phase")
+    return int(stamp), rc, phase, pop
+
+
+def phase_summary(lines: list[str], slots: dict, now: int) -> dict:
+    """Compare the current slot set within serial rounds; never impute a missing suffix."""
+    validated_slots(slots)
+    phases = {k: Counter() for k in NAMES}
+    pops = {k: Counter() for k in NAMES}
+    pairs = {f"{a}/{b}": Counter(both_marked=0, same_marker=0, both_failed=0)
+             for a, b in combinations(NAMES, 2)}
+    prior = matched = last = 0
+    for line in lines:
+        schema, stamp, *fields = line.split()
+        if schema != "schema=cfip.head.v1" or not re.fullmatch(r"epoch=[0-9]{10}", stamp):
+            raise ValueError("invalid header")
+        epoch = int(stamp[6:])
+        if not last < epoch <= now+5:
+            raise ValueError("invalid clock")
+        prior = epoch
+        outcomes = {}
+        current = True
+        last = epoch
+        for name, field in zip(NAMES, fields, strict=True):
+            tag, raw = field.split(":")
+            if not re.fullmatch(name+r"=[a-f0-9]{16}", tag):
+                raise ValueError("invalid slot")
+            current &= tag == name+"="+slot_id(slots[name])
+            attempts = [parse_attempt(item, epoch) for item in raw.split(";")]
+            if not 1 <= len(attempts) <= 3:
+                raise ValueError("invalid count")
+            for i, (start, rc, phase, _) in enumerate(attempts):
+                if start < last + (2 if i else 0) or start > now+5:
+                    raise ValueError("inconsistent times")
+                last = start
+                retry = rc in ("7", "28", "35") and phase not in ("peer", "unknown")
+                if i < 2 and retry != (i < len(attempts)-1):
+                    raise ValueError("invalid retry")
+            outcomes[name] = attempts
+        if not current:
+            continue
+        matched += 1
+        for name, attempts in outcomes.items():
+            phases[name].update(a[2] for a in attempts)
+            pops[name][attempts[-1][-1]] += 1
+        for a, b in combinations(NAMES, 2):
+            pair = pairs[f"{a}/{b}"]
+            left, right = outcomes[a][-1], outcomes[b][-1]
+            if "-" not in (left[-1], right[-1]):
+                pair["both_marked"] += 1
+                pair["same_marker"] += int(left[-1] == right[-1])
+            if all(len(outcomes[k]) == 3 and outcomes[k][-1][2] in (
+                    "connect", "tls", "before_tcp", "before_tls", "before_reply", "after_reply") for k in (a, b)):
+                pair["both_failed"] += 1
+    if not matched or not current or now-prior > 120:
+        raise ValueError("no current measurement")
+    return dict(schema="cfip.head.summary.v1", path="direct_head", apply=False, epoch=prior,
+                rounds=matched, excluded=len(lines)-matched, phases=phases, markers=pops, pairs=pairs)
+
+
+def read_phases() -> dict:
+    _, start, before = source.read_live_slots()
+    raw = source._read_bytes(source.VM36+" --stdin", timeout=15, payload=b"""set -eu
+[ ! -L /tmp/cfip-health ] || exit 1
+cd /tmp/cfip-health
+[ -f phases ] && [ ! -L phases ] && [ ! -L phases.previous ] || exit 1
+if [ -f phases.previous ]; then
+    tail -n 360 phases.previous
+fi
+tail -n 360 phases
+""")
+    _, end, after = source.read_live_slots()
+    if before != after or not 0 <= end-start <= 90 or abs(time.time()-end) > 90 or not raw.endswith(b"\n"):
+        raise ValueError("unstable history")
+    return phase_summary(raw.decode("ascii").splitlines()[-360:], {k: str(v) for k, v in after.items()}, end)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live-head", action="store_true", required=True)
-    parser.parse_args()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--live-head", action="store_true")
+    mode.add_argument("--phases", action="store_true", help="summarize existing samples without sending HEAD")
+    args = parser.parse_args()
     try:
-        data = live()
+        data = read_phases() if args.phases else live()
     except (ValueError, KeyError, OSError, TypeError, OverflowError):
         raise SystemExit("CFIP_HEALTH=BLOCKED unverified snapshot or probe") from None
     print(json.dumps(data, sort_keys=True))
-    if data["action"] != "observe":
+    if args.live_head and data["action"] != "observe":
         raise SystemExit(1)

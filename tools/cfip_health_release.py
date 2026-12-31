@@ -1,4 +1,4 @@
-"""Install a new monitor or upgrade only the verified 004 sampling loop."""
+"""Install or upgrade one component of a pinned CFIP health monitor."""
 import argparse
 import base64
 import hashlib
@@ -10,6 +10,8 @@ import sidecar_cycle as source
 
 FILES = ("audit-vm36-slots.sh", "vm36-health.sh", "health-loop.sh", "cfip-health.init")
 BASELINE = "fb522ba2a03c1c90cf2a5c8e85ff8b696eb5e274"
+LOOP = "e8d4c110388c848a9b69e2521214d66c673924db"
+LOOP_DIGEST = "f4950f1e2394b74862df8be1cf67c126f9e28324d77cb5f62a692ba307b9dad0"
 
 
 def package(sha: str) -> tuple[dict, str]:
@@ -61,10 +63,12 @@ echo START_REQUESTED=1
 
 
 def upgrade_payload(blobs: dict, manifest: str, apply: bool) -> bytes:
-    old, baseline = package(BASELINE)
-    if (set(blobs) != set(old) or [name for name in old if old[name] != blobs[name]] != ["health-loop.sh"]
-            or hashlib.sha256(baseline.encode()).hexdigest() !=
-            "9e25695de42fc714f0cd996bb2990fdaabea906e214d53cace0f20b6f76ee01e"):
+    sampler = hashlib.sha256(manifest.encode()).hexdigest() != LOOP_DIGEST
+    component = "vm36-health.sh" if sampler else "health-loop.sh"
+    old, baseline = package(LOOP if sampler else BASELINE)
+    pin = LOOP_DIGEST if sampler else "9e25695de42fc714f0cd996bb2990fdaabea906e214d53cace0f20b6f76ee01e"
+    if (set(blobs) != set(old) or [name for name in old if old[name] != blobs[name]] != [component]
+            or hashlib.sha256(baseline.encode()).hexdigest() != pin):
         raise ValueError("unsupported upgrade")
     script = """set -eu
 /bin/bash -s <<'CFIP_UPGRADE'
@@ -83,12 +87,13 @@ check() {
         [[ -f $file && ! -L $file ]] || return 1
     done
     [[ $(sha256sum <manifest | cut -d' ' -f1) == "$1" ]] &&
-        sha256sum -c manifest >/dev/null && bash -n health-loop.sh
+        sha256sum -c manifest >/dev/null && bash -n health-loop.sh && bash -n vm36-health.sh
 }
 """
     script += f"before={hashlib.sha256(baseline.encode()).hexdigest()}\n"
     script += f"after={hashlib.sha256(manifest.encode()).hexdigest()}\n"
     script += f"apply={int(apply)}\n"
+    script += f"component={component}\n"
     script += """check "$before"
 [[ ! -e stop && ! -L stop && -f $latest && ! -L $latest ]]
 running() {
@@ -110,7 +115,7 @@ wait_lock() {
 }
 replace_loop() {
     local source=$1 name
-    for name in health-loop.sh manifest; do
+    for name in "$component" manifest; do
         cp -p "$source/$name" "$backup/next" && mv -f "$backup/next" "$name" || return 1
     done
 }
@@ -124,16 +129,18 @@ finish() {
         if (( changed )); then
             exec 9<&-
             exec 9<health-loop.sh
-            if wait_lock 9 65 && (cd "$backup" && check "$before") &&
-               [[ -f health-loop.sh && ! -L health-loop.sh && -f manifest && ! -L manifest ]] &&
-               cmp -s health-loop.sh "$stage/health-loop.sh" &&
+            exec 8<&-
+            exec 8<vm36-health.sh
+            if wait_lock 9 65 && wait_lock 8 20 && (cd "$backup" && check "$before") &&
+               [[ -f $component && ! -L $component && -f manifest && ! -L manifest ]] &&
+               cmp -s "$component" "$stage/$component" &&
                { cmp -s manifest "$stage/manifest" || cmp -s manifest "$backup/manifest"; }; then
                 replace_loop "$backup" || true
             fi
         fi
         exec 9<&-
         exec 8<&-
-        if check "$before" && "$service" start >/dev/null && running; then
+        if [[ ! -e stop && ! -L stop ]] && check "$before" && "$service" start >/dev/null && running; then
             echo HEALTH_ROLLBACK=restored
         else
             echo HEALTH_ROLLBACK=manual_review
@@ -150,9 +157,9 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
-cp -p audit-vm36-slots.sh vm36-health.sh cfip-health.init "$stage/"
+cp -p audit-vm36-slots.sh vm36-health.sh health-loop.sh cfip-health.init "$stage/"
 """
-    for name, blob in (("health-loop.sh", blobs["health-loop.sh"]), ("manifest", manifest.encode())):
+    for name, blob in ((component, blobs[component]), ("manifest", manifest.encode())):
         script += f"""printf '%s' '{base64.b64encode(blob).decode()}' | base64 -d > "$stage/{name}"\n"""
     script += """(cd "$stage" && check "$after")
 (
@@ -160,6 +167,13 @@ cp -p audit-vm36-slots.sh vm36-health.sh cfip-health.init "$stage/"
     source ./health-loop.sh
     timeout() { return 75; }
     [[ $(health_sample 1) == *' reason=monitor_lock' ]]
+    if [[ $component == vm36-health.sh ]]; then
+        source ./vm36-health.sh
+        curl() { printf '%s' '104.17.1.1|200|0.010000|0.020000|0.030000|0.030001|0123456789abcdef-HKG'; }
+        [[ $(health_head 104.17.1.1) == 'ok '*',ok,HKG' ]]
+        curl() { printf '%s' '|000|0.000000|0.000000|0.000000|2.000000|'; return 28; }
+        [[ $(health_head 104.17.1.1) == 'failed '*',before_tcp,-' ]]
+    fi
 )
 mkdir "$stage/restore"
 cp -p audit-vm36-slots.sh vm36-health.sh health-loop.sh cfip-health.init manifest "$stage/restore/"
@@ -171,7 +185,7 @@ exec 8<vm36-health.sh
 wait_lock 8 20
 phase=backup
 check "$before"
-backup=$(mktemp -d /root/cfip-health-004.XXXXXXXX)
+backup=$(mktemp -d /root/cfip-health-backup.XXXXXXXX)
 cp -p audit-vm36-slots.sh vm36-health.sh health-loop.sh cfip-health.init manifest "$backup/"
 (cd "$backup" && check "$before")
 echo "HEALTH_BACKUP=$backup"
@@ -185,6 +199,7 @@ exec 9<health-loop.sh
 # The old loop's children inherit FD 9, including its 60 second sleep.
 wait_lock 9 65
 check "$before"
+[[ ! -e stop && ! -L stop ]]
 phase=replace
 changed=1
 replace_loop "$stage"
@@ -201,6 +216,20 @@ for ((n=0;n<56;n++)); do
     row=$(<"$latest")
     if [[ $row =~ ^schema=cfip.health.v1\\ epoch=([0-9]+)\\ path=direct_head\\ apply=false\\ action=observe\\ auto=ok/1\\ auto1=ok/1\\ auto2=ok/1\\ auto3=ok/1\\ auto4=ok/1$ ]] &&
        (( BASH_REMATCH[1] >= start )) && [[ $row != "$previous" ]]; then
+        stamp=${BASH_REMATCH[1]}
+        if [[ $component == vm36-health.sh ]]; then
+            phases=${latest%/*}/phases
+            [[ -f $phases && ! -L $phases ]]
+            tail -n 1 "$phases" | awk -v stamp="$stamp" '
+                $1=="schema=cfip.head.v1" && $2=="epoch=" stamp && NF==7 {
+                    for (i=3;i<=7;i++) {
+                        slot = i==3 ? "auto" : "auto" (i-3)
+                        if (index($i,slot "=")!=1 || $i ~ /;/ ||
+                            $i !~ /,0,200,[0-9.]+,[0-9.]+,[0-9.]+,[0-9.]+,ok,([A-Z][A-Z][A-Z]|-)$/) exit 1
+                    }
+                    ok=1
+                } END {exit !ok}'
+        fi
         running
         check "$after"
         armed=0
@@ -237,7 +266,7 @@ def main() -> None:
         # Relay only allowlisted failure phases, even on a nonzero remote exit.
         script = upgrade_payload(blobs, manifest, args.upgrade)
         raw = source._read_bytes(source.VM36 + " --stdin",
-                                 payload=b"(\n"+script+b") || echo HEALTH_EXIT=failed\n", timeout=240)
+                                 payload=b"(\n"+script+b") || echo HEALTH_EXIT=failed\n", timeout=280)
         if raw.endswith(b"HEALTH_EXIT=failed\n"):
             for line in raw.splitlines():
                 if re.fullmatch(rb"HEALTH_(FAILURE=(stage|sampler|backup|stop|drain|replace|start|sample)"
@@ -246,7 +275,7 @@ def main() -> None:
             raise ValueError("upgrade failed")
         expected = rb"HEALTH_REHEARSAL=PASS\n"
         if args.upgrade:
-            expected += rb"HEALTH_BACKUP=/root/cfip-health-004\.[a-zA-Z0-9]{8}\nHEALTH_UPGRADE=PASS\n"
+            expected += rb"HEALTH_BACKUP=/root/cfip-health-backup\.[a-zA-Z0-9]{8}\nHEALTH_UPGRADE=PASS\n"
         if not re.fullmatch(expected, raw):
             raise ValueError("missing upgrade receipt")
         print(raw.decode("ascii"), end="")

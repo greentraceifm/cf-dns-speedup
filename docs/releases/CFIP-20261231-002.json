@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261231-002",
+  "reason": "Distinguish five-slot direct HEAD failure phases and compare response markers without new network requests or forwarding decisions",
+  "scope": ["tools", "tests", "docs", "vm36", "ci"],
+  "risk": "medium",
+  "tests": ["tests/test-vm36-health.sh", "tests/test_cfip_health.py", "Linux strict CI", "VM36 --rehearse-upgrade", "read-only --phases"],
+  "deploy": ["vm36"],
+  "artifacts": {"vm36": "55c059825e64b4301a144bb7417bf9cf01c85993a0f5baf9b034788c50e61fb9"},
+  "rollback": "Verify backup against e8d4c110388c848a9b69e2521214d66c673924db; restore sampler and manifest only if still owned, otherwise manual review",
+  "pending": "Verify deployed package and fresh natural rounds separately. No DNS, proxy, schedule or qualification change."
+}
