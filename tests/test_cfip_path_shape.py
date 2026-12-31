@@ -416,7 +416,8 @@ class PathShape(unittest.TestCase):
             report = shape.audit(PIN, observe_shared=True)
             observed = report["shared_baseline"]
             self.assertEqual(observed["status"], "DIAGNOSTIC_ONLY")
-            self.assertEqual(observed["verified_files"], 3)
+            self.assertEqual(observed["verified_files"], 4)
+            self.assertEqual(observed["passwall_release"], "26.12.26-1")
             self.assertEqual(observed["first"]["same_peer"], int(counts.split()[1]))
             self.assertEqual((observed["namespace_active_opens"], observed["namespace_passive_opens"]), (3, 5))
             self.assertFalse(observed["request_binding_verified"] or observed["egress_verified"]
@@ -1143,6 +1144,31 @@ class NativeFilter(unittest.TestCase):
                 result = classify(host, headers)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
+
+    def test_firewall_deny_and_omitted_mux(self):
+        self.base["inbounds"] += [dict(port=1041), dict(port=1041)]
+        main = self.base["outbounds"][0]
+        del main["mux"]
+        main["settings"]["address"] = "auto.greentraceifm.top"
+        rules = [dict(action="block", delay=0, logLevel="none")]
+        self.base["outbounds"] += [
+            dict(tag="direct", protocol="freedom", settings=dict(firewall=[dict(action="allow")])),
+            dict(tag="blackhole", protocol="freedom", settings=dict(firewall=rules))]
+        program = shape.profile_filter(shape.FILTER.read_text("ascii"), receiver=False)
+
+        def run():
+            return subprocess.run(["jq", "-ces", "--arg", "ip", "192.0.2.2", program],
+                                  input=json.dumps(self.base), text=True, capture_output=True, timeout=5)
+
+        self.assertEqual(json.loads(run().stdout), FLAGS)
+        for mux in (None, {}, dict(enabled=True)):
+            main["mux"] = mux
+            self.assertNotEqual(run().returncode, 0)
+        del main["mux"]
+        rules.insert(0, dict(action="allow"))
+        self.assertNotEqual(run().returncode, 0)
+        rules.clear()
+        self.assertNotEqual(run().returncode, 0)
 
     def test_native_shape_and_unsupported_variants(self):
         result = self.project()

@@ -1089,6 +1089,54 @@ drill_finish() {
     "$incumbent" "$candidate" "$timing"
 }
 
+drill_review_profile() {
+  local package=$1 core=$2 profile=$3 layout
+  case "$package" in
+    'luci-app-passwall-26.12.13-r1 '*) layout=legacy ;;
+    'luci-app-passwall-26.12.26-r1 '*)
+      [[ $core == 26.12.22 ]] || return 1
+      layout=firewall ;;
+    *) return 1 ;;
+  esac
+  [[ $package != *$'\n'* ]] || return 1
+  jq -es --arg layout "$layout" '
+    length==1 and (.[0] |
+    .api == null and (.log|keys)==["loglevel"] and
+    (.outbounds[0] as $o |
+      $o.settings.address=="auto.greentraceifm.top" and $o.settings.port==443 and
+      (($o|has("mux")|not) or $o.mux.enabled==false) and
+      $o.streamSettings.security=="tls" and
+      ($o.streamSettings.tlsSettings.serverName | type=="string" and length>0) and
+      $o.streamSettings.tlsSettings.allowInsecure!=true and
+      $o.streamSettings.sockopt.dialerProxy==null) and
+    (if $layout=="legacy" then
+      [.outbounds[].protocol]==["vmess","freedom","blackhole"]
+    else
+      [.outbounds[].protocol]==["vmess","freedom","freedom"] and
+      .outbounds[0].streamSettings.method=="ws" and
+      .outbounds[1].tag=="direct" and .outbounds[1].settings=={firewall:[{action:"allow"}]} and
+      .outbounds[2]=={tag:"blackhole",protocol:"freedom",
+        settings:{firewall:[{action:"block",delay:0,logLevel:"none"}]}}
+    end) and
+    ([.inbounds[].port]|all(.!=19170 and .!=19171)) and
+    ([.inbounds[].tag,.outbounds[].tag]|all((.//"")|startswith("cfip-drill-")|not)))
+  ' "$profile" >/dev/null
+}
+
+drill_check_generator() {
+  local digest
+  case "$1" in
+    'luci-app-passwall-26.12.13-r1 '*) return 0 ;;
+    'luci-app-passwall-26.12.26-r1 '*)
+      # Upstream e32f9c4320fb316afb6c32cef9b5882f667a67f1, not the moving feed.
+      digest=$(sha256sum </usr/share/passwall/app.sh) || return 1
+      [[ $digest == 'a6cc895656e96d582b4d42f7dba2204489d69cae58e5a676a00c63e13025189a  -' ]] || return 1
+      digest=$(sha256sum </usr/lib/lua/luci/passwall/util_xray.lua) || return 1
+      [[ $digest == '46826701b9ace8381ae15b9aa50e6a99673462fc842645c642cc1f104791896f  -' ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 [[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]] || return 0
 [[ ( $# == 1 || ( $# == 2 && -n $2 ) ) && $(id -u) == 0 ]] || exit 64
 drill_limits "${2:-}"
@@ -1155,7 +1203,8 @@ calibration_environment() {
   local pw xr deps binary
   pw=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) || return 1
   xr=$(drill_timeout 4 "$parser" version) || return 1
-  [[ $pw == 'luci-app-passwall-26.12.13-r1 '* && $xr == "Xray $reviewed_xray "* ]] || return 1
+  [[ $pw == "$reviewed_package" && $xr == "Xray $reviewed_xray "* ]] || return 1
+  drill_check_generator "$pw" || return 1
   binary=$(sha256sum <"$parser") || return 1
   deps=$(sha256sum "$(command -v curl)" "$(command -v bash)" "$(command -v jq)" \
     "$(command -v flock)" "$(command -v awk)") || return 1
@@ -1166,9 +1215,15 @@ calibration_environment() {
   done
   printf '%s %s' "${binary%% *}" "${baseline_sha%% *}"
 }
+reviewed_package=$(drill_timeout 4 apk list --installed luci-app-passwall 2>/dev/null) ||
+  die "calibration environment rejected"
+reviewed_profile=$(sha256sum <"$RUNTIME_JSON")
+drill_check_generator "$reviewed_package" &&
+  drill_review_profile "$reviewed_package" "$reviewed_xray" "$RUNTIME_JSON" ||
+  die "calibration environment rejected"
 if [[ $measure == --calibration-environment ]]; then
   [[ $candidate == "$incumbent" ]] || die "calibration active slot changed"
-  baseline_sha=$(sha256sum <"$RUNTIME_JSON")
+  baseline_sha=$reviewed_profile
   fingerprint=$(calibration_environment) || die "calibration environment rejected"
   drill_require_time 5
   drill_runtime_intact && [[ $(sha256sum <"$RUNTIME_JSON") == "$baseline_sha" ]] ||
@@ -1192,6 +1247,7 @@ drill_arm_guard || die "private cleanup guard unavailable"
 drill_registered
 cp -- "$RUNTIME_JSON" "$tmp/baseline"
 baseline_sha=$(sha256sum <"$tmp/baseline")
+[[ $baseline_sha == "$reviewed_profile" ]] || die "production changed"
 if drill_budgeted && declare -F cfip_observe_frame >/dev/null; then
   initial_environment=$(calibration_environment) || die "calibration environment rejected"
   if [[ ${cfip_scheduled_env+x} ]]; then
@@ -1208,18 +1264,8 @@ check_config() {
   output=$(drill_timeout 20 "$parser" run -test -c "$tmp/profile.json" 2>&1) &&
     [[ $output == *"Configuration OK"* ]]
 }
-# Only the reviewed production shape is supported. No logging paths or live API.
-jq -e '
-  .api == null and (.log|keys)==["loglevel"] and
-  ([.outbounds[].protocol] == ["vmess","freedom","blackhole"]) and
-  .outbounds[0].settings.address=="auto.greentraceifm.top" and
-  .outbounds[0].settings.port==443 and .outbounds[0].mux.enabled!=true and
-  .outbounds[0].streamSettings.security=="tls" and
-  (.outbounds[0].streamSettings.tlsSettings.serverName | type=="string" and length>0) and
-  .outbounds[0].streamSettings.sockopt.dialerProxy==null and
-  ([.inbounds[].port]|all(.!=19170 and .!=19171)) and
-  ([.inbounds[].tag,.outbounds[].tag]|all((.//"")|startswith("cfip-drill-")|not))
-' "$tmp/baseline" >/dev/null || die "runtime outside reviewed profile"
+drill_review_profile "$reviewed_package" "$reviewed_xray" "$tmp/baseline" ||
+  die "runtime outside reviewed profile"
 check_config || die "baseline parse failed"
 head -c 32 /dev/urandom | base64 >"$tmp/probe-password"
 jq --arg incumbent "$incumbent" --arg challenger "$candidate" --arg host "$object_host" --rawfile secret "$tmp/probe-password" '
@@ -1239,15 +1285,14 @@ jq --arg incumbent "$incumbent" --arg challenger "$candidate" --arg host "$objec
 ' "$tmp/baseline" >"$tmp/modified"
 mv -- "$tmp/modified" "$tmp/profile.json"
 check_config || die "augmented parse failed"
-if [[ -n $measure ]]; then
-  # Private process serves only the two password-protected test lanes. Never
-  # start a copy with the ordinary listeners, DNS, or production routing rules.
-  jq '{log:{loglevel:"warning"},inbounds:.inbounds[-2:],
-    outbounds:(.outbounds[2:3]+.outbounds[-4:]),routing:{domainStrategy:"AsIs",rules:.routing.rules[:3]}}' \
-    "$tmp/profile.json" >"$tmp/private.json"
-  drill_require_time 20
-  drill_timeout 20 "$parser" run -test -c "$tmp/private.json" >/dev/null 2>&1 || die "private profile invalid"
-fi
+# Parse even on a no-download rehearsal. Never inherit a freedom default,
+# ordinary listeners, DNS or production routes in the private process.
+jq '{log:{loglevel:"warning"},inbounds:.inbounds[-2:],
+  outbounds:([{protocol:"blackhole",tag:.outbounds[2].tag}]+.outbounds[-4:]),
+  routing:{domainStrategy:"AsIs",rules:.routing.rules[:3]}}' \
+  "$tmp/profile.json" >"$tmp/private.json"
+drill_require_time 20
+drill_timeout 20 "$parser" run -test -c "$tmp/private.json" >/dev/null 2>&1 || die "private profile invalid"
 # Removing only the appended entries and the three guarded rules must yield the original.
 jq -e --slurpfile old "$tmp/baseline" '
   (.inbounds=.inbounds[:-2] | .outbounds=.outbounds[:-4] | .routing.rules=.routing.rules[3:])==$old[0]

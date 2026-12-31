@@ -5,6 +5,31 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 fail() { echo "profile drill budget test failed: $*" >&2; exit 1; }
 die() { echo "$*" >&2; exit 1; }
 
+(
+  current='luci-app-passwall-26.12.26-r1 noarch'
+  legacy='luci-app-passwall-26.12.13-r1 noarch'
+  fixture='{"log":{"loglevel":"warning"},"inbounds":[{"port":1070}],
+    "outbounds":[{"protocol":"vmess","settings":{"address":"auto.greentraceifm.top","port":443},
+      "streamSettings":{"method":"ws","security":"tls","tlsSettings":{"serverName":"test.invalid"}}},
+      {"protocol":"freedom","tag":"direct","settings":{"firewall":[{"action":"allow"}]}},
+      {"protocol":"freedom","tag":"blackhole","settings":{"firewall":[{"action":"block","delay":0,"logLevel":"none"}]}}]}'
+  drill_review_profile "$current" 26.12.22 - <<<"$fixture" || fail firewall_layout
+  old=$(jq '.outbounds[2]={tag:"blackhole",protocol:"blackhole"}' <<<"$fixture")
+  drill_review_profile "$legacy" 26.11.9 - <<<"$old" || fail legacy_layout
+  if drill_review_profile "$legacy" 26.12.22 - <<<"$fixture" ||
+     drill_review_profile "$current" 26.12.22 - <<<"$old" ||
+     drill_review_profile "$current" 26.11.9 - <<<"$fixture" ||
+     drill_review_profile "${current/26.12.26/26.12.27}" 26.12.22 - <<<"$fixture" ||
+     drill_review_profile "$current" 26.12.22 - <<<"$fixture $fixture"; then fail unreviewed_profile; fi
+  for edit in '.outbounds[2].settings.firewall[0].action="allow"' \
+      '.outbounds[2].settings.firewall=[{action:"allow"}]+.outbounds[2].settings.firewall' \
+      '.outbounds[2].settings.firewall[0].port=443' '.outbounds[2].tag="other"' \
+      '.outbounds[0].mux.enabled=true' '.outbounds[0].mux={}' '.api={}' \
+      '.outbounds[0].streamSettings.tlsSettings.allowInsecure=true'; do
+    if drill_review_profile "$current" 26.12.22 - <<<"$(jq "$edit" <<<"$fixture")"; then fail "$edit"; fi
+  done
+)
+
 drill_limits --measure-isolated
 [[ $leg_seconds == 35 && $group_seconds == 300 && -z $timing ]] || fail legacy_limits
 [[ ${ports[*]} == '1070 19170 19171 19171 19170 1070' ]] || fail paired_order

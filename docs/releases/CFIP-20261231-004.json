@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261231-004",
+  "reason": "PassWall 26.12.26-r1 changed the generated deny outbound and omitted disabled mux. The legacy VM36 environment check rejected the upgrade before measurements.",
+  "scope": ["CFIP on-demand profile rehearsal", "static path comparison", "offline regression"],
+  "risk": "medium",
+  "tests": ["test-profile-drill-limits.sh", "test_cfip_path_shape.py", "Linux strict regression and flock", "VM36 no-download environment and staged restore"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the matched tools, jq and tests from d3322599a6a10c8c7b9145247d5043a5b77b5f67. The prior environment check blocks this new release. Do not downgrade PassWall or reuse earlier evidence.",
+  "pending": "Require fresh reviewed environment evidence. Static compatibility and private parsing do not authorize production traffic, renewal, scheduler pin changes or DNS updates."
+}

@@ -1,5 +1,8 @@
 # Functions only. On VM36 the only consumer is cfip_shape, which emits booleans.
 # Only the disconnected test harness materializes a child, using synthetic input.
+def cfip_mux_off:
+  (has("mux") | not) or .mux.enabled == false;
+
 def cfip_source($port):
   [.inbounds[] | select(.port == $port)] as $in |
   .outbounds[0] as $o | $o.streamSettings as $s |
@@ -18,7 +21,7 @@ def cfip_source($port):
     ($r | keys) == ["network","outboundTag","ruleTag"] and
     ($r.network == "tcp" or $r.network == "tcp,udp") and
     ($o.tag | type) == "string" and ($o.tag | length) > 0 and $r.outboundTag == $o.tag and
-    $o.protocol == "vmess" and $o.mux.enabled == false and
+    $o.protocol == "vmess" and ($o | cfip_mux_off) and
     ($o | keys - ["tag","protocol","settings","streamSettings","mux"] | length) == 0 and
     ($s.method // $s.network) == "ws" and $s.security == "tls" and
     ($s.wsSettings.host | type) == "string" and ($s.wsSettings.host | length) > 0 and
@@ -48,7 +51,7 @@ def cfip_shape($spec):
   $child.outbounds[1] as $path |
   {tls_sniff:($base.entry.sniffing == $child.inbounds[0].sniffing),
    process_config:(.policy == $child.policy and .env == $child.env and .version == $child.version),
-   native_dial:($path.streamSettings.sockopt.dialerProxy == null and $path.mux.enabled == false),
+   native_dial:($path.streamSettings.sockopt.dialerProxy == null and ($path | cfip_mux_off)),
    mark_present:($base.main.streamSettings.sockopt.mark > 0),
    socket_options:($base.main.streamSettings.sockopt == $path.streamSettings.sockopt),
    transport:($base.main.streamSettings == $path.streamSettings),

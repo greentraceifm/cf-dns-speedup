@@ -22,7 +22,7 @@ COUNTER_SHA = "717b606bed563af2149db52677e763787aab5033f88d972849a3ba555eb07bea"
 TLS_CHECK_SHA = "104a35bef5b26e1b7072ef7bae4a79e0047926e781880c0cb612250750e85f9f"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
-EXECUTOR = "4c03b823b5f92c9c8787435359ecb8639762dd66acef6ab95bc3a047fd581c25"
+EXECUTOR = "3ec34c82e6e4f837832f4c6760a2ccde169fa39cdc352e63237c5c121a273776"
 FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_options",
          "transport", "fixed_address", "restricted"}
 RECEIVER_FLAGS = {"workers_suffix", "pages_suffix", "same_sni", "same_dial_name", "same_download_host"}
@@ -52,11 +52,12 @@ def cfip_receiver($download):
 """
 # These are differences in the pinned rehearsal script, not live traffic observations.
 LEGACY_GAPS = ["dialer_proxy", "sniffing", "policy", "env", "version"]
-# PassWall 26.12.13-1, upstream tag e4b4564e867e170708c122ab21481b4966401afd.
+# PassWall 26.12.26-1, upstream tag e32f9c4320fb316afb6c32cef9b5882f667a67f1.
 PASSWALL = {
-    "/usr/share/passwall/test.sh": "e4b23a7e440eaf8bea4ea4a7ef16ac978fe105c250395a992a3e11ddf9f75b0d",
-    "/usr/share/passwall/app.sh": "ee539079b4cea10a60c130dc6b3ecdce2d6f58a73376d75f079cfaff848ae04f",
-    "/usr/lib/lua/luci/controller/passwall.lua": "c21700a74fd832846380a278406b01e9bb3afc707fc07a11b7be35d6a7390a72",
+    "/usr/share/passwall/test.sh": "dcb6995e1243da96ef021fb5de2d9844cf640d7f603a32a851def6e33af38d18",
+    "/usr/share/passwall/app.sh": "a6cc895656e96d582b4d42f7dba2204489d69cae58e5a676a00c63e13025189a",
+    "/usr/lib/lua/luci/controller/passwall.lua": "e43477daff97ca02711d187995f25b77d14bb4cb75d1b82998dee3586d9516ec",
+    "/usr/lib/lua/luci/passwall/util_xray.lua": "46826701b9ace8381ae15b9aa50e6a99673462fc842645c642cc1f104791896f",
 }
 
 
@@ -166,7 +167,7 @@ printf '%s\n' "$hashes" "$start" "$frames" "$finish"
                                      missing=[missing1, missing2], common=common,
                                      moving=moving if complete else None, appeared=last[1]-common,
                                      disappeared=first[1]-common, cookie_verified=False)
-    return dict(status="DIAGNOSTIC_ONLY", passwall_release="26.12.13-1", verified_files=len(PASSWALL),
+    return dict(status="DIAGNOSTIC_ONLY", passwall_release="26.12.26-1", verified_files=len(PASSWALL),
                 first=summary(first), last=summary(last), namespace_active_opens=finish[0]-start[0],
                 namespace_passive_opens=finish[1]-start[1], request_binding_verified=False,
                 egress_verified=False, production_samples=0, **details)
@@ -177,7 +178,11 @@ def profile_filter(source: str, *, receiver: bool) -> str:
     return source + (RECEIVER_FILTER if receiver else "") + """
       if length != 1 then error("profile count") else .[0] end |
       if (.inbounds | length) != 3 or
-         [.outbounds[].protocol] != ["vmess","freedom","blackhole"] or
+         (([.outbounds[].protocol] == ["vmess","freedom","blackhole"] or
+           ([.outbounds[].protocol] == ["vmess","freedom","freedom"] and
+            .outbounds[1].tag=="direct" and .outbounds[1].settings=={firewall:[{action:"allow"}]} and
+            .outbounds[2]=={tag:"blackhole",protocol:"freedom",
+              settings:{firewall:[{action:"block",delay:0,logLevel:"none"}]}})) | not) or
          .outbounds[0].settings.address != "auto.greentraceifm.top" or
          .outbounds[0].settings.port != 443
       then error("layout") else . end |
