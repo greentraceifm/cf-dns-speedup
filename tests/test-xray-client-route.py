@@ -1618,6 +1618,7 @@ def run():
         dial_module = {
             XRAY_SHA: "tcp",
             "1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd": "raw",
+            "ef3092f3fd22a027102a4bada7119a5e4741f8eccc3f182be44d30490cb8d956": "raw",
         }.get(hashlib.file_digest(binary, "sha256").hexdigest())
         if not dial_module:
             raise RuntimeError("binary differs from the VM36 build under review")

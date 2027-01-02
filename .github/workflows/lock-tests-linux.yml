@@ -93,7 +93,13 @@ jobs:
           unzip -p "$lab/current.zip" xray > "$lab/current"
           (cd "$lab" && echo '1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd  current' | sha256sum -c -)
           chmod 0555 "$lab/current"
-          for binary in xray current; do
+          curl -qfsSL --proto '=https' --retry 2 --max-time 90 \
+            https://github.com/XTLS/Xray-core/releases/download/v26.12.31/Xray-linux-64.zip -o "$lab/upgrade.zip"
+          (cd "$lab" && echo '0bbcb82064445b3bac014f36769a5edb0450572648663980b37348c4ecd2b6dd  upgrade.zip' | sha256sum -c -)
+          unzip -p "$lab/upgrade.zip" xray > "$lab/upgrade"
+          (cd "$lab" && echo 'ef3092f3fd22a027102a4bada7119a5e4741f8eccc3f182be44d30490cb8d956  upgrade' | sha256sum -c -)
+          chmod 0555 "$lab/upgrade"
+          for binary in xray current upgrade; do
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=16m --memory 256m --pids-limit 128 \
             --mount "type=bind,src=$lab/$binary,dst=/lab/xray,readonly" \

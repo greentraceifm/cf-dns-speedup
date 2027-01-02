@@ -428,6 +428,19 @@ class PathShape(unittest.TestCase):
                 self.assertNotIn(denied, payload)
             self.assertIn(b"/proc/net/tcp6", payload)
 
+    def test_direct_release_requires_matching_file_set(self):
+        def response(files):
+            return ("\n".join(files.values()) + "\n11 22\n53 39 0\n51 37 2\n14 27\n").encode()
+
+        read = self.mocks["_read_bytes"]
+        read.return_value = response(shape.PASSWALL_27)
+        self.assertEqual(shape.shared_baseline(SLOTS["auto"])["passwall_release"], "27.1.1-1")
+        for path, digest in shape.PASSWALL.items():
+            if shape.PASSWALL_27[path] != digest:
+                read.return_value = response({**shape.PASSWALL_27, path: digest})
+                with self.assertRaisesRegex(ValueError, "unreviewed passwall"):
+                    shape.shared_baseline(SLOTS["auto"])
+
     def test_shared_rejects_drift_missing_rows_and_counter_reset(self):
         header = ("\n".join(shape.PASSWALL.values()) + "\n").encode()
         valid = header + b"11 22\n53 39 0\n51 37 2\n14 27\n"
@@ -1161,6 +1174,13 @@ class NativeFilter(unittest.TestCase):
                                   input=json.dumps(self.base), text=True, capture_output=True, timeout=5)
 
         self.assertEqual(json.loads(run().stdout), FLAGS)
+        self.base["outbounds"][1]["protocol"] = "direct"
+        self.assertNotEqual(run().returncode, 0)
+        self.base["outbounds"][2]["protocol"] = "direct"
+        self.assertEqual(json.loads(run().stdout), FLAGS)
+        rules[0]["action"] = "allow"
+        self.assertNotEqual(run().returncode, 0)
+        rules[0]["action"] = "block"
         for mux in (None, {}, dict(enabled=True)):
             main["mux"] = mux
             self.assertNotEqual(run().returncode, 0)

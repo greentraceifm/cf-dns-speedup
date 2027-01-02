@@ -7,6 +7,7 @@ die() { echo "$*" >&2; exit 1; }
 
 (
   current='luci-app-passwall-26.12.26-r1 noarch'
+  upgraded='luci-app-passwall-27.1.1-r1 noarch'
   legacy='luci-app-passwall-26.12.13-r1 noarch'
   fixture='{"log":{"loglevel":"warning"},"inbounds":[{"port":1070}],
     "outbounds":[{"protocol":"vmess","settings":{"address":"auto.greentraceifm.top","port":443},
@@ -14,9 +15,16 @@ die() { echo "$*" >&2; exit 1; }
       {"protocol":"freedom","tag":"direct","settings":{"firewall":[{"action":"allow"}]}},
       {"protocol":"freedom","tag":"blackhole","settings":{"firewall":[{"action":"block","delay":0,"logLevel":"none"}]}}]}'
   drill_review_profile "$current" 26.12.22 - <<<"$fixture" || fail firewall_layout
+  direct=$(jq '.outbounds[1,2].protocol="direct"' <<<"$fixture")
+  drill_review_profile "$upgraded" 26.12.31 - <<<"$direct" || fail direct_layout
   old=$(jq '.outbounds[2]={tag:"blackhole",protocol:"blackhole"}' <<<"$fixture")
   drill_review_profile "$legacy" 26.11.9 - <<<"$old" || fail legacy_layout
   if drill_review_profile "$legacy" 26.12.22 - <<<"$fixture" ||
+     drill_review_profile "$legacy" 26.12.31 - <<<"$old" ||
+     drill_review_profile "$current" 26.12.31 - <<<"$direct" ||
+     drill_review_profile "$upgraded" 26.12.22 - <<<"$direct" ||
+     drill_review_profile "$upgraded" 26.12.31 - <<<"$fixture" ||
+     drill_review_profile "$upgraded" 26.12.31 - <<<"$(jq '.outbounds[2].protocol="freedom"' <<<"$direct")" ||
      drill_review_profile "$current" 26.12.22 - <<<"$old" ||
      drill_review_profile "$current" 26.11.9 - <<<"$fixture" ||
      drill_review_profile "${current/26.12.26/26.12.27}" 26.12.22 - <<<"$fixture" ||
@@ -27,6 +35,7 @@ die() { echo "$*" >&2; exit 1; }
       '.outbounds[0].mux.enabled=true' '.outbounds[0].mux={}' '.api={}' \
       '.outbounds[0].streamSettings.tlsSettings.allowInsecure=true'; do
     if drill_review_profile "$current" 26.12.22 - <<<"$(jq "$edit" <<<"$fixture")"; then fail "$edit"; fi
+    if drill_review_profile "$upgraded" 26.12.31 - <<<"$(jq "$edit" <<<"$direct")"; then fail "$edit"; fi
   done
 )
 

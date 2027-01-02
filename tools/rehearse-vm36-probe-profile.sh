@@ -1092,10 +1092,15 @@ drill_finish() {
 drill_review_profile() {
   local package=$1 core=$2 profile=$3 layout
   case "$package" in
-    'luci-app-passwall-26.12.13-r1 '*) layout=legacy ;;
+    'luci-app-passwall-26.12.13-r1 '*)
+      [[ $core == 26.11.9 || $core == 26.12.22 ]] || return 1
+      layout=legacy ;;
     'luci-app-passwall-26.12.26-r1 '*)
       [[ $core == 26.12.22 ]] || return 1
-      layout=firewall ;;
+      layout=freedom ;;
+    'luci-app-passwall-27.1.1-r1 '*)
+      [[ $core == 26.12.31 ]] || return 1
+      layout=direct ;;
     *) return 1 ;;
   esac
   [[ $package != *$'\n'* ]] || return 1
@@ -1112,10 +1117,10 @@ drill_review_profile() {
     (if $layout=="legacy" then
       [.outbounds[].protocol]==["vmess","freedom","blackhole"]
     else
-      [.outbounds[].protocol]==["vmess","freedom","freedom"] and
+      [.outbounds[].protocol]==["vmess",$layout,$layout] and
       .outbounds[0].streamSettings.method=="ws" and
       .outbounds[1].tag=="direct" and .outbounds[1].settings=={firewall:[{action:"allow"}]} and
-      .outbounds[2]=={tag:"blackhole",protocol:"freedom",
+      .outbounds[2]=={tag:"blackhole",protocol:$layout,
         settings:{firewall:[{action:"block",delay:0,logLevel:"none"}]}}
     end) and
     ([.inbounds[].port]|all(.!=19170 and .!=19171)) and
@@ -1133,6 +1138,12 @@ drill_check_generator() {
       [[ $digest == 'a6cc895656e96d582b4d42f7dba2204489d69cae58e5a676a00c63e13025189a  -' ]] || return 1
       digest=$(sha256sum </usr/lib/lua/luci/passwall/util_xray.lua) || return 1
       [[ $digest == '46826701b9ace8381ae15b9aa50e6a99673462fc842645c642cc1f104791896f  -' ]] ;;
+    'luci-app-passwall-27.1.1-r1 '*)
+      # Upstream b68d07151acf7ececda2e00194d337a77bdf3562.
+      digest=$(sha256sum </usr/share/passwall/app.sh) || return 1
+      [[ $digest == '72a526369bbba14e2400a2f88ff04fffcbea0a606ea47e47bbe3e608c1f58928  -' ]] || return 1
+      digest=$(sha256sum </usr/lib/lua/luci/passwall/util_xray.lua) || return 1
+      [[ $digest == 'f5d84550953ba738290a9a2b85cf8a42771d24778f8fdf5e6d797496008d56bf  -' ]] ;;
     *) return 1 ;;
   esac
 }
@@ -1166,6 +1177,7 @@ parser="/proc/$pid/exe"
 case "$(sha256sum <"$parser")" in
   'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d  -') reviewed_xray=26.11.9 ;;
   '1c5640ac2686869b34620ced0677c46482279bd371fb290dc4bade4a5fec7fcd  -') reviewed_xray=26.12.22 ;;
+  'ef3092f3fd22a027102a4bada7119a5e4741f8eccc3f182be44d30490cb8d956  -') reviewed_xray=26.12.31 ;;
   *) die "Xray differs from reviewed binary" ;;
 esac
 test_listener_count() {

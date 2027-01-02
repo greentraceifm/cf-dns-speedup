@@ -22,7 +22,7 @@ COUNTER_SHA = "717b606bed563af2149db52677e763787aab5033f88d972849a3ba555eb07bea"
 TLS_CHECK_SHA = "104a35bef5b26e1b7072ef7bae4a79e0047926e781880c0cb612250750e85f9f"
 DIAG_SOURCE = "7be2c2b833468b80cb98fef2b352a197d613d860c622889032cae8d20a7992cb"
 DIAG_ARTIFACT = "aaf5bdb52c09058f903a9f5a7e35275f4aea3e3ffa819c69fd56652d89c955d3"
-EXECUTOR = "3ec34c82e6e4f837832f4c6760a2ccde169fa39cdc352e63237c5c121a273776"
+EXECUTOR = "331da714f0df9b661e8b050d1efd3e9b0a883acfa57ad4432353cc28593968ef"
 FLAGS = {"tls_sniff", "process_config", "native_dial", "mark_present", "socket_options",
          "transport", "fixed_address", "restricted"}
 RECEIVER_FLAGS = {"workers_suffix", "pages_suffix", "same_sni", "same_dial_name", "same_download_host"}
@@ -58,6 +58,13 @@ PASSWALL = {
     "/usr/share/passwall/app.sh": "a6cc895656e96d582b4d42f7dba2204489d69cae58e5a676a00c63e13025189a",
     "/usr/lib/lua/luci/controller/passwall.lua": "e43477daff97ca02711d187995f25b77d14bb4cb75d1b82998dee3586d9516ec",
     "/usr/lib/lua/luci/passwall/util_xray.lua": "46826701b9ace8381ae15b9aa50e6a99673462fc842645c642cc1f104791896f",
+}
+# 27.1.1-1, b68d07151acf7ececda2e00194d337a77bdf3562. Match whole releases, never individual files.
+PASSWALL_27 = {
+    **PASSWALL,
+    "/usr/share/passwall/app.sh": "72a526369bbba14e2400a2f88ff04fffcbea0a606ea47e47bbe3e608c1f58928",
+    "/usr/lib/lua/luci/controller/passwall.lua": "e5f05dcd3c486eb93f902fa4e240d914d4e8add50ac16a3bf9c5a1e46251fc2f",
+    "/usr/lib/lua/luci/passwall/util_xray.lua": "f5d84550953ba738290a9a2b85cf8a42771d24778f8fdf5e6d797496008d56bf",
 }
 
 
@@ -134,8 +141,11 @@ printf '%s\n' "$hashes" "$start" "$frames" "$finish"
 """.replace("EDGE_HEX", edge).replace("PINNED_FILES", paths).replace("SAMPLE", sample)
     raw = rotation.source._read_bytes(rotation.source.VM36 + " --stdin",
                                       payload=payload.encode("ascii"), timeout=20)
-    header = ("\n".join(PASSWALL.values()) + "\n").encode("ascii")
-    if not raw.startswith(header):
+    for release, files in (("26.12.26-1", PASSWALL), ("27.1.1-1", PASSWALL_27)):
+        header = ("\n".join(files[path] for path in PASSWALL) + "\n").encode("ascii")
+        if raw.startswith(header):
+            break
+    else:
         raise ValueError("unreviewed passwall files")
     rows = raw[len(header):].split(b"\n")
     widths = (2, 3, 3, 6, 2) if accounting else (2, 3, 3, 2)
@@ -167,7 +177,7 @@ printf '%s\n' "$hashes" "$start" "$frames" "$finish"
                                      missing=[missing1, missing2], common=common,
                                      moving=moving if complete else None, appeared=last[1]-common,
                                      disappeared=first[1]-common, cookie_verified=False)
-    return dict(status="DIAGNOSTIC_ONLY", passwall_release="26.12.26-1", verified_files=len(PASSWALL),
+    return dict(status="DIAGNOSTIC_ONLY", passwall_release=release, verified_files=len(PASSWALL),
                 first=summary(first), last=summary(last), namespace_active_opens=finish[0]-start[0],
                 namespace_passive_opens=finish[1]-start[1], request_binding_verified=False,
                 egress_verified=False, production_samples=0, **details)
@@ -177,11 +187,13 @@ def profile_filter(source: str, *, receiver: bool) -> str:
     """Only the final booleans may leave jq."""
     return source + (RECEIVER_FILTER if receiver else "") + """
       if length != 1 then error("profile count") else .[0] end |
+      .outbounds[1].protocol as $direct |
       if (.inbounds | length) != 3 or
          (([.outbounds[].protocol] == ["vmess","freedom","blackhole"] or
-           ([.outbounds[].protocol] == ["vmess","freedom","freedom"] and
+           (($direct=="freedom" or $direct=="direct") and
+            [.outbounds[].protocol] == ["vmess",$direct,$direct] and
             .outbounds[1].tag=="direct" and .outbounds[1].settings=={firewall:[{action:"allow"}]} and
-            .outbounds[2]=={tag:"blackhole",protocol:"freedom",
+            .outbounds[2]=={tag:"blackhole",protocol:$direct,
               settings:{firewall:[{action:"block",delay:0,logLevel:"none"}]}})) | not) or
          .outbounds[0].settings.address != "auto.greentraceifm.top" or
          .outbounds[0].settings.port != 443

@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20270102-001",
+  "reason": "The reviewed VM36 PassWall 27.1.1-r1 and Xray 26.12.31 upgrade uses direct for both firewall outbounds and was rejected by the on-demand probe.",
+  "scope": ["VM36 on-demand validation", "static diagnostics", "isolated Linux CI"],
+  "risk": "medium",
+  "tests": ["test-profile-drill-limits.sh", "test_cfip_path_shape.py", "test-xray-client-route.py on three pinned binaries", "Linux strict regression and flock", "VM36 no-download restore"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the matched on-demand tools, tests and workflow from 50ee7efb35e851ef5f9ec2631b460bf82b9bf46f. This blocks the new profile. Do not roll back vendor software.",
+  "pending": "This change does not migrate the scheduler, authorize production measurement, renew evidence, or enable DNS writes. Independent path review remains required."
+}
