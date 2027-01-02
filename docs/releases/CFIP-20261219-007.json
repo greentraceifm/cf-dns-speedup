@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-007",
+  "reason": "A theoretical cross-day deadline hid the last usable L2 renewal when all full retest slots were protected, reserved for calibration or beyond budget.",
+  "scope": ["offline retest planner", "budget and midnight regression", "runbook and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_retest_plan.py", "tests/test_cfip_path_review.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the 006 offline planner and related tests. No remote state or scheduling changes.",
+  "pending": "Planning remains hypothetical. No two-leg result is approved for production qualification."
+}

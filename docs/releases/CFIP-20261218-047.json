@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-047",
+  "reason": "The VM36 marked route selects a bridge with one lower interface. Direct veth coverage cannot test the split between the logical device and the port.",
+  "scope": ["disconnected Linux CI", "interface evidence", "dependency register", "path review"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-marked-route.sh", "tests/test_cfip_flow_v2.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the 046 direct fixture, harness and dependency entry. Both topologies have disposable isolated namespaces and no production state.",
+  "pending": "Production binding, translation beyond the bridge, path calibration and independent review remain open."
+}

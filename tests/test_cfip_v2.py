@@ -11,6 +11,7 @@ import cfip_v2_shadow as v2
 import cfip_retest as retest
 import collect_cfip_inventory as collector
 import cfip_rotation as rotation
+import cfip_dynamic as dynamic
 import audit_vm36_reserve as reserve_audit
 from cfip_v2_shadow import inventory as inv
 
@@ -134,6 +135,52 @@ class TestV2(unittest.TestCase):
             rows.append({**dict(zip(inv.reserve["SOURCE_FIELDS"], values)), **override})
         write_table(self.source, inv.reserve["SOURCE_FIELDS"], rows)
         return inv.make(self.source, stamp.strftime("%Y%m%d-%H%M%S"), self.formal, self.reserve, now)
+
+    def test_dynamic_stock(self):
+        slots = {key: f"104.18.2.{n}" for n, key in enumerate(SLOTS, 1)}
+        def assess(rates, elapsed=0, attempts=()):
+            return dynamic.snapshot([self.manifest(rates)], slots, NOW+elapsed, attempts)
+        self.assertEqual(assess([3]*7)["minimum_gap"], 3)
+        self.assertEqual(assess([3]*20)["target_gap"], 0)
+        result = assess([1.9]*12)
+        self.assertEqual((len(result["watch"]), result["minimum_gap"]), (10, 10))
+        result = assess([2]*29+[6.5])
+        self.assertEqual(len(result["retained"]), 25)
+        self.assertEqual(result["retained"][0]["tier"], "S")
+        self.assertEqual(len(result["excluded"]), 5)
+        self.assertFalse(assess([4], 172800)["retained"])
+        attempt = dict(ip="104.17.1.1", start=NOW, floor=4)
+        self.assertFalse(assess([4], 600, [attempt])["queue"])
+        self.assertEqual(assess([4, 6.5], 18000, [attempt])["queue"][0]["reason"], "test")
+        env = dict.fromkeys(("passwall", "xray", "binary", "profile", "executor", "dependencies"), "a"*64)
+        verified = dict(attempt, status="isolated_complete", renewal_environment=env, renewal_parent="a"*64)
+        renewal = assess([4, 6.5], 18000, [verified])
+        self.assertEqual(renewal["queue"][0]["reason"], "renew")
+        self.assertEqual(renewal["queue"][0]["ip"], attempt["ip"])
+        self.assertEqual(assess([4], 21600, [verified])["queue"][0]["reason"], "test")
+        self.assertFalse(assess([4, 6.5], 600, [attempt])["queue"])
+        self.assertFalse(assess([4], 17999, [attempt])["queue"])
+        self.assertEqual(assess([4], 21600, [attempt])["queue"][0]["reason"], "test")
+        self.assertFalse(assess([4], 172501)["queue"])
+        self.assertFalse(assess([4], 18000, [dict(attempt, floor=1.9)])["queue"])
+        self.assertIsNone(renewal["production_qualified"])
+        self.assertFalse(assess([4], 21600, [attempt])["isolated"])
+        self.assertEqual(dynamic.budget(80, 3)["renewal_gap_MiB"], 600)
+        self.assertEqual(dynamic.budget(40, 3)["renewal_gap_MiB"], 0)
+
+    def test_shared_tick_recomputes_expiry_and_cooldown(self):
+        slots = {key: f"104.18.2.{n}" for n, key in enumerate(SLOTS, 1)}
+        day = (NOW+28800)//86400*86400-28800
+        tick = next(day+h*3600+2400 for h in range(6, 22, 3) if day+h*3600+2400 > NOW+1800)
+        history = [self.manifest([4])]
+        attempt = dict(ip=slots["auto"], mode="calibration", start=tick-1800)
+        projected = dynamic.common_tick(history, slots, [attempt], tick-1700, 1024)
+        self.assertEqual((projected["now"], projected["reserved"]), (tick, 1024))
+        self.assertEqual(projected["due"][0]["task_id"], f"l2:{tick//1800}:104.17.1.1")
+        attempt["start"] += 1
+        self.assertFalse(dynamic.common_tick(history, slots, [attempt], tick-1700, 0)["due"])
+        self.assertFalse(dynamic.common_tick(history, slots, [], tick+172800-1, 0)["due"])
+        self.assertIsNone(dynamic.common_tick(history, slots, [], day+22*3600, 0))
 
     def test_grades_and_cap(self):
         m = self.manifest([2, 3.5, 4, 6.5, 1.9])
@@ -279,7 +326,18 @@ class TestV2(unittest.TestCase):
             _, origin, rows = rotation.candidates(self.path, SLOTS, now+30)
             self.assertEqual((origin, len(rows)), ("inventory", 1))
             self.assertFalse(rotation.candidates(self.path, dict(SLOTS, auto=rows[0]["ip"]), now+30)[2])
+            midnight = ((now+28800)//86400+1)*86400-28800
+            cutoff = midnight+rotation.schedule.DISCOVERY-rotation.schedule.FINISH
+            for check in (midnight, midnight+2*3600, cutoff-1):
+                cycle, origin, retained = rotation.candidates(self.path, SLOTS, check, collect_missing=True)
+                self.assertEqual((cycle, origin), (result["receipt"]["cycle"], "inventory"))
+                self.assertEqual([r["ip"] for r in retained], [rows[0]["ip"]])
+            for check in (cutoff, midnight+210*60, midnight+6*3600):
+                with self.assertRaisesRegex(rotation.PreflightError, "inventory_cycle_stale"):
+                    rotation.candidates(self.path, SLOTS, check)
             (self.path / f"receipt-{result['receipt']['cycle']}.json").unlink()
+            with self.assertRaisesRegex(ValueError, "missing current receipt"):
+                rotation.candidates(self.path, SLOTS, midnight, collect_missing=True)
             with self.assertRaisesRegex(ValueError, "missing current receipt"):
                 rotation.candidates(self.path, SLOTS, now+30)
 

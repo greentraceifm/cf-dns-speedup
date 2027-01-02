@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-008",
+  "reason": "Continue isolated candidate checks after incumbent transport failure without granting production credit",
+  "scope": ["rotation", "shadow", "budget", "receipts"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test-profile-drill-limits.sh", "tests/test_cfip_v2.py", "tests/test_replay_emergency_decision.py"],
+  "deploy": [],
+  "rollback": "710356890661bf598a9a09fe1fc66759f8a86efc",
+  "pending": "Production path attribution, three qualified spares and post-change evidence"
+}

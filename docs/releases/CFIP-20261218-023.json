@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-023",
+  "reason": "Publish the V3.4 path evaluation and operational limits. Require Linux evidence for registered documentation changes so the release ledger can reconcile both workflows.",
+  "scope": ["documentation", "CI"],
+  "risk": "low",
+  "tests": ["git diff --check", "tools/cfip_reconcile.py --registration-only", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the operations and workflow documentation change. Retain all previous receipts and deployment history.",
+  "pending": "Production calibration and independent approval remain outstanding. No promotion, scheduler migration or DNS writes."
+}

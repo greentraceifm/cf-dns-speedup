@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-008",
+  "reason": "A successful SOCKS CONNECT can precede any application traffic. Verify the fixed TLS server on the same caller before interpreting local socket changes.",
+  "scope": ["optional VM36 handshake", "OpenClaw in-memory TLS client", "pinned diagnostic programs", "health window and lock checks", "path review", "Linux loopback tests"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --observe-tls. Restore the 007 diagnostic driver and shell together if needed. No daemon, DNS or persistent VM36 installation.",
+  "pending": "Check after CI. Client-side TLS verification leaves peer acceptance, outer connection identity, egress and production-equivalent throughput unconfirmed. Keep automatic takeover disabled."
+}

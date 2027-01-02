@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-015",
+  "reason": "Explain same-address calibration rejections without additional downloads and include scheduled calibration in the next shared tick forecast.",
+  "scope": ["tools", "diagnostics", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_v2.py", "tests/run-all-regression-tests.sh", "VM36 passive observation"],
+  "deploy": [],
+  "rollback": "Restore the previous forecast and remove the optional passive diagnostic by reverting this change. Preserve immutable receipts and the budget ledger.",
+  "pending": "Collect attributable production pairs and independent review. No changes to the executor, DNS, production eligibility or service configuration."
+}

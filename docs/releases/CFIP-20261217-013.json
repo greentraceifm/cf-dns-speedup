@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-013",
+  "reason": "Keep unexpired isolated evidence across verified pre-charge skips",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test_skip_preserves_original_expiry_only"],
+  "deploy": [],
+  "rollback": "398495e0b2443bed6c301a926b6ea98ecde15fe1",
+  "pending": "No production credit or extension of timestamps"
+}

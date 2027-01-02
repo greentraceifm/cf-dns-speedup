@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-007",
+  "reason": "The offline forecast postponed full candidate-only and two-leg follow-ups until expiry, missing the last eligible window before daily discovery.",
+  "scope": ["read-only retest forecast", "retest plan regression tests"],
+  "risk": "low",
+  "tests": ["overnight partial and renewal replay", "window, budget and inventory boundaries", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the offline planner and matching tests from 7c209c7ab67baf089f8a601f32ddb4f4e31af64f. Do not change live schedules, ledgers, receipts or DNS.",
+  "pending": "Projection only. Four-leg retests cost 80 MiB and provide no automatic renewal or production authority. Independent request and egress evidence remains unavailable."
+}

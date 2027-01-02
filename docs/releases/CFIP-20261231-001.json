@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261231-001",
+  "reason": "An isolated third leg completed but failed candidate_closing. Reproduced the specific case of an owned CLOSE_WAIT followed by clean teardown; the old receipt does not establish the live substate.",
+  "scope": ["private L2 candidate terminal observation", "offline observer regression"],
+  "risk": "medium",
+  "tests": ["reproduced owned_close_wait_drain before fix", "ownership, reuse, competing flow, stale child, changing counter and unresolved teardown rejection", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the observer and matching tests from 9cc5ffc07bc9b6dd759f3657c0315ec38b08a52a. Preserve historical rejections, locks, budgets and cooldown.",
+  "pending": "Fresh reviewed L2 observation required. No production equivalence, automatic retries, new permissions, installed release or DNS authority."
+}

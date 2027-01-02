@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-044",
+  "reason": "Prevent historical CAL coverage and unverified observations from clearing the trusted path review or reducing its forecast shortfall.",
+  "scope": ["read-only path review", "Windows capacity forecast", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Stop using the new read-only report. Keep all original evidence and do not use the previous CLI exit code to authorize promotion.",
+  "pending": "Independent request binding, actual egress, trusted calibration and production equivalence review are still missing."
+}

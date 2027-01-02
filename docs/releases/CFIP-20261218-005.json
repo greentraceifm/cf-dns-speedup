@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-005",
+  "reason": "Compare predeclared 40 MiB pairs and 80 MiB ABBA calibrations on identical local and sidecar planning inputs without double counting attempts.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_schedule.py", "tests/test_cfip_qualification.py", "Linux strict CI", "read-only sidecar dispatch comparison"],
+  "deploy": [],
+  "rollback": "Restore the previous planner and dynamic audit together. Existing VM36 budgets and evidence need no migration.",
+  "pending": "Shadow planning only. No scheduler cutover, DNS change, eligibility grant or new persistent service."
+}

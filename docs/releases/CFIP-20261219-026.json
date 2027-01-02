@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-026",
+  "reason": "Separate live and final counter loss from malformed, duplicate, closing and failed reads without promoting incomplete evidence.",
+  "scope": ["offline VM36 counter diagnostic", "tests", "CI"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-counter.sh", "producer failure and truncated snapshot", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Remove the isolated counter module and its tests and restore CI entry points from d3a6ef2516692553a079ace569f04e2d2d9c2ccf.",
+  "pending": "Shadow module only. No change to the pinned executor. Require identity checks, environment review and a new receipt version before adoption."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-031",
+  "reason": "Expose redacted observer rejection through a sourced function and satisfy cross-file static checks",
+  "scope": ["lib", "tools", "docs"],
+  "risk": "low",
+  "tests": ["shellcheck lib/cfip-observer-v1.sh", "tests/test-cfip-observer.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "2438cb31e13c2adf7306d14340087c660b72a6dd",
+  "pending": "030 failed governance on an unused cross-file output warning. Active runtime use requires this fix and successful CI. No DNS or scheduler change."
+}

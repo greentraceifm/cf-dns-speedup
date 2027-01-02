@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-064",
+  "reason": "Align active calibration to observed health publication before contending for FD 8, within the existing total deadline.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test-profile-drill-limits.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the rotation and probe driver together from d1fc4804960c6fc46182a3eb008f1728057e67e0. Keep all attempts, receipts and budget entries.",
+  "pending": "Observe monitor alignment and active calibration. No change to health service, DNS or authorization."
+}

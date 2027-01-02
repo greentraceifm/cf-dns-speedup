@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-012",
+  "reason": "Record the calibration contention and supply reporting changes",
+  "scope": ["docs"],
+  "risk": "low",
+  "tests": ["cfip_reconcile.py --registration-only"],
+  "deploy": [],
+  "rollback": "8f1b59a02b80773e4c3a013d31bf4e1442fc9980",
+  "pending": "No successful production calibration yet"
+}

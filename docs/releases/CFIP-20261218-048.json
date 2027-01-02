@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-048",
+  "reason": "VM36 connection tracking and socket identity were sampled separately. A matching port alone cannot identify a particular generation of a socket.",
+  "scope": ["optional VM36 passive diagnostic", "path review", "dependency register"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh", "shellcheck lib/cfip-socket-audit-v1.sh"],
+  "deploy": [],
+  "rollback": "Omit --observe-local-tuple and restore the 047 diagnostic driver and shell checks together. No persistent installation or schedule changes.",
+  "pending": "Local reverse tuples cannot verify upstream translation, physical egress, request binding, path equivalence or production qualification."
+}

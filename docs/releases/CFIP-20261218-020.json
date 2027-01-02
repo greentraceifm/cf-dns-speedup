@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-020",
+  "reason": "Saturation replay showed that new tests consumed the current tranche before later calibration slots. Reserve each cumulative deadline and exclude seeds from older inventory.",
+  "scope": ["offline planning"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_retest_plan.py"],
+  "deploy": [],
+  "rollback": "Revert the planner change and stop using its forecast.",
+  "pending": "Projected slots are not evidence of execution."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-028",
+  "reason": "Add inode-bound flow observation, independent active calibration, immutable qualification receipts and three-queue download-free scheduling replay",
+  "scope": ["tools", "lib", "tests", "ci", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "tests/test-cfip-observer.sh", "tests/run-all-regression-tests.sh", "Linux strict CI required before active measurement"],
+  "deploy": [],
+  "rollback": "662fd5bcaf661d661ef9990ebd70463a503d4c44",
+  "pending": "No DNS authorization. Production calibration, independently reviewed equivalence, real reserves, sidecar migration and seven-day acceptance remain pending."
+}

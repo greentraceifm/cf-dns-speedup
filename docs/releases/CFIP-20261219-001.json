@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-001",
+  "reason": "A single no_common_task count obscured the difference between idle slots, cadence gaps and competing selections at the same tick.",
+  "scope": ["read-only Windows dispatch audit", "projection replay tests", "operations and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_schedule.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the previous dispatch summary and its tests. No forecast, receipt, planner, budget or executor migration is needed.",
+  "pending": "Candidate and calibration matches still require separate complete receipts. The breakdown grants no production qualification or scheduler transfer."
+}

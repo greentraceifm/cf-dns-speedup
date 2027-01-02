@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-003",
+  "reason": "Keep read-only preflights available across the health-only loader update and its rollback.",
+  "scope": ["stable audit", "reserve lookup"],
+  "risk": "low",
+  "tests": ["Linux stable live audit with both pinned builds and an unknown loader", "reserve DNS readback"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "After restoring the original loader, revert the additional reader pin.",
+  "pending": "Read-only compatibility only. No DNS or proxy changes."
+}

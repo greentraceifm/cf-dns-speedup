@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-047",
+  "reason": "Distinguish same-edge opens, closes, reuse, lost sockets and incomplete snapshots; wait for a fresh uninterrupted preflight before charging",
+  "scope": ["lib", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Use the observer, drill and parser together from 65c1b963d637e294ef393287100177c18f080a80, retain existing receipts.",
+  "pending": "Task-scoped only. No production certification. Reconcile environment fingerprint before calibration."
+}

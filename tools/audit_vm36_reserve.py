@@ -10,10 +10,11 @@ CHECK = r"""
 set -eu
 script=/root/cf-dns-speedup/cf-dns-speedup.sh
 expected=94add91b7a5de8b745e0d18958475eae371f88f90fa5dbd40a94d3ef2f5b8bb3
+health_release=048c3586ec0c96181b5006bfe16931216a4de67478035e3d04cfe768b2cc786d
 [ -f "$script" ] && [ ! -L "$script" ] || exit 1
 body=$(cat "$script")
 digest=$(printf '%s\n' "$body" | sha256sum)
-[ "${digest%% *}" = "$expected" ] || exit 1
+[ "${digest%% *}" = "$expected" ] || [ "${digest%% *}" = "$health_release" ] || exit 1
 [ "$(printf '%s\n' "$body" | tail -n 1)" = 'main "$@"' ] || exit 1
 {
     printf '%s\n' "$body" | sed '$d'

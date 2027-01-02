@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-001",
+  "reason": "Remove text extraction from rotation and audit V3 changes",
+  "scope": ["development", "ci", "shadow"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_v3.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "1c9842a396b3a8539ee17cdc2c5b6acbf22a5a38",
+  "pending": "Production equivalence and independent deployment receipts"
+}

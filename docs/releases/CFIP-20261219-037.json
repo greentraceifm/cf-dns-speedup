@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-037",
+  "reason": "Two shadow policy projections can refer to one Windows invocation. Compare the same inputs and credit a verified outcome only once.",
+  "scope": ["local dispatch evidence", "regression tests", "operations and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "Windows discovery", "Linux strict regression", "local joint readback"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the local evidence reader and tests from ea32306cf0b096aeef44da1797bfb1ab73af5f89. Preserve both private forecast directories.",
+  "pending": "No scheduler handoff. Joint comparisons do not attest a wake, a production measurement or reserve eligibility."
+}

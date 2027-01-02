@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-030",
+  "reason": "Distinguish proven idle pre-existing edge sockets from competing traffic and bind terminal receipts to ordered transfers with consistent timing",
+  "scope": ["lib", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_rotation.py", "tests/test_cfip_qualification.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "2438cb31e13c2adf7306d14340087c660b72a6dd",
+  "pending": "Runtime-loaded observation only. No production equivalence, timer migration, DNS write or takeover. Keep prior charges and immutable receipts."
+}

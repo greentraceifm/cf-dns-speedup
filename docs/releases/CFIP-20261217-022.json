@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-022",
+  "reason": "Align live L2 renewal priority and five-minute completion margin with the planner",
+  "scope": ["rotation", "tests"],
+  "risk": "medium",
+  "tests": ["test_cfip_rotation.py", "test_cfip_schedule.py"],
+  "deploy": [],
+  "rollback": "24441ec30c06c48bf2046b32dba9130c507af7b9",
+  "pending": "Expired L2 needs a new measurement. Keep global cooldown and VM36 budget."
+}

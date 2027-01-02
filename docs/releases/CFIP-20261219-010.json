@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-010",
+  "reason": "The aligned TLS check reached CONNECT but VM36 rejected the ERE repetition bound 2732 with status 2, even for short valid messages.",
+  "scope": ["portable TLS flight validation", "pre-lock codec check and receipt", "pinned helpers", "regression tests and operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "shellcheck lib/cfip-socket-audit-v1.sh", "tests/run-all-regression-tests.sh", "VM36 synthetic codec checks"],
+  "deploy": [],
+  "rollback": "Omit --observe-tls. Restore the 009 driver, both helpers and manifest together if necessary. No services changed.",
+  "pending": "Check one aligned diagnostic after CI. This client-side fix cannot establish forwarding equivalence or authorize downloads or failover."
+}

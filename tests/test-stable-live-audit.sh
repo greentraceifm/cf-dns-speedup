@@ -27,7 +27,7 @@ timeout() {
 }
 base='pool_rows=10;unoccupied=10;champion_time_rejected=10;after_real_gate=0;stable=0;promotion_ready=0;speed_ok=0;real_history_ips=1;real_qualified=0;final=0;real_header_legacy=1;real_header_verified_format=0;real_path_id_valid=0;real_profile_format_valid=0;real_stale_timestamp=1'
 positive='pool_rows=1;unoccupied=1;champion_time_rejected=0;after_real_gate=1;stable=1;promotion_ready=1;speed_ok=1;real_history_ips=1;real_qualified=1;final=1;real_header_legacy=0;real_header_verified_format=1;real_path_id_valid=1;real_profile_format_valid=1;occupancy_known=1'
-for scenario in stale valid failed invalid dns recovered missing ambiguous reused mismatch unsupported \
+for scenario in stale health valid failed invalid dns recovered missing ambiguous reused mismatch unsupported \
     legacy schema path profile nonboolean promotion count missing_gate bad_ip bad_http; do
     : >"$work/attempts"
     summary="$base;occupancy_known=1"
@@ -39,6 +39,7 @@ for scenario in stale valid failed invalid dns recovered missing ambiguous reuse
     result=unknown
     case "$scenario" in
         stale) result=verified ;;
+        health) digest_fixture=$health_release; result=verified ;;
         valid|legacy|schema|path|profile|nonboolean|promotion|count|missing_gate|bad_ip|bad_http)
             reason=qualified
             summary=$positive

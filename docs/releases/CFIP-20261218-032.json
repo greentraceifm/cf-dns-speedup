@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-032",
+  "reason": "Test whether two independently witnessed handshakes retain distinct TCP identities on one marked native Xray process while an earlier response remains open. Reject concurrent ambiguous handshakes before HTTP.",
+  "scope": ["offline flow observation", "disconnected veth test", "documentation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the preceding offline observer, marked fixture and tests together. No production installation.",
+  "pending": "Unwitnessed production connections remain ineligible. Require live egress evidence, calibration and independent review."
+}

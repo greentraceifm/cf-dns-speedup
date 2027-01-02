@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-060",
+  "reason": "Identify the failing read-only audit stage without returning raw maintenance errors or changing any decision.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the audit CLI from bc292f803a7c40517ad9b7241c05fa99d450e61a. No state migration.",
+  "pending": "A new rejection is needed to locate any recurring production read failure. Earlier unclassified failures stay unknown."
+}

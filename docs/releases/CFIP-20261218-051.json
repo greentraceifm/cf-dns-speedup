@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-051",
+  "reason": "Distinguish the configured WebSocket receiver from the dial address and the test object without exporting proxy settings.",
+  "scope": ["pinned read-only VM36 profile comparison", "receiver classification tests", "path review and runbook"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --receiver and restore the 050 profile reader and its tests. There is no persistent router state.",
+  "pending": "A hostname suffix cannot attest the active deployment, per-request attribution or egress. No promotion or download is enabled."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-003",
+  "reason": "Fix ShellCheck SC2034 in the two-read observer loop reported by governance run 50106828996. Retain both reads and the TCP count veto.",
+  "scope": ["observer"],
+  "risk": "low",
+  "tests": ["ShellCheck", "tests/test-cfip-observer.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "After the active group exits restore the last green bundle 6b0c2ae5a0eeabd44a8d07ff3b12150d22acc18f. Preserve the budget and evidence ledger.",
+  "pending": "Production attribution, independent review and natural observation remain open."
+}

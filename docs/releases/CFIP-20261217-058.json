@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-058",
+  "reason": "Retain checked per-leg response timings even when a partial transfer prevents qualification.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the rotation parser from bd81cd043e420a9528b294d64d8c29869f07d14d after the active task exits. Keep immutable receipts.",
+  "pending": "Collect new timing evidence. Existing failed responses cannot be reconstructed. No changes to admission or budget."
+}

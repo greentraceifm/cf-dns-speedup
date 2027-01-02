@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-004",
+  "reason": "Bound exposure to competing production flows by predeclaring one independently verified same-address calibration pair. Never salvage a failed ABBA run.",
+  "scope": ["tools", "budget", "qualification", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test_cfip_qualification.py", "tests/test-profile-drill-limits.sh", "tests/test-vm36-paired-probe.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Stop single-pair dispatch. Use --calibrate-active for ABBA with the compatible ledger reader. Preserve all receipts, cooldowns and reservations. Do not run the older reader on new receipts.",
+  "pending": "Verify real production attribution, order effects, independent review and scheduling. No permanent installation or DNS change."
+}

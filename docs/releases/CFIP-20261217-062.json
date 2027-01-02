@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-062",
+  "reason": "Invalidate calibration and review on explicit fingerprint failure and report current coverage separately from historical metrics.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_qualification.py", "Python CFIP regression", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Suspend review and restore the read-only qualification audit from 49d5ca98406ccd8811c45a277650250229b66754. Preserve receipts and require new calibration before review.",
+  "pending": "Real calibration and independent review. No DNS authorization, new service or scheduler."
+}

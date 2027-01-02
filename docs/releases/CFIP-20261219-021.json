@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-021",
+  "reason": "Reject idle early sockets and incomplete VM36 installation evidence. Keep bounded Git Bash tests reliable on Windows.",
+  "scope": ["on-demand TLS diagnostics", "VM36 readback", "offline reconciliation", "test fixtures"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "tests/test_cfip_v3.py", "VM36 read-only manifest, component and permission check", "Python discovery", "Linux CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Return the local diagnostic and reconciliation tools to 1ee9959fe78ddee8caad5d790799d83dd5d8cc32. Discard incomplete receipts. No installed service changes.",
+  "pending": "An on-demand handshake cannot establish request binding or egress. Real standby qualification remains blocked."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-011",
+  "reason": "Beijing midnight prematurely invalidated the latest verified inventory before the next scheduled discovery.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test_cfip_v2.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore both schedule and rotation from 010. Keep all receipts, reservations and history intact.",
+  "pending": "Confirm the next overnight schedule and production calibration. No scheduler migration, promotion or DNS changes."
+}

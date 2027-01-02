@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-032",
+  "reason": "Check full per-socket transfer progress while a controlled TLS peer is still connected, without crediting a failed production counter read.",
+  "scope": ["disconnected Linux Xray fixture", "lab flow verifier", "tests", "path dossier and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the lab verifier, fixtures and tests from badda9031e070aab6252f86652785e8304d3fa5e. No production files or receipts to restore.",
+  "pending": "Controlled peer and completion handshake are lab-only. No production request binding, egress evidence, review or hot standby credit."
+}

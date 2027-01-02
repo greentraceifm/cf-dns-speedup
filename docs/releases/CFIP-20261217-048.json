@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-048",
+  "reason": "Bind independent review replay to two read-only VM36 environment and slot checks. Restart coverage after observed environment changes, including rollbacks.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "tests/test-profile-drill-limits.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the task tools together from 2dce3b18d89ad44962824e2781bbc274e1dae62f. Keep the immutable ledger and require a fresh review.",
+  "pending": "No persistent deployment. Needs current production pairs and independent approval. Replay does not grant qualification."
+}

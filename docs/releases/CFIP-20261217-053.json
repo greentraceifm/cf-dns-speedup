@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-053",
+  "reason": "Pin pre-existing idle closing tuples outside the measured edge and SOCKS inlet during observed calibration.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test-cfip-observer.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the on-demand drill from bc43604a593d6b6f082953f28c5cf2ce6110688e. Never merge calibration across executor digests.",
+  "pending": "Verify passive production windows before active calibration. No DNS, installed service or scheduler changes."
+}

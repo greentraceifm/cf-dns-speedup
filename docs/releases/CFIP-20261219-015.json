@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261219-015",
+  "reason": "Preserve the node deployment index and the current CFIP maintenance baseline.",
+  "scope": ["docs", "local memory", "OpenClaw memory"],
+  "risk": "low",
+  "tests": ["SHA256 equality across three redacted copies", "git diff --check"],
+  "deploy": [],
+  "rollback": "Remove the index document and restore the previous documentation baseline.",
+  "pending": "Notion historical page cleanup and credential rotation remain separate maintenance work."
+}

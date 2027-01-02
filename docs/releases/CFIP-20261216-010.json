@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-010",
+  "reason": "Record same-day retest timeout and verified rotation regression runs",
+  "scope": ["docs"],
+  "risk": "low",
+  "tests": ["tools/cfip_reconcile.py --registration-only", "git diff --check"],
+  "deploy": [],
+  "rollback": "0b45eba86ed762ac13fe99c70e541530973e261b",
+  "pending": "Natural incumbent timeout fallback, independent production validation and external readbacks"
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-046",
+  "reason": "Both Linux runs rejected mixed signedness in the counter enum. Independent review also identified a sampling race and missing same-peer negative control.",
+  "scope": ["disconnected Linux CI", "flow evidence tests", "dependency register", "documentation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Withdraw the 045 and 046 counter experiments together. Preserve the existing peer, socket and netdev checks. No production installation.",
+  "pending": "The disconnected test cannot establish production request ownership or production egress. Keep the automatic qualification gate closed."
+}

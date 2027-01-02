@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-008",
+  "reason": "Reject unstable production baselines before charging a calibration and support a passive window check",
+  "scope": ["rotation", "vm36", "tests"],
+  "risk": "low",
+  "tests": ["test-profile-drill-limits.sh quiet window and changing counters", "passive window readback"],
+  "deploy": [],
+  "rollback": "Restore the launcher and embedded drill together from 294644eb6a821fa65670ad6d056640389fc8c500",
+  "pending": "A quiet baseline alone grants no eligibility"
+}

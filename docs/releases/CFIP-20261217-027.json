@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-027",
+  "reason": "Record shadow renewal evidence, limits and calibration blockers",
+  "scope": ["docs"],
+  "risk": "low",
+  "tests": ["registration-only", "git diff --check", "Linux 49987177109 for 026"],
+  "deploy": [],
+  "rollback": "06885adc53af412a251c9d02e660aaf5303675b0",
+  "pending": "Natural renewal, same-address calibration and independent review"
+}

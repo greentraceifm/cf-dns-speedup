@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-043",
+  "reason": "Resolve SC2016 and SC2071 from 042 while preserving literal awk fields and unsigned cookie bounds.",
+  "scope": ["passive diagnostic", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "ShellCheck", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit the optional temporary diagnostic. Do not run the failed 042 revision on VM36.",
+  "pending": "No persistent installation. Kernel capability does not prove request ownership, path equivalence or reserve qualification."
+}

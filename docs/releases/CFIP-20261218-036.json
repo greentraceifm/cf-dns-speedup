@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-036",
+  "reason": "Measure missing kernel accounting rows and concurrent activity separately before evaluating the shared production path.",
+  "scope": ["VM36 optional passive diagnostic", "local review tool", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh", "pinned VM36 passive accounting"],
+  "deploy": [],
+  "rollback": "Omit --observe-accounting. Restore the path comparison script, AWK diagnostic, tests and line-ending rule together. No installed component changes.",
+  "pending": "Counts cannot prove socket cookies, request ownership or final egress. Independent review, production calibration and reserve qualification remain pending."
+}

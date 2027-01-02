@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-035",
+  "reason": "Test a new same-edge transfer with two pre-existing unpaired flows and a disappearing connection in a disconnected fixture.",
+  "scope": ["lab-only socket observer", "disconnected Linux integration fixture", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the observer, native download fixture, marked route scripts and unit tests together. No production rollout.",
+  "pending": "The disconnected peer validates request ownership independently. Production still needs a trustworthy binding and egress source, calibration and separate review."
+}

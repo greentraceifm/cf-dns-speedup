@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-016",
+  "reason": "Use actual VM36 reservations in the renewal comparison",
+  "scope": ["shadow", "tests"],
+  "risk": "low",
+  "tests": ["test_read_budget"],
+  "deploy": [],
+  "rollback": "72a940978d996571a4278caff6c3ff56523e1184",
+  "pending": "Snapshot only, VM36 remains the final budget authority"
+}

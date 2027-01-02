@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-024",
+  "reason": "Record renewal audit, rejected attribution, budget and outstanding production acceptance",
+  "scope": ["docs"],
+  "risk": "low",
+  "tests": ["registration-only", "git diff --check"],
+  "deploy": [],
+  "rollback": "d5f9861a24d5e1bb8b9b4637ef08f986918be0cd",
+  "pending": "No verified calibration group or qualified hot standby. Sidecar migration remains offline."
+}

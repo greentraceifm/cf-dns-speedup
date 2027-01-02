@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-020",
+  "reason": "Prioritize the earlier inventory or measurement deadline and check tomorrow's actual cadence and cooldown",
+  "scope": ["schedule", "tests"],
+  "risk": "low",
+  "tests": ["test_cfip_schedule.py"],
+  "deploy": [],
+  "rollback": "ba5d85cd54ec8413fb49c4023572e44a7364cb32",
+  "pending": "Read-only replay. Recheck ledger and inventory before any next-day run."
+}

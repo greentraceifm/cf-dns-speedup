@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-006",
+  "reason": "Record native VM36 service readback and independent calibration rejection",
+  "scope": ["docs"],
+  "risk": "low",
+  "tests": ["VM36 manifest verification", "three direct checks at 60 second intervals", "startup link and service readback"],
+  "deploy": [],
+  "rollback": "Correct the receipt with an appended record preserving the installation history",
+  "pending": "Forwarded peer attribution and sustained monitoring are unverified"
+}

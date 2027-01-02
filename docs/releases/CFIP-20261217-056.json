@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-056",
+  "reason": "Invalidate stale L2 observations after environment drift and audit separate four-leg follow-ups to isolated two-leg trials.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the qualification audit from b85ffb1575648a6ecd486e5a8aead6abd5f58367. Retain all immutable receipts.",
+  "pending": "Delayed follow-up is not simultaneous equivalence proof. No production eligibility, DNS writes, scheduling changes or extra downloads."
+}

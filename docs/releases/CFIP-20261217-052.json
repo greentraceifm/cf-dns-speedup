@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-052",
+  "reason": "Compare the next shared dispatch from frozen inventory without mistaking idle agreement or forecasts for execution.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "tests/test_cfip_v2.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore cfip_dynamic.py from 58ba1201171e8a9bc9eebff12d4013b82a9ead71. The projection stores no state.",
+  "pending": "Observe live dispatch independently before any scheduler migration. No download or DNS changes."
+}

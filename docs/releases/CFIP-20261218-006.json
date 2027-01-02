@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-006",
+  "reason": "Separate download-free half-hour predictions from verified execution of a common task. Preserve the first local prediction per tick.",
+  "scope": ["tools", "tests", "CI", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_schedule.py", "Linux strict CI", "read-only projection and readback"],
+  "deploy": [],
+  "rollback": "Stop recording projections and restore the previous audit modules and CI. Keep all local forecasts and qualification receipts.",
+  "pending": "No migration authority, download, production grant or DNS update. Common executions require subsequent independent ledger evidence."
+}

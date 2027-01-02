@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-056",
+  "reason": "The disconnected shared-dial check assumed every background connection entered the probe listener. VM36 has three inbounds sharing one outbound.",
+  "scope": ["offline flow verifier", "Linux single and triple listener fixtures on direct and bridged links", "operations and path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the 055 lab observer, marked route harness, assertions and unit tests together. No production task or persistent router change.",
+  "pending": "Synthetic loopback listeners and the controlled peer only exercise the attribution method. Live request binding, egress and independent review remain outstanding."
+}

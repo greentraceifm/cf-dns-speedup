@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-005",
+  "reason": "Compare the production and isolated paths using the same active address and reject ambiguous sockets",
+  "scope": ["shadow", "calibration"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test-profile-drill-limits.sh", "tests/test_cfip_v3.py"],
+  "deploy": [],
+  "rollback": "dc17a955558e9af20dcbd205a53658b0d673765f",
+  "pending": "Measured calibration across three periods and equivalence review"
+}

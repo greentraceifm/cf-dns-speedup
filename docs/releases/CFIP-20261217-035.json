@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-035",
+  "reason": "VM36 returned incomplete first conntrack reads for unchanged TCP sockets. Require two consecutive complete counter sets between matching TCP identity snapshots.",
+  "scope": ["lib", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "Linux strict CI", "passive VM36 window"],
+  "deploy": [],
+  "rollback": "845350432450679b87681b484dc1e2ec3732bd23",
+  "pending": "In-memory observer only. Missing mandatory counters, duplicates, counter changes and socket churn reject the frame. Calibration and independent review remain required."
+}

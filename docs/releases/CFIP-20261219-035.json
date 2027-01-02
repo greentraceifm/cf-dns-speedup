@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-035",
+  "reason": "Check the disconnected receiver's actual accepted and origin sockets instead of relying on an echoed source alone.",
+  "scope": ["disconnected two-request fixture", "lab flow checks", "regression tests and path review"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "Windows discovery", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the lab fixtures and verifier from c9d7e36248f5b0db35f4578c74a90d71c6ae8eea. No production state to restore.",
+  "pending": "Receiver checkpoints are lab only. The tunnel does not provide first-hop evidence here. No promotion or dispatch change."
+}

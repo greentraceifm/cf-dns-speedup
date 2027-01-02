@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261230-006",
+  "reason": "The third isolated transfer finished but failed final flow identity. Preserve the actual rejection from the original snapshot and reject invalid inode or checksum data.",
+  "scope": ["on-demand VM36 observer and probe", "local rotation receipt parser"],
+  "risk": "medium",
+  "tests": ["candidate terminal socket matrix", "failed snapshot producer", "redacted ordered final rejection", "Linux strict CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Use the observer, drill and parser from 2fc81ed5431950f35f52fdd38eb83e23fb2d10d7 together. Preserve the installed probe, receipts, cooldown and budget.",
+  "pending": "No retrospective upgrade or automatic retries. A new reviewed run is required to identify a live terminal rejection. No DNS writes or production qualification."
+}

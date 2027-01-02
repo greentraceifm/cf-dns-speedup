@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-036",
+  "reason": "A witness review could not bind the independent per-hop exports to its approved snapshot.",
+  "scope": ["read-only path dossier", "review fixtures and documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "Windows discovery", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the dossier and review tests from fd3604ad6e0608a6c8d10a49767f336e51982cb0. Keep v3 materials private and separate.",
+  "pending": "Consistency is not source authentication. No production evidence or change to the v1 qualification gate."
+}

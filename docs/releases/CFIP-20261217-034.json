@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-034",
+  "reason": "Distinguish same-target socket state, ownership and counter failures without exposing connection details or relaxing measurement guards",
+  "scope": ["lib", "tools", "tests"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "468a28f148b4b77e31c50bc4e4f66776d9a3963e",
+  "pending": "No qualification, DNS, scheduling or download-budget change. Diagnostic codes only. Original bidirectional counters and competing-connection rejection remain enforced."
+}

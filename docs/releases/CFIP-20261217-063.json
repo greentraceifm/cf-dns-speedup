@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-063",
+  "reason": "Scope the private candidate baseline to its own listener and free destination and reject same-edge competition through completion.",
+  "scope": ["lib", "tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the observer and drill together from b2e9a73af466be936f25db12d55cc9b0268ebd88. Preserve receipts and recheck executor identity.",
+  "pending": "On-demand L2 candidate measurements only. Shared production attribution and independent review still required."
+}

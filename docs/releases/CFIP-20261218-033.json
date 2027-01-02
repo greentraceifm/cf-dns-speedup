@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-033",
+  "reason": "Check installed PassWall test components against the release tag and quantify the ambient shared TCP baseline before assessing transfer of the isolated experiment.",
+  "scope": ["read-only path diagnostic", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "read-only VM36 shape and shared baseline", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit the optional shared diagnostic to return to the original static inspection. No installation or service action.",
+  "pending": "Aggregate counters do not bind live requests or establish actual egress. No eligibility changes."
+}

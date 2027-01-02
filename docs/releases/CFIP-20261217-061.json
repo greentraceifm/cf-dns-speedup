@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-061",
+  "reason": "Distinguish confirmed loopback retirement after a complete calibration body from missing live observations.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "Python CFIP regression", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "After the active task exits restore the on-demand drill from 42950774c37c65d7cc69cd765576b232053b3f76. Keep all receipts.",
+  "pending": "Production calibration, independent equivalence review and stable reserves remain pending. Preflight busy checks unchanged."
+}

@@ -1,0 +1,13 @@
+{
+  "id": "CFIP-20261219-018",
+  "reason": "Bundle the independent CFIP flow observer required by the VM36 calibration recovery rehearsal.",
+  "scope": ["vm36", "flow observer", "shadow probe", "operations"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-observer.sh", "bash -n lib/cfip-observer-v1.sh", "Linux strict CI"],
+  "deploy": ["vm36"],
+  "artifacts": {
+    "vm36": "f40efbe02c2539eb1ccb96e3034c3fd05d36f41d0b65ad81062122c14a9561e7"
+  },
+  "rollback": "Remove only /opt/cfip-vm36-probe-v1/lib/cfip-observer-v1.sh and restore the prior VM36 probe manifest. Do not alter PassWall, Xray, DNS or qualification data.",
+  "pending": "Deployment receipt, observer readback, isolation recovery rehearsal and the first complete real pairing remain pending."
+}

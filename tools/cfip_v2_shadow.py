@@ -205,7 +205,7 @@ def load_evidence(pairs, cycles, policy, now):
     return rows, measurements, profile
 
 
-def pool(cycles, slots, now, high=()):
+def pool(cycles, slots, now, high=(), *, dynamic=False):
     if not replay.known_slots(slots, replay.slot_names("auto")):
         raise ValueError("unknown or duplicate occupancy")
     histories = defaultdict(list)
@@ -229,11 +229,16 @@ def pool(cycles, slots, now, high=()):
     latest = {r["candidate_ip"] for r in last["rows"]} if last else set()
     ranked = []
     rejected = {}
+    watch = []
     for ip, history in histories.items():
         current = history[-1]
         age = now - current["epoch"]
         if ip in slots.values():
             rejected[ip] = "occupied"
+        elif dynamic and age >= 2 * DAY:
+            rejected[ip] = "retest_expired"
+        elif dynamic and current["reason"] == "below_floor" and current["status"] == "observation":
+            watch.append(dict(ip=ip, minimum=float(current["min_MBps"]), age_s=age))
         elif current["reason"] != "observed":
             rejected[ip] = current["reason"]
         elif age > 2 * DAY:
@@ -253,6 +258,11 @@ def pool(cycles, slots, now, high=()):
     fresh = {r["ip"] for r in ranked if r["ip"] in latest and r["age_s"] <= replay.TTL}
     ranked.sort(key=lambda r: (r["kind"] != "hot", r["ip"] not in fresh, -r["success"], -r["minimum"],
                                -r["average"], r["age_s"], -r["days"], r["ip"]))
+    if dynamic:
+        ranked.sort(key=lambda r: (r["kind"] != "hot", -r["success"], -r["minimum"],
+                                   -r["average"], r["age_s"], -r["days"], r["ip"]))
+        watch.sort(key=lambda r: (-r["minimum"], r["age_s"], r["ip"]))
+        rejected.update({r["ip"]: "watch_capacity" for r in watch[10:]})
     screens = {key: [r["ip"] for r in ranked if r["ip"] in fresh and key in r["screens"]]
                for key in FLOORS}
     for r in ranked[25:]:
@@ -269,6 +279,13 @@ def pool(cycles, slots, now, high=()):
     retests = [r for r in ranked if r["ip"] not in available]
     new = [r for r in ranked if r["ip"] in available and r["ip"] not in hot]
     gained = [ip for ip in available if len(histories[ip]) == 1]
+    if dynamic:
+        for rank, row in enumerate(ranked, 1):
+            row.update(rank=rank, expires=now-row["age_s"]+2*DAY,
+                       reason="retest_due" if row["age_s"] >= replay.TTL else "retained")
+        return dict(schema="cfip.inventory.v3.2", epoch=now, retained=ranked, watch=watch[:10],
+                    excluded=rejected, minimum_gap=max(0, 10-len(ranked)), target_gap=max(0, 20-len(ranked)),
+                    screens=screens, observations=dict(reasons), observed_bytes=total, apply=False)
     return dict(slots=slots, retained=ranked, hot=hot, excluded=rejected, screens=screens,
                 hot_shortfall=max(0, 3 - len(hot)), inventory_shortfall=max(0, 15 - len(available)),
                 fresh_before_capacity=sorted(fresh),

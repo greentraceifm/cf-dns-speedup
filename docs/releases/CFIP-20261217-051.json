@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-051",
+  "reason": "Recognize bounded, ordered DNS timeout diagnostics before successful calibration checks without accepting failed or conflicting lookups.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_qualification.py", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the rotation parser from f4d13abb465d32cbf537e1e20f818ea2f77c919c. Keep raw receipt digests and charges.",
+  "pending": "Read-only production verification and independent review. No service, scheduler or DNS changes."
+}

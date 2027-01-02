@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-005",
+  "reason": "Avoid overlapping direct HEAD connections during active calibration and retain bounded frame diagnostics",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test_calibration_monitor_contention", "test_frame_diagnostic_redaction"],
+  "deploy": [],
+  "rollback": "fb522ba2a03c1c90cf2a5c8e85ff8b696eb5e274; pause manual calibration before reverting",
+  "pending": "No new downloads. Next calibration must establish peer attribution independently."
+}

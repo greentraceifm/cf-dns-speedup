@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-034",
+  "reason": "Both Linux runs for 033 ended a shared transfer early. The peer could terminate Xray with response data still buffered.",
+  "scope": ["disconnected Linux integration fixture", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-marked-route.sh", "tests/test_cfip_flow_v2.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the peer completion condition and its controller signal together. Treat truncated lab transfers as failures.",
+  "pending": "Verify independent receipts and cleanup on both Linux jobs. No production change."
+}

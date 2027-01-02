@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-057",
+  "reason": "Allow short health snapshots during private L2 retest and renewal without admitting sync writers or parallel probes.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Wait for the current group to finish and restore the drill from 739606582edf68b29ee146cb8db5db5ac2a5d0ea. Recheck the executor fingerprint.",
+  "pending": "Observe monitor continuity during the next natural private probe. Historical monitor failures remain unattributed."
+}

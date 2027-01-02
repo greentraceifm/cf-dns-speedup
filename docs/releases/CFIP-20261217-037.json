@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-037",
+  "reason": "VM36 returned only 33 and 45 of 46 same-peer counters on initial reads before four complete stable reads",
+  "scope": ["lib", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-cfip-observer.sh", "tests/test-profile-drill-limits.sh", "tests/test_cfip_rotation.py", "Linux strict CI", "passive production window"],
+  "deploy": [],
+  "rollback": "ab6d89fca37bd724324dfa5b6f56d2e63f3046bb",
+  "pending": "On-demand observation only. No independent production session mapping, eligibility, scheduler or DNS changes."
+}

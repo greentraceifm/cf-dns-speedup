@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-007",
+  "reason": "Use the same ranked inventory and renewal window for audit and scheduled L2 rotation",
+  "scope": ["rotation", "inventory", "tests"],
+  "risk": "medium",
+  "tests": ["test_dynamic_stock", "test_cfip_rotation", "read-only queue comparison"],
+  "deploy": [],
+  "rollback": "Use ed93238724255d8c630f7ab2e770cfcc5083f22c on the existing Windows runner without changing the ledger",
+  "pending": "Existing slots only. No extra schedule, DNS authority or L3 evidence. Natural execution pending."
+}

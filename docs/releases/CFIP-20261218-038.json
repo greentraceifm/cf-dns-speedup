@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-038",
+  "reason": "Report existing VM36 netdev hooks and bound the remaining Windows calibration opportunities before the authorized deadline.",
+  "scope": ["read-only path review", "Windows schedule forecast", "tests", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_review.py", "tests/run-all-regression-tests.sh", "VM36 read-only snapshot with double hook count and environment check"],
+  "deploy": [],
+  "rollback": "Omit the two optional review flags. No runtime changes or receipt migrations.",
+  "pending": "Production request binding, final egress and independent review remain outstanding. Forecasts never count as samples or extend the authorized schedule."
+}

@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261217-046",
+  "reason": "Wait for inherited monitor locks after service stop, report redacted failure phases and restore a partially replaced loop",
+  "scope": ["tools", "tests", "docs", "vm36"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_health.py", "Linux strict CI", "VM36 --rehearse-upgrade"],
+  "deploy": ["vm36"],
+  "artifacts": {"vm36": "f4950f1e2394b74862df8be1cf67c126f9e28324d77cb5f62a692ba307b9dad0"},
+  "rollback": "Verify 004 backup against fb522ba2a03c1c90cf2a5c8e85ff8b696eb5e274 before restoring loop and manifest",
+  "pending": "Independent installed digest, backup and fresh sample verification required. No forwarding change."
+}

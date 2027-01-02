@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-039",
+  "reason": "Separate missing invocation evidence, late Windows entry and time to publish the execution intent, without relaxing dispatch matches.",
+  "scope": ["local dispatch evidence", "regression tests", "operations and tracker"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "local joint readback", "Windows discovery", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore the evidence reader and tests from 48053b5049f1b538c6ec8592484f1846607be8b9. Keep both forecasts and invocation journals unchanged.",
+  "pending": "Missing starts remain unexplained. No wake proof, backfill, scheduler migration or qualification."
+}

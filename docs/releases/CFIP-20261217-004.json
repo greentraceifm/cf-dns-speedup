@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261217-004",
+  "reason": "Standalone read-only VM36 direct HEAD monitoring with bounded RAM history and no DNS mutations",
+  "scope": ["vm36", "monitor", "ci"],
+  "risk": "medium",
+  "tests": ["tests/test-vm36-health.sh", "VM36 staged HEAD five of five", "dependency and snapshot guards"],
+  "deploy": ["vm36"],
+  "artifacts": {"vm36": "9e25695de42fc714f0cd996bb2990fdaabea906e214d53cace0f20b6f76ee01e"},
+  "rollback": "5afe2b725cdc8d0c20f64d00a336a694308d18f4; stop and disable cfip-health only, verify manifest and link ownership before withdrawal",
+  "pending": "Read back native service and observe. This release has no L3 or takeover authority."
+}

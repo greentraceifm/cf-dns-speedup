@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-052",
+  "reason": "The 051 receiver projection passed CI but failed on VM36 because its jq build has no Oniguruma support.",
+  "scope": ["read-only receiver classification", "jq label and Host ambiguity regression tests", "operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Omit --receiver. Restore the previous diagnostic and its tests together. No changes to router dependencies or production services.",
+  "pending": "A valid Host only classifies the endpoint. Deployment, request binding, egress and path equivalence still require independent evidence."
+}

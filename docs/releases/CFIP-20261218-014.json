@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-014",
+  "reason": "The only downloading schedule never selected same-address calibration, so even a quiet path could not collect a series.",
+  "scope": ["tools", "tests", "docs", "Windows shadow rotation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_schedule.py", "tests/test_cfip_dispatch_audit.py", "tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the existing Windows heartbeat to its six candidate slots and --once invocation, restore the preceding tool versions, and keep all receipts and budget entries.",
+  "pending": "Verify actual calibration and candidate receipts. No new daemon, DNS writer, approved equivalence or scheduler migration."
+}

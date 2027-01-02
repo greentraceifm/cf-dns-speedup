@@ -1,0 +1,23 @@
+{
+  "id": "CFIP-20261219-019",
+  "reason": "Correct the VM36 observer manifest digest recorded for CFIP-20261219-018 after independent deployment readback.",
+  "scope": ["vm36", "deployment receipt", "change reconciliation"],
+  "risk": "low",
+  "tests": [
+    "manifest digest independent readback",
+    "python -B tools/cfip_reconcile.py --registration-only",
+    "Linux strict CI"
+  ],
+  "deploy": [],
+  "artifacts": {},
+  "correction": {
+    "id": "CFIP-20261219-018",
+    "sha": "90daf4fb1b906c70c4e12c713f123bf07a0758ae",
+    "target": "vm36",
+    "layout": "vm36-probe-v1",
+    "original": "f40efbe02c2539eb1ccb96e3034c3fd05d36f41d0b65ad81062122c14a9561e7",
+    "corrected": "6f94dd6d1dd55bc47cf499c3860173e53c8379bfb2782c4806e0b9b09c799288"
+  },
+  "rollback": "Revert the audit tool change and retain the original mismatch for review. No production changes.",
+  "pending": "Independent production request binding, egress and calibration review."
+}

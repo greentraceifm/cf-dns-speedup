@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-030",
+  "reason": "Address independent review: reject implausible greeting traffic, unconfirmed or offloaded counters and regressions in either direction; verify temporary resource absence separately.",
+  "scope": ["optional VM36 counter diagnostic", "dependency pins", "cleanup preflight and postflight", "tests"],
+  "risk": "low",
+  "tests": ["tests/test-cfip-counter.sh", "tests/test_cfip_path_shape.py", "Linux strict regression", "VM36 loopback only after CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Restore diagnostic, dependency metadata and test files from 0c037485569188328ed674a0e7ca58566ed987ae. Disable the optional diagnostic on any cleanup uncertainty.",
+  "pending": "No change to the scheduled observer. Local greeting does not verify the external peer, connection generation of conntrack, or the final transfer."
+}

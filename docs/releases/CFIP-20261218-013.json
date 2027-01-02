@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-013",
+  "reason": "Reduce the unobserved delay between a quiet window and the production calibration reservation.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test-profile-drill-limits.sh", "tests/test-cfip-observer.sh", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the previous on-demand drill and validate its fingerprint. Keep the ledger and all failed attempts.",
+  "pending": "Confirm a live same-address pair under the new fingerprint. No qualification change or standing installation."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261216-006",
+  "reason": "Archive active calibration separately from candidate evidence and share the rotation intent",
+  "scope": ["shadow", "calibration", "receipts"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "tests/test-profile-drill-limits.sh", "tests/test_cfip_v3.py"],
+  "deploy": [],
+  "rollback": "6fd6f07ccd1e13b2379968b0d47a0255fd9ee586",
+  "pending": "Field calibration and independent path review"
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-059",
+  "reason": "Explain each retained candidate's evidence, expiry and gaps using the same four replay decisions as the aggregate audit.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the read-only qualification report from 1cf5fe0d3d303cf5fb4717b7434ea36c6fa79d99. No ledger format changes.",
+  "pending": "Independent review, real calibration and natural cross-day samples remain outstanding. Replay does not authorize promotion."
+}

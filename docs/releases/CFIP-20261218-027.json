@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-027",
+  "reason": "Test whether a stock shared SOCKS listener can keep a pre-GET binding through a separately witnessed SOCKS handshake. Reject competing dials and unobserved opens in separate disconnected runs.",
+  "scope": ["offline socket observer", "isolated Xray fixture", "documentation"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-xray-client-route.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert the offline observer and fixtures together. No production changes or external state migration.",
+  "pending": "Loopback-only TCP counts and cooperative witnesses do not establish VM36 production ownership, actual socket marks, egress or calibration. Keep the scheduled executor and L3 policy unchanged."
+}

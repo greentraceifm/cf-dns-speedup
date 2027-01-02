@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-020",
+  "reason": "Distinguish early same-peer contention from connections added after the first TLS response on VM36.",
+  "scope": ["on-demand diagnostics", "path review", "dependency pins"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_path_shape.py", "ShellCheck", "Linux isolated TLS tests", "one guarded handshake without HTTP after CI"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Use the on-demand diagnostic from 68737c32c5f61ef711292951c60b38d322cc3214. No changes to installed services or scheduled execution.",
+  "pending": "Actual request binding, independent egress and equivalence review are still required."
+}

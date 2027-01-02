@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-009",
+  "reason": "A calibration starting 34 seconds after the latest health tick blocked the next sample before reservation. Defer late starts and yield on exhausted phase wait.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_rotation.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Restore the previous on-demand monitor guard and verify the executor fingerprint. Preserve all receipts and budget.",
+  "pending": "No persistent installation. Verify live timing and long transfers separately. Calibration and independent review remain pending."
+}

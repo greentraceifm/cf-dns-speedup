@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-010",
+  "reason": "An isolated socket change aborted active calibration before reservation",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test-profile-drill-limits.sh"],
+  "deploy": [],
+  "rollback": "6fa41f0292e77ca19204de9e5d8f941c6fbc3b82",
+  "pending": "Require three consecutive quiet intervals within six checks. Attribution unchanged."
+}

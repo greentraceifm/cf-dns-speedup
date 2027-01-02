@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261231-003",
+  "reason": "Make the auto slot string assignment explicit after GitHub ShellCheck SC2324 blocked the initial HEAD phase package; supersede uninstalled 7fb625169478aa2a84554402a01c76d8e206cd55",
+  "scope": ["tools", "docs", "vm36"],
+  "risk": "medium",
+  "tests": ["tests/test-vm36-health.sh", "tests/test_cfip_health.py", "ShellCheck", "Linux strict CI", "VM36 --rehearse-upgrade", "read-only --phases"],
+  "deploy": ["vm36"],
+  "artifacts": {"vm36": "923f72e7c4c9e7bfd142cadcbe6bad5cd4fe356f106a71eef1b411b46e737183"},
+  "rollback": "Verify backup against e8d4c110388c848a9b69e2521214d66c673924db; restore sampler and manifest only if ownership is certain",
+  "pending": "Require new CI and rehearsal, verified backup and natural rounds. Direct HEAD is not forwarding evidence."
+}

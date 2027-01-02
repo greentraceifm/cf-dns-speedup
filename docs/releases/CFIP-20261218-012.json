@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-012",
+  "reason": "Legacy rotation floors could inflate current L2 thresholds and renewal projections after an environment change.",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "Linux strict CI"],
+  "deploy": [],
+  "rollback": "Revert the read-only summary and test together. Preserve all original observations and qualify only against the ledger.",
+  "pending": "Production calibration, independent path review, two-leg renewal validation and scheduler migration remain pending."
+}

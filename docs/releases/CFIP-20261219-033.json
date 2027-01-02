@@ -1,0 +1,11 @@
+{
+  "id": "CFIP-20261219-033",
+  "reason": "A pending renewal can displace every Windows calibration in the existing shared-window replay. Compare a strict alternative without changing the download owner.",
+  "scope": ["read-only dispatch replay", "in-memory sidecar comparison", "private local projections and invocation audit", "tests and operations"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_dispatch_audit.py", "tests/test_cfip_qualification.py", "Windows discovery", "Linux strict regression"],
+  "deploy": [],
+  "artifacts": {},
+  "rollback": "Stop using --strict-shared, keep private projections separate, and restore the audit tools and tests from 936b026621cd5cc76b1ea348aaeee8150f671504. No scheduler or DNS change.",
+  "pending": "Predictions and runtime agreement are not execution evidence. No migration, eligibility, automatic failover or extension of the Windows deadline."
+}

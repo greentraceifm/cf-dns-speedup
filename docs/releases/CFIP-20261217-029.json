@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-029",
+  "reason": "Make the in-memory no-download dispatch comparison on .110 reproducible and distinguish idle snapshots from matching selections",
+  "scope": ["tools", "tests", "docs"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_qualification.py", "tests/run-all-regression-tests.sh", "tools/cfip_dynamic.py --audit --compare-sidecar"],
+  "deploy": [],
+  "rollback": "d9e938d582e74f10d96be4144b7ae9cd647e944f",
+  "pending": "Read-only runtime comparison only. No timer migration, production qualification or DNS change."
+}

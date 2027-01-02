@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-045",
+  "reason": "The router has no existing netdev counter hooks. Test per-flow interface activity with no rule changes by the observer.",
+  "scope": ["disconnected Linux CI", "flow evidence controls", "dependency register", "documentation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_flow_v2.py", "tests/test-cfip-marked-route.sh", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Withdraw the lab counter and its harness changes together. Keep the earlier independent peer and netdev controls. No production artifact or state to restore.",
+  "pending": "Only the isolated fixture has a known first hop. Production request binding, actual egress and independent path review are outstanding."
+}

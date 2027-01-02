@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-031",
+  "reason": "Separate seven-day failures from the uninterrupted executor series. Reconcile failed attempts against immutable v1 receipts before reviewing or simulating retests.",
+  "scope": ["read-only path review", "offline retest simulation", "documentation"],
+  "risk": "medium",
+  "tests": ["tests/test_cfip_path_review.py", "tests/test_cfip_retest_plan.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Revert both read-only tools together and recheck the review digest. Keep all v1 ledger and budget entries.",
+  "pending": "Separate production calibration and independent approval remain required. No scheduled executor changes."
+}

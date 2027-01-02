@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-014",
+  "reason": "Wait for a brief monitor check before acquiring any other calibration lock",
+  "scope": ["rotation", "tests"],
+  "risk": "low",
+  "tests": ["test_bounded_monitor_wait", "test_calibration_monitor_contention"],
+  "deploy": [],
+  "rollback": "825fdb72b2934d6df298f089b6a2cde103b9f70f",
+  "pending": "Busy after 20 seconds still skips the group"
+}

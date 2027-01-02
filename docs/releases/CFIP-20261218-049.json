@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261218-049",
+  "reason": "Both 048 governance runs reported SC2016 for dynamic awk field selection inside a shell string.",
+  "scope": ["passive VM36 diagnostic parser", "Linux staging and cleanup tests"],
+  "risk": "low",
+  "tests": ["shellcheck lib/cfip-socket-audit-v1.sh", "tests/test_cfip_path_shape.py", "tests/run-all-regression-tests.sh"],
+  "deploy": [],
+  "rollback": "Restore the 047 diagnostic pair and discontinue the optional local tuple check. No installed component changed.",
+  "pending": "Only a passive tuple consistency check. Production binding, actual egress and reviewed calibration remain open."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "CFIP-20261217-041",
+  "reason": "Exclude protected sync intervals from renewal forecasts and preserve calibration capacity through peak hours in the shadow planner",
+  "scope": ["tools", "tests", "docs", "CI"],
+  "risk": "low",
+  "tests": ["tests/test_cfip_schedule.py", "tests/test_cfip_qualification.py", "Linux strict CI", "sidecar download-free replay"],
+  "deploy": [],
+  "rollback": "035a3c07261f3e746dbdafba73af7aa2426a38bf",
+  "pending": "Synthetic planning only. Verify real calibration coverage, renewal reliability and single-executor handoff separately."
+}
